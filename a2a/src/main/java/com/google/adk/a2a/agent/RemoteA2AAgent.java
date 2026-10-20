@@ -120,6 +120,7 @@ public class RemoteA2AAgent extends BaseAgent {
   private final boolean streaming;
   private final @Nullable A2APartConverter a2aPartConverter;
   private final FileUriPolicy fileUriPolicy;
+  private final @Nullable A2ARequestMetadataProvider requestMetadataProvider;
 
   // Internal constructor used by builder
   private RemoteA2AAgent(Builder builder) {
@@ -160,6 +161,7 @@ public class RemoteA2AAgent extends BaseAgent {
     this.a2aPartConverter = builder.a2aPartConverter;
     this.fileUriPolicy =
         builder.fileUriPolicy != null ? builder.fileUriPolicy : FileUriPolicy.defaultPolicy();
+    this.requestMetadataProvider = builder.requestMetadataProvider;
   }
 
   public static Builder builder() {
@@ -178,6 +180,7 @@ public class RemoteA2AAgent extends BaseAgent {
     private boolean streaming;
     private @Nullable FileUriPolicy fileUriPolicy;
     private @Nullable A2APartConverter a2aPartConverter;
+    private @Nullable A2ARequestMetadataProvider requestMetadataProvider;
 
     @CanIgnoreReturnValue
     public Builder streaming(boolean streaming) {
@@ -252,6 +255,16 @@ public class RemoteA2AAgent extends BaseAgent {
       return this;
     }
 
+    /**
+     * Sets an optional provider called once for each outgoing message, after its parts and
+     * identifiers have been populated. Session state is never forwarded automatically.
+     */
+    @CanIgnoreReturnValue
+    public Builder requestMetadataProvider(@Nullable A2ARequestMetadataProvider provider) {
+      this.requestMetadataProvider = provider;
+      return this;
+    }
+
     public RemoteA2AAgent build() {
       return new RemoteA2AAgent(this);
     }
@@ -293,6 +306,16 @@ public class RemoteA2AAgent extends BaseAgent {
         .contextId(emptyToNull(contextId))
         .taskId(resumableTaskId(events, contextId))
         .build();
+  }
+
+  private Message withRequestMetadata(InvocationContext invocationContext, Message message) {
+    if (requestMetadataProvider == null) {
+      return message;
+    }
+    Map<String, Object> metadata = requestMetadataProvider.provide(invocationContext, message);
+    return metadata == null
+        ? message
+        : new Message.Builder(message).metadata(new LinkedHashMap<>(metadata)).build();
   }
 
   /**
@@ -386,8 +409,8 @@ public class RemoteA2AAgent extends BaseAgent {
       return Flowable.empty();
     }
 
-    Message originalMessage = prepareMessage(invocationContext, sessionEvents);
-    if (originalMessage == null) {
+    Message prepared = prepareMessage(invocationContext, sessionEvents);
+    if (prepared == null) {
       // As in ADK Python, the turn still ends with an event from this agent.
       logger.warn("No parts to send to remote agent; emitting an empty event.");
       return Flowable.just(
@@ -400,6 +423,7 @@ public class RemoteA2AAgent extends BaseAgent {
               .timestamp(invocationContext.now().toEpochMilli())
               .build());
     }
+    Message originalMessage = withRequestMetadata(invocationContext, prepared);
     String requestJson = serializeMessageToJson(originalMessage);
 
     return Flowable.create(
