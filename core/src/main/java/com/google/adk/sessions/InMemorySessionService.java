@@ -306,6 +306,13 @@ public final class InMemorySessionService implements BaseSessionService {
     String userId = session.userId();
     String sessionId = session.id();
 
+    ConcurrentMap<String, ConcurrentMap<String, Session>> appSessions = sessions.get(appName);
+    ConcurrentMap<String, Session> userSessions =
+        appSessions == null ? null : appSessions.get(userId);
+    if (userSessions == null || !userSessions.containsKey(sessionId)) {
+      return Single.error(new SessionNotFoundException("Session not found"));
+    }
+
     // --- Update User/App State (Same as before) ---
     EventActions actions = event.actions();
     if (actions != null) {
@@ -352,10 +359,7 @@ public final class InMemorySessionService implements BaseSessionService {
     session.lastUpdateTime(getInstantFromEvent(event));
 
     // --- Update the session stored in this service ---
-    sessions
-        .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-        .computeIfAbsent(userId, unused -> new ConcurrentHashMap<>())
-        .put(sessionId, session);
+    userSessions.replace(sessionId, session);
 
     mergeWithGlobalState(appName, userId, session);
 
