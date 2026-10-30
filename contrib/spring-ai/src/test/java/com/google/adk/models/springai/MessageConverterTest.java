@@ -18,6 +18,10 @@ package com.google.adk.models.springai;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.anthropic.models.messages.Usage;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.models.LlmRequest;
@@ -40,6 +44,7 @@ import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.MessageType;
@@ -72,6 +77,56 @@ class MessageConverterTest {
   void setUp() {
     objectMapper = new ObjectMapper();
     messageConverter = new MessageConverter(objectMapper);
+  }
+
+  @Test
+  void toLlmPrompt_nonToolCallingDefaults_warnsOnceAndNamesOptionsClass() {
+    List<ILoggingEvent> warnings =
+        portableOptionsWarnings(ChatOptions.builder().build(), /* calls= */ 2);
+
+    assertThat(warnings).hasSize(1);
+    assertThat(warnings.get(0).getFormattedMessage())
+        .contains("org.springframework.ai.chat.prompt.DefaultChatOptions");
+  }
+
+  @Test
+  void toLlmPrompt_toolCallingDefaults_doNotWarn() {
+    List<ILoggingEvent> warnings =
+        portableOptionsWarnings(ToolCallingChatOptions.builder().build(), /* calls= */ 1);
+
+    assertThat(warnings).isEmpty();
+  }
+
+  private static LlmRequest portableOptionsRequest() {
+    return LlmRequest.builder()
+        .contents(
+            List.of(Content.builder().role("user").parts(List.of(Part.fromText("hello"))).build()))
+        .config(GenerateContentConfig.builder().build())
+        .build();
+  }
+
+  /**
+   * Calls toLlmPrompt on the portable-options request with the given defaults and returns the
+   * WARN events logged by the converter. The local appender is started before attaching and
+   * detached and stopped in finally, so it never hooks the shared logger for other tests.
+   */
+  private List<ILoggingEvent> portableOptionsWarnings(ChatOptions defaults, int calls) {
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    Logger converterLogger = (Logger) LoggerFactory.getLogger(MessageConverter.class);
+    converterLogger.addAppender(appender);
+    try {
+      LlmRequest request = portableOptionsRequest();
+      for (int i = 0; i < calls; i++) {
+        messageConverter.toLlmPrompt(request, defaults);
+      }
+      return appender.list.stream()
+          .filter(event -> event.getLevel() == Level.WARN)
+          .toList();
+    } finally {
+      converterLogger.detachAppender(appender);
+      appender.stop();
+    }
   }
 
   @Test
