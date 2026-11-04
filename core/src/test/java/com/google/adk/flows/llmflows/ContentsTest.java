@@ -385,6 +385,20 @@ public final class ContentsTest {
   }
 
   @Test
+  public void rearrangeLatest_answerToAnEarlierCallBeforeTheLatestAnswer_isDroppedWithoutAMode() {
+    Event u1 = createUserEvent("u1", "Approve it.");
+    Event fc1 = createFunctionCallEvent("fc1", "approve", "call1");
+    Event u2 = createUserEvent("u2", "Now the task.");
+    Event fc2 = createFunctionCallEvent("fc2", "worker", "call2");
+    Event fr1 = createFunctionResponseEvent("fr1", "approve", "call1");
+    Event fr2 = createFunctionResponseEvent("fr2", "worker", "call2");
+
+    List<Content> result = runContentsProcessor(ImmutableList.of(u1, fc1, u2, fc2, fr1, fr2));
+
+    assertThat(result).isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, u2, fc2, fr2)));
+  }
+
+  @Test
   public void rearrangeHistory_interleavedAsyncFCFR_returnsCorrectOrder() {
     Event u1 = createUserEvent("u1", "Query 1");
     Event fc1 = createFunctionCallEvent("fc1", "tool1", "call1");
