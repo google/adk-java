@@ -22,6 +22,8 @@ import static com.google.adk.workflow.WorkflowResumeTesting.AGE_SCHEMA;
 import static com.google.adk.workflow.WorkflowResumeTesting.START;
 import static com.google.adk.workflow.WorkflowResumeTesting.captureInput;
 import static com.google.adk.workflow.WorkflowResumeTesting.go;
+import static com.google.adk.workflow.WorkflowResumeTesting.modelText;
+import static com.google.adk.workflow.WorkflowResumeTesting.newEvent;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.replyInput;
 import static com.google.adk.workflow.WorkflowResumeTesting.requestAnswer;
@@ -36,6 +38,7 @@ import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils;
 import com.google.adk.workflow.WorkflowResumeTesting.FailedTurn;
+import com.google.adk.workflow.WorkflowResumeTesting.WaitingNode;
 import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -48,6 +51,7 @@ import com.google.genai.types.Type;
 import io.reactivex.rxjava3.core.Flowable;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -449,6 +453,27 @@ public final class WorkflowHitlTest {
     assertThat(lastTurn).contains("[user] `adk_request_input` tool returned result:");
     assertThat(lastTurn).contains("shorter");
     assertThat(events.stream().map(Event::stringifyContent)).contains("revised");
+  }
+
+  @Test
+  public void resume_finishedCustomNodeThatWaitsForOutput_runsAgainBesideAnAnsweredNode() {
+    AtomicInteger runs = new AtomicInteger();
+    Node waiting =
+        new WaitingNode(
+            "waiting",
+            (ctx, input) -> {
+              runs.incrementAndGet();
+              return Flowable.just(newEvent().content(modelText("hi")).build());
+            });
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, waiting), new Edge(START, ask("ask", request("ask_1")))));
+    session.advance(go());
+
+    session.advance(requestAnswer("ask_1", ImmutableMap.of("v", 1)));
+
+    // Unlike an agent node, a custom node that waits for an output still runs on every resume.
+    assertThat(runs.get()).isEqualTo(2);
   }
 
   /** A session paused on {@code ask_1}, whose answer must match {@code schema}. */

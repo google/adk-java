@@ -23,6 +23,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.AgentMode;
+import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
@@ -116,18 +117,22 @@ public final class Contents implements RequestProcessor {
                   .collect(toImmutableList()));
     }
 
+    // Agents without a mode keep the history that Python builds, which drops such an answer.
+    boolean keepEarlierAnswers = context.agentMode(llmAgent).isPresent();
     ImmutableList<Content> contents =
         includeContents == LlmAgent.IncludeContents.NONE
             ? getCurrentTurnContents(
                 context.branch().orElse(null),
                 sessionEvents,
                 context.agent().name(),
-                groupFunctionResponses)
+                groupFunctionResponses,
+                keepEarlierAnswers)
             : getContents(
                 context.branch().orElse(null),
                 sessionEvents,
                 context.agent().name(),
-                groupFunctionResponses);
+                groupFunctionResponses,
+                keepEarlierAnswers);
     boolean hasTurnInScope = !contents.isEmpty();
     if (isolationScope != null && !hasTurnInScope) {
       // With no turn in its scope, everything there is this agent's task, such as its own tool
@@ -137,7 +142,8 @@ public final class Contents implements RequestProcessor {
               context.branch().orElse(null),
               sessionEvents,
               context.agent().name(),
-              groupFunctionResponses);
+              groupFunctionResponses,
+              keepEarlierAnswers);
     }
     if (isolationScope != null) {
       // Without history, a turn in the scope comes after the delegating call, so only an agent
@@ -189,7 +195,7 @@ public final class Contents implements RequestProcessor {
             .flatMap(call -> call.args().filter(args -> !args.isEmpty()).stream())
             .findFirst()
             .<List<Part>>map(args -> ImmutableList.of(Part.fromText(argsText(args))))
-            .or(() -> singleTurn ? Optional.empty() : context.userContent().flatMap(Content::parts))
+            .or(() -> singleTurn ? Optional.empty() : taskRequest(context, isolationScope))
             .orElse(ImmutableList.of());
     if (task.isEmpty()) {
       return Optional.empty();
@@ -199,6 +205,31 @@ public final class Contents implements RequestProcessor {
       parts.add(Part.fromText(SINGLE_TURN_NUDGE));
     }
     return Optional.of(Content.builder().role(Role.USER).parts(parts).build());
+  }
+
+  /**
+   * Returns the parts of the request of the task in {@code isolationScope} that no call delegated:
+   * for a task root agent's scope, the message that started the invocation, which later replies
+   * join; else the user content.
+   */
+  private static Optional<List<Part>> taskRequest(
+      InvocationContext context, String isolationScope) {
+    BaseAgent root = context.agent().rootAgent();
+    boolean rootTaskScope =
+        root instanceof LlmAgent rootAgent
+            && rootAgent.hasMode(AgentMode.TASK)
+            && isolationScope.startsWith(root.name() + "@")
+            && isolationScope.indexOf('/') < 0;
+    if (!rootTaskScope) {
+      return context.userContent().flatMap(Content::parts);
+    }
+    return context.session().immutableEvents().stream()
+        .filter(event -> context.invocationId().equals(event.invocationId()))
+        .filter(event ->
+            Objects.equals(event.author(), Role.USER) && event.functionResponses().isEmpty())
+        .flatMap(event -> event.content().flatMap(Content::parts).stream())
+        .filter(parts -> !parts.isEmpty())
+        .findFirst();
   }
 
   /** Writes call arguments as JSON, or as their text when a value has no JSON form. */
@@ -270,7 +301,8 @@ public final class Contents implements RequestProcessor {
       @Nullable String currentBranch,
       List<Event> events,
       String agentName,
-      boolean groupFunctionResponses) {
+      boolean groupFunctionResponses,
+      boolean keepEarlierAnswers) {
     Set<String> visibleCallIds = new HashSet<>();
     for (Event event : events) {
       if (shouldIncludeEventInContext(currentBranch, event)) {
@@ -304,7 +336,11 @@ public final class Contents implements RequestProcessor {
       }
       if (start >= 0) {
         return getContents(
-            currentBranch, events.subList(start, events.size()), agentName, groupFunctionResponses);
+            currentBranch,
+            events.subList(start, events.size()),
+            agentName,
+            groupFunctionResponses,
+            keepEarlierAnswers);
       }
     }
     return ImmutableList.of();
@@ -346,7 +382,8 @@ public final class Contents implements RequestProcessor {
       @Nullable String currentBranch,
       List<Event> events,
       String agentName,
-      boolean groupFunctionResponses) {
+      boolean groupFunctionResponses,
+      boolean keepEarlierAnswers) {
     List<Event> filteredEvents = new ArrayList<>();
     boolean hasCompactEvent = false;
 
@@ -380,7 +417,7 @@ public final class Contents implements RequestProcessor {
       }
     }
 
-    resultEvents = rearrangeEventsForLatestFunctionResponse(resultEvents);
+    resultEvents = rearrangeEventsForLatestFunctionResponse(resultEvents, keepEarlierAnswers);
     resultEvents =
         rearrangeEventsForAsyncFunctionResponsesInHistory(resultEvents, groupFunctionResponses);
 
@@ -918,12 +955,13 @@ public final class Contents implements RequestProcessor {
   /**
    * Rearranges the events for the latest function response. If the latest function response is for
    * an async function call, all events between the initial function call and the latest function
-   * response will be removed.
+   * response will be removed. With {@code keepEarlierAnswers}, answers to earlier calls stay.
    *
    * @param events The list of events.
    * @return A new list of events with the appropriate rearrangement.
    */
-  private static List<Event> rearrangeEventsForLatestFunctionResponse(List<Event> events) {
+  private static List<Event> rearrangeEventsForLatestFunctionResponse(
+      List<Event> events, boolean keepEarlierAnswers) {
     if (events.size() < 2) {
       // No need to process, since there is no function_call.
       return events;
@@ -1013,6 +1051,24 @@ public final class Contents implements RequestProcessor {
     }
 
     List<Event> resultEvents = new ArrayList<>(events.subList(0, functionCallEventIndex + 1));
+    if (keepEarlierAnswers) {
+      // An answer to an earlier call that came in meanwhile stays for the async step to pair.
+      Set<String> earlierCallIds = new HashSet<>();
+      events
+          .subList(0, functionCallEventIndex)
+          .forEach(event -> earlierCallIds.addAll(callIds(event)));
+      // A call made later with a reused ID is the one its answer belongs to.
+      earlierCallIds.removeAll(callIds(events.get(functionCallEventIndex)));
+      for (Event event : events.subList(functionCallEventIndex + 1, events.size() - 1)) {
+        earlierCallIds.removeAll(callIds(event));
+        ImmutableList<FunctionResponse> responses = event.functionResponses();
+        if (!responses.isEmpty()
+            && responses.stream()
+                .allMatch(r -> r.id().filter(earlierCallIds::contains).isPresent())) {
+          resultEvents.add(event);
+        }
+      }
+    }
 
     // Collect all function response events between the call and the latest response
     List<Event> functionResponseEventsToMerge = new ArrayList<>();

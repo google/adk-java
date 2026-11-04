@@ -17,6 +17,7 @@
 package com.google.adk.workflow;
 
 import static com.google.adk.testing.ResumabilityTestUtils.assertEndOfAgent;
+import static com.google.adk.testing.ResumabilityTestUtils.assertNoEndOfAgent;
 import static com.google.adk.testing.ResumabilityTestUtils.pendingFunctionTool;
 import static com.google.adk.testing.TestUtils.createFunctionCallLlmResponse;
 import static com.google.adk.testing.TestUtils.createLlmResponse;
@@ -25,6 +26,10 @@ import static com.google.adk.testing.WorkflowTestNodes.dispatcher;
 import static com.google.adk.testing.WorkflowTestNodes.workflow;
 import static com.google.adk.workflow.WorkflowResumeTesting.START;
 import static com.google.adk.workflow.WorkflowResumeTesting.answer;
+import static com.google.adk.workflow.WorkflowResumeTesting.approveAndDelegate;
+import static com.google.adk.workflow.WorkflowResumeTesting.approvingCoordinator;
+import static com.google.adk.workflow.WorkflowResumeTesting.asksThenFinishes;
+import static com.google.adk.workflow.WorkflowResumeTesting.calls;
 import static com.google.adk.workflow.WorkflowResumeTesting.captureInput;
 import static com.google.adk.workflow.WorkflowResumeTesting.go;
 import static com.google.adk.workflow.WorkflowResumeTesting.interrupt;
@@ -32,7 +37,10 @@ import static com.google.adk.workflow.WorkflowResumeTesting.longRunningAsk;
 import static com.google.adk.workflow.WorkflowResumeTesting.outputEventAt;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
+import static com.google.adk.workflow.WorkflowResumeTesting.pendingCall;
 import static com.google.adk.workflow.WorkflowResumeTesting.replyInput;
+import static com.google.adk.workflow.WorkflowResumeTesting.task;
+import static com.google.adk.workflow.WorkflowResumeTesting.userText;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
@@ -1098,15 +1106,15 @@ public final class AgentTransferLoopTest {
   }
 
   @Test
-  public void handoffToAParentWithItsOwnParent_runsItAtTheTopWithoutItsTreePath() {
+  public void handoffToAParentWithItsOwnParent_runsItUnderItsAncestorsPath() {
     LlmAgent child = chat("child", TestLlm.create(transferTo("coordinator")));
     LlmAgent coordinator = chat("coordinator", says("coordinator here"), child);
     LlmAgent unusedRoot = chat("root", says("unused"), coordinator);
 
     ImmutableList<Event> events = new WorkflowSession(workflow(new Edge(START, child))).turn(go());
 
-    // Python derives "root@1/coordinator@1" from the agent tree; Java runs the hop at the top.
-    assertThat(pathOf(contentOf("coordinator", events))).isEqualTo("coordinator@1");
+    // As in Python, the hop's path comes from the agent tree.
+    assertThat(pathOf(contentOf("coordinator", events))).isEqualTo("root@1/coordinator@1");
   }
 
   @Test
@@ -1199,7 +1207,7 @@ public final class AgentTransferLoopTest {
             .turn(go());
 
     // Only an earlier run of the parent agent itself places the parent's next run.
-    assertThat(outputAt("coordinator@1", events)).isEqualTo("from coordinator");
+    assertThat(outputAt("root@1/coordinator@1", events)).isEqualTo("from coordinator");
     assertThat(replyInput(events)).isEqualTo("from coordinator");
   }
 
@@ -1218,7 +1226,7 @@ public final class AgentTransferLoopTest {
     assertThat(coordinator.runs.get()).isEqualTo(2);
     assertThat(
             events.stream().filter(event -> event.output().isPresent()).map(event -> pathOf(event)))
-        .containsExactly("coordinator@1", "wf@1/driver@1");
+        .containsExactly("root@1/coordinator@1", "wf@1/driver@1");
   }
 
   @Test
@@ -1681,14 +1689,24 @@ public final class AgentTransferLoopTest {
     TestLlm coordinatorModel =
         TestLlm.create(
             createFunctionCallLlmResponse("t1", "booker", ImmutableMap.of("request", "book")),
-            createTextLlmResponse("coordinator took over"));
+            createTextLlmResponse("coordinator took over"),
+            createTextLlmResponse("coordinator 3"));
     LlmAgent coordinator = chat("coordinator", coordinatorModel, booker);
 
-    var unused = new WorkflowSession(workflow(new Edge(START, coordinator))).turn(go());
+    ImmutableList<Event> events =
+        new WorkflowSession(workflow(new Edge(START, coordinator))).turn(go());
 
-    // The delegation belongs to the coordinator run that is still waiting on it.
+    // The waiting coordinator run owns the delegation, so the task does not run again.
     assertThat(bookerModel.getRequests()).hasSize(1);
-    assertThat(coordinatorModel.getRequests()).hasSize(2);
+    // As in Kotlin, the coordinator replies after the handoff and again after the empty answer.
+    assertThat(
+            events.stream()
+                .filter(event -> event.author().equals("coordinator"))
+                .flatMap(event -> event.content().stream())
+                .map(Content::text)
+                .filter(text -> text != null && !text.isEmpty()))
+        .containsExactly("coordinator took over", "coordinator 3")
+        .inOrder();
   }
 
   @Test
@@ -1725,9 +1743,9 @@ public final class AgentTransferLoopTest {
   }
 
   @Test
-  public void answeredTopLevelHopThatDoesNotRerun_sendsTheAnswerAsItsOutput() {
+  public void answeredTopLevelHopInAModeTree_runsAgainWithTheAnswer() {
     HandingOffAgent child = new HandingOffAgent("child", "asker");
-    ScriptedAgent unusedAsker =
+    ScriptedAgent asker =
         new ScriptedAgent(
             "asker",
             /* rerunOnResume= */ false,
@@ -1737,10 +1755,10 @@ public final class AgentTransferLoopTest {
     WorkflowSession session = new WorkflowSession(workflow(new Edge(START, child)));
     session.advance(go());
 
-    ImmutableList<Event> resumed = session.turn(answer("ask_1", ImmutableMap.of("ok", true)));
+    var unused = session.turn(answer("ask_1", ImmutableMap.of("ok", true)));
 
-    // No earlier event carried the answer, so the resume sends it.
-    assertThat(outputAt("asker@1", resumed)).isEqualTo(ImmutableMap.of("ok", true));
+    // In an agent tree with modes, an answered agent runs again rather than replaying the answer.
+    assertThat(asker.runs.get()).isEqualTo(2);
   }
 
   @Test
@@ -1863,7 +1881,7 @@ public final class AgentTransferLoopTest {
     ImmutableList<Event> events = new WorkflowSession(workflow(new Edge(START, child))).turn(go());
 
     // booker runs at the top in a scope of its own, which the next hop takes on.
-    assertThat(contentOf("peer", events).isolationScope()).hasValue("booker@1");
+    assertThat(contentOf("peer", events).isolationScope()).hasValue("root@1/booker@1");
   }
 
   @Test
@@ -2045,10 +2063,10 @@ public final class AgentTransferLoopTest {
   }
 
   @Test
-  public void handoffTargetWithoutAnOutput_runsAgainWhileATaskReplaysItsWait() {
+  public void finishedHandoffTargetWithoutAnOutput_staysDoneWhileATaskReplaysItsWait() {
     CountDownLatch quietRan = new CountDownLatch(1);
     HandingOffAgent first = new HandingOffAgent("first", "quiet");
-    // Finishes without an output, so a resume runs it again.
+    // Finishes without an output.
     QuietAgent quiet = new QuietAgent("quiet", quietRan);
     LlmAgent unusedRoot = chat("root", says("unused"), first, quiet);
     // The task asks only once quiet ran, so the hold does not keep first back in turn 1.
@@ -2076,9 +2094,8 @@ public final class AgentTransferLoopTest {
     // The answer is for another node, so the task still waits on the user.
     session.advance(answer("ask_1", ImmutableMap.of("ok", true)));
 
-    // The task only replayed its wait, so nothing is held, and the target, which left no output,
-    // runs again, as in Python.
-    assertThat(quiet.runs.get()).isEqualTo(2);
+    // The target already finished in an agent tree with modes, so it does not run again.
+    assertThat(quiet.runs.get()).isEqualTo(1);
   }
 
   @Test
@@ -2115,6 +2132,96 @@ public final class AgentTransferLoopTest {
     Event reply = contentOf("c", events);
     assertThat(reply.stringifyContent()).isEqualTo("approved by c");
     assertThat(pathOf(reply)).isEqualTo("wf@1/c@1");
+  }
+
+  @Test
+  public void peerTargetThatRepliedBesideAPausedBranch_runsOnceOnResume() {
+    TestLlm secondModel = repliesTwice("from second");
+    LlmAgent first = chat("first", TestLlm.create(transferTo("second")));
+    LlmAgent unusedRoot = chat("root", says("unused"), first, chat("second", secondModel));
+
+    ImmutableList<Event> events = answerOtherBesides(first);
+
+    assertThat(secondModel.getRequests()).hasSize(1);
+    assertThat(events.stream().flatMap(event -> event.output().stream())).contains("answered");
+  }
+
+  @Test
+  public void childTargetThatRepliedBesideAPausedBranch_runsOnceOnResume() {
+    TestLlm childModel = repliesTwice("from child");
+    LlmAgent coordinator =
+        chat("coordinator", TestLlm.create(transferTo("child")), chat("child", childModel));
+
+    ImmutableList<Event> events = answerOtherBesides(coordinator);
+
+    assertThat(childModel.getRequests()).hasSize(1);
+    assertThat(events.stream().flatMap(event -> event.output().stream())).contains("answered");
+  }
+
+  @Test
+  public void chatNodeThatRepliedBesideAPausedBranch_runsOnceOnResume() {
+    TestLlm chatModel = repliesTwice("from chat");
+
+    ImmutableList<Event> events = answerOtherBesides(chat("chat", chatModel));
+
+    // Answering `other` is not a message to the chat node, so it does not reply again.
+    assertThat(chatModel.getRequests()).hasSize(1);
+    assertThat(events.stream().flatMap(event -> event.output().stream())).contains("answered");
+  }
+
+  @Test
+  public void chatNodeThatRepliedBesideAPausedBranch_resumedWithAStateDelta_doesNotReplyAgain() {
+    TestLlm chatModel = repliesTwice("from chat");
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat("chat", chatModel)),
+                new Edge(START, new AskingAgent("other", "answered"))));
+    String invocationId = session.turn(go()).get(0).invocationId();
+
+    // A resume drops the text as superseded and stores the delta on an event without content.
+    var unused = session.resume(invocationId, userText("more"), ImmutableMap.of("k", 1));
+
+    assertThat(chatModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void peerTargetThatRepliedBesideATaskThatAsked_runsOnceOnTheReply() {
+    TestLlm secondModel = repliesTwice("from second");
+    LlmAgent first = chat("first", TestLlm.create(transferTo("second")));
+    LlmAgent unusedRoot = chat("root", says("unused"), first, chat("second", secondModel));
+    LlmAgent task =
+        LlmAgent.builder()
+            .name("task")
+            .model(
+                TestLlm.create(
+                    createTextLlmResponse("which one?"),
+                    createFunctionCallLlmResponse(
+                        "finish_1", "finish_task", ImmutableMap.of("result", "done"))))
+            .mode(AgentMode.TASK)
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, first), new Edge(START, task)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(userText("b"));
+
+    // The reply is for the task, so `second` does not reply again.
+    assertThat(secondModel.getRequests()).hasSize(1);
+    assertThat(events.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "done"));
+  }
+
+  /**
+   * Runs {@code node} beside an {@code other} node that waits on its own branch, answers {@code
+   * other}, and returns the events of that resumed turn.
+   */
+  private static ImmutableList<Event> answerOtherBesides(Node node) {
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, node), new Edge(START, new AskingAgent("other", "answered"))));
+    session.advance(go());
+    return session.turn(answer("ask_other", ImmutableMap.of("ok", true)));
   }
 
   /** An agent that says its name and finishes without an output. */
@@ -2278,6 +2385,70 @@ public final class AgentTransferLoopTest {
     return new WorkflowSession(workflow(new Edge(START, node))).failingTurn(go()).error();
   }
 
+  @Test
+  public void coordinatorReachedByAHandoff_passesAReplyToItsTaskWhileItsCallIsOpen() {
+    TestLlm workerModel = asksThenFinishes();
+    LlmAgent child = approvingCoordinator("child", approveAndDelegate("ask_1"), workerModel);
+    LlmAgent first =
+        LlmAgent.builder()
+            .name("first")
+            .model(TestLlm.create(transferTo("child")))
+            .subAgents(child)
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, first)));
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userText("the second one"));
+    int workerRequestsAfterReply = workerModel.getRequests().size();
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // The reply reaches the task while the workflow keeps waiting on the approval.
+    assertThat(workerRequestsAfterReply).isEqualTo(2);
+    assertThat(workerModel.getRequests().get(1).contents()).contains(userText("the second one"));
+    assertNoEndOfAgent(reply, "wf");
+    assertThat(answer.stream().map(Event::stringifyContent)).contains("all done");
+  }
+
+  @Test
+  public void handoffBesideADelegationAndAnOpenCall_waitsForTheCallAfterATaskReply() {
+    TestLlm workerModel = asksThenFinishes();
+    TestLlm childModel = says("from child");
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(
+                TestLlm.create(
+                    calls(
+                        pendingCall("ask_1"),
+                        FunctionCall.builder()
+                            .id("t1")
+                            .name("worker")
+                            .args(ImmutableMap.of("request", "do it"))
+                            .build(),
+                        FunctionCall.builder()
+                            .id("to_child")
+                            .name("transfer_to_agent")
+                            .args(ImmutableMap.of("agent_name", "child"))
+                            .build())))
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .subAgents(task("worker", workerModel), chat("child", childModel))
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, coordinator)));
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userText("the second one"));
+
+    // The reply finishes the task, and the handoff waits for the approval.
+    assertThat(workerModel.getRequests()).hasSize(2);
+    assertThat(childModel.getRequests()).isEmpty();
+    // The coordinator's own checkpoint at its handoff carries the workflow as its author.
+    assertThat(
+            reply.stream()
+                .filter(event -> event.actions().endOfAgent() && !pathOf(event).contains("/")))
+        .isEmpty();
+  }
+
   private static LlmAgent chat(String name, TestLlm model, BaseAgent... subAgents) {
     return LlmAgent.builder()
         .name(name)
@@ -2348,12 +2519,13 @@ public final class AgentTransferLoopTest {
     return events.size();
   }
 
-  private static TestLlm says(String text) {
-    return TestLlm.create(createTextLlmResponse(text));
+  /** Returns a model that says {@code text}, and something else if it runs again. */
+  private static TestLlm repliesTwice(String text) {
+    return TestLlm.create(createTextLlmResponse(text), createTextLlmResponse("again"));
   }
 
-  private static Content userText(String text) {
-    return Content.builder().role("user").parts(Part.fromText(text)).build();
+  private static TestLlm says(String text) {
+    return TestLlm.create(createTextLlmResponse(text));
   }
 
   private static LlmResponse transferTo(String agent) {
