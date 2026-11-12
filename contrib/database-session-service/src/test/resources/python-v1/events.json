@@ -1,0 +1,41 @@
+{
+  "adk_python_version": "2.16.0",
+  "events": [
+    {
+      "id": "user-message",
+      "event_data": "{\"content\": {\"parts\": [{\"text\": \"What is the weather in Prague?\"}], \"role\": \"user\"}, \"id\": \"user-message\", \"invocation_id\": \"invocation-1\", \"author\": \"user\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360000.1}"
+    },
+    {
+      "id": "function-call",
+      "event_data": "{\"model_version\": \"gemini-model\", \"content\": {\"parts\": [{\"text\": \"Looking it up.\", \"thought\": true, \"thought_signature\": \"-__-AA==\"}, {\"function_call\": {\"id\": \"call-1\", \"args\": {\"cityName\": \"Prague\", \"options\": {\"unitSystem\": \"metric\", \"days\": [1, 2]}, \"nothing\": null}, \"name\": \"get_weather\"}}], \"role\": \"model\"}, \"finish_reason\": \"STOP\", \"custom_metadata\": {\"source\": \"fixture\", \"score\": 0.5, \"tags\": [\"a\", \"b\"]}, \"usage_metadata\": {\"candidates_token_count\": 5, \"prompt_token_count\": 10, \"total_token_count\": 15}, \"avg_logprobs\": -0.25, \"id\": \"function-call\", \"invocation_id\": \"invocation-1\", \"author\": \"weather_agent\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}}, \"node_info\": {\"path\": \"\"}, \"long_running_tool_ids\": [\"call-1\"], \"branch\": \"root.weather_agent\", \"timestamp\": 1765360001.25}"
+    },
+    {
+      "id": "function-response",
+      "event_data": "{\"content\": {\"parts\": [{\"function_response\": {\"id\": \"call-1\", \"name\": \"get_weather\", \"response\": {\"forecastFor\": {\"cityName\": \"Prague\", \"degreesCelsius\": 3}}}}], \"role\": \"user\"}, \"id\": \"function-response\", \"invocation_id\": \"invocation-1\", \"author\": \"weather_agent\", \"actions\": {\"skip_summarization\": true, \"state_delta\": {\"lastCity\": \"Prague\", \"app:requests\": 2, \"user:preferredUnit\": \"metric\", \"removed\": null}, \"artifact_delta\": {\"forecast.png\": 0}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360002.5}"
+    },
+    {
+      "id": "model-answer",
+      "event_data": "{\"content\": {\"parts\": [{\"inline_data\": {\"data\": \"-__-AA==\", \"mime_type\": \"image/png\"}}, {\"text\": \"It is 3 °C in Prague.\"}], \"role\": \"model\"}, \"grounding_metadata\": {\"web_search_queries\": [\"weather Prague\"]}, \"turn_complete\": true, \"input_transcription\": {\"text\": \"weather\", \"finished\": true}, \"output_transcription\": {\"text\": \"cold\", \"finished\": false}, \"cache_metadata\": {\"cache_name\": \"cachedContents/1\", \"expire_time\": 1765363600.5, \"fingerprint\": \"fingerprint\", \"invocations_used\": 1, \"contents_count\": 2, \"created_at\": 1765360000.25}, \"id\": \"model-answer\", \"invocation_id\": \"invocation-1\", \"author\": \"weather_agent\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360003.75}"
+    },
+    {
+      "id": "workflow-output",
+      "event_data": "{\"id\": \"workflow-output\", \"invocation_id\": \"invocation-2\", \"author\": \"workflow\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"transfer_to_agent\": \"helper\", \"escalate\": true, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}, \"end_of_agent\": true, \"agent_state\": {\"step\": 2, \"visitedNodes\": [\"a\"]}, \"rewind_before_invocation_id\": \"invocation-0\"}, \"output\": {\"answer\": 42, \"unitSystem\": \"metric\"}, \"node_info\": {\"path\": \"workflow@1/node@2\", \"output_for\": [\"workflow@1\"], \"message_as_output\": true}, \"isolation_scope\": \"scope\", \"timestamp\": 1765360004.0}"
+    },
+    {
+      "id": "tool-confirmation",
+      "event_data": "{\"id\": \"tool-confirmation\", \"invocation_id\": \"invocation-2\", \"author\": \"workflow\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {\"call-2\": {\"hint\": \"Approve?\", \"confirmed\": false, \"payload\": {\"amountEur\": 10}}}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360005.0}"
+    },
+    {
+      "id": "compaction",
+      "event_data": "{\"id\": \"compaction\", \"invocation_id\": \"invocation-2\", \"author\": \"user\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}, \"compaction\": {\"start_timestamp\": 1765360000.1, \"end_timestamp\": 1765360005.5, \"compacted_content\": {\"parts\": [{\"text\": \"Weather was asked.\"}], \"role\": \"model\"}}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360006.0}"
+    },
+    {
+      "id": "error",
+      "event_data": "{\"error_code\": \"RESOURCE_EXHAUSTED\", \"error_message\": \"Quota exceeded.\", \"interrupted\": true, \"id\": \"error\", \"invocation_id\": \"invocation-3\", \"author\": \"weather_agent\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360007.0}"
+    },
+    {
+      "id": "microseconds",
+      "event_data": "{\"content\": {\"parts\": [{\"text\": \"Thanks.\"}], \"role\": \"user\"}, \"id\": \"microseconds\", \"invocation_id\": \"invocation-3\", \"author\": \"user\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360008.122999}"
+    }
+  ]
+}
