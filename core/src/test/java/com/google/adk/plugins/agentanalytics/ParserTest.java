@@ -63,6 +63,59 @@ public final class ParserTest {
   }
 
   @Test
+  public void parse_textWithLoneSurrogate_replacesItInsteadOfThrowing() throws Exception {
+    Part part = Part.fromText("before \uD800 after");
+
+    JsonNode result = parseOnlyPart(parser, part);
+
+    assertInlinePart(result, "text/plain", "before \uFFFD after");
+  }
+
+  @Test
+  public void parse_multipartWithLoneSurrogate_summaryIsWellFormed() throws Exception {
+    Content content = Content.fromParts(Part.fromText("one \uDC00"), Part.fromText("two \uD83D"));
+
+    Parser.ParsedContent result = parser.parse(content, "traceId", "spanId").get();
+
+    assertEquals("one \uFFFD | two \uFFFD", result.content().get("text_summary").asText());
+    assertFalse(result.isTruncated());
+  }
+
+  @Test
+  public void parse_functionCallWithLoneSurrogate_sanitizesNameAndSummary() throws Exception {
+    Part part =
+        Part.builder()
+            .functionCall(com.google.genai.types.FunctionCall.builder().name("fn\uD800").build())
+            .build();
+
+    Parser.ParsedContent result = parser.parse(Content.fromParts(part), "traceId", "spanId").get();
+
+    assertEquals("Function: fn\uFFFD", result.content().get("text_summary").asText());
+    assertEquals("Function: fn\uFFFD", result.parts().get(0).get("text").asText());
+  }
+
+  @Test
+  public void parse_unexpectedSynchronousException_returnsFailedFutureInsteadOfThrowing() {
+    GcsOffloader throwingOffloader = org.mockito.Mockito.mock(GcsOffloader.class);
+    org.mockito.Mockito.when(
+            throwingOffloader.uploadContent(
+                org.mockito.ArgumentMatchers.any(byte[].class),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString()))
+        .thenThrow(new IllegalStateException("boom"));
+    Parser failingParser = new Parser(throwingOffloader, 100, null, true);
+    Part blobPart =
+        Part.builder()
+            .inlineData(Blob.builder().mimeType("image/png").data(new byte[] {1}).build())
+            .build();
+
+    CompletableFuture<Parser.ParsedContent> future =
+        failingParser.parse(blobPart, "traceId", "spanId");
+
+    assertTrue(future.isCompletedExceptionally());
+  }
+
+  @Test
   public void parse_part_withInlineData_coversProcessPart() throws Exception {
     Blob blob = Blob.builder().mimeType("image/png").data(new byte[] {1, 2, 3}).build();
     Part part = Part.builder().inlineData(blob).build();

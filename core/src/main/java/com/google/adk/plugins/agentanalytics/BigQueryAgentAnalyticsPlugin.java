@@ -401,7 +401,8 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
                         "Failed to parse content for invocation ID: "
                             + invocationContext.invocationId(),
                         ex);
-                    row.put("content", "Failed to parse content.");
+                    state.recordContentParseFailed();
+                    row.put("content", "[CONTENT_PARSE_FAILED]");
                     row.put("content_parts", ImmutableList.of());
                     row.put("is_truncated", true);
                     return null;
