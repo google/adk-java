@@ -17,15 +17,32 @@
 package com.google.adk;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
+import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.SerializerProvider;
 import com.fasterxml.jackson.databind.cfg.MutableConfigOverride;
+import com.fasterxml.jackson.databind.deser.std.StdDeserializer;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.ser.std.StdSerializer;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.fasterxml.jackson.datatype.jsr310.deser.DurationDeserializer;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Duration;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /** The base class for the types that needs JSON serialization/deserialization capability. */
 public abstract class JsonBaseModel {
@@ -42,6 +59,11 @@ public abstract class JsonBaseModel {
             .registerModule(new Jdk8Module())
             // Register support for java.util.Date
             .registerModule(new JavaTimeModule()) // TODO: echo sec module replace, locale
+            // Override JavaTimeModule's numeric duration format with protobuf JSON.
+            .registerModule(
+                new SimpleModule()
+                    .addSerializer(Duration.class, new ProtobufDurationSerializer())
+                    .addDeserializer(Duration.class, new ProtobufDurationDeserializer()))
             // Ignore unknown properties during deserialization
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
@@ -52,7 +74,56 @@ public abstract class JsonBaseModel {
     configOverride.setInclude(
         JsonInclude.Value.construct(
             JsonInclude.Include.NON_ABSENT, JsonInclude.Include.NON_ABSENT));
+    // AutoValue builders reject null, so leave explicitly null durations unset.
+    objectMapper
+        .configOverride(Duration.class)
+        .setSetterInfo(JsonSetter.Value.forValueNulls(Nulls.SKIP));
     return objectMapper;
+  }
+
+  /** Writes protobuf JSON seconds with up to nine fractional digits. */
+  private static final class ProtobufDurationSerializer extends StdSerializer<Duration> {
+    ProtobufDurationSerializer() {
+      super(Duration.class);
+    }
+
+    @Override
+    public void serialize(Duration value, JsonGenerator generator, SerializerProvider provider)
+        throws IOException {
+      BigDecimal seconds =
+          BigDecimal.valueOf(value.getSeconds()).add(BigDecimal.valueOf(value.getNano(), 9));
+      generator.writeString(seconds.stripTrailingZeros().toPlainString() + "s");
+    }
+  }
+
+  /** Reads protobuf JSON durations while accepting numeric seconds and ISO-8601 strings. */
+  private static final class ProtobufDurationDeserializer extends StdDeserializer<Duration> {
+    private static final Pattern PROTOBUF_DURATION =
+        Pattern.compile("-?\\d{1,19}(?:\\.\\d{1,9})?s");
+
+    ProtobufDurationDeserializer() {
+      super(Duration.class);
+    }
+
+    @Override
+    public Duration deserialize(JsonParser parser, DeserializationContext context)
+        throws IOException {
+      if (!parser.hasToken(JsonToken.VALUE_STRING)
+          || !PROTOBUF_DURATION.matcher(parser.getText()).matches()) {
+        return DurationDeserializer.INSTANCE.deserialize(parser, context);
+      }
+
+      String text = parser.getText();
+      BigDecimal seconds = new BigDecimal(text.substring(0, text.length() - 1));
+      // Duration stores a nonnegative nanosecond adjustment even for negative values.
+      BigDecimal wholeSeconds = seconds.setScale(0, RoundingMode.FLOOR);
+      try {
+        int nanos = seconds.subtract(wholeSeconds).movePointRight(9).intValueExact();
+        return Duration.ofSeconds(wholeSeconds.longValueExact(), nanos);
+      } catch (ArithmeticException e) {
+        throw JsonMappingException.from(parser, "Duration value is out of range", e);
+      }
+    }
   }
 
   /** Serializes an object to a Json string. */

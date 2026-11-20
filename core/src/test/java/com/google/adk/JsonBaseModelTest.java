@@ -17,7 +17,9 @@
 package com.google.adk;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.common.collect.ImmutableList;
@@ -26,6 +28,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.Part;
+import java.time.Duration;
 import java.util.concurrent.ConcurrentHashMap;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -34,6 +37,32 @@ import org.junit.runners.JUnit4;
 /** Tests for JSON serialization/deserialization of classes inheriting from JsonBaseModel. */
 @RunWith(JUnit4.class)
 public class JsonBaseModelTest {
+
+  @Test
+  public void duration_roundTripsNegativeNanosecond() throws Exception {
+    Duration duration = Duration.ofNanos(-1);
+
+    String json = JsonBaseModel.toJsonString(duration);
+
+    assertThat(json).isEqualTo("\"-0.000000001s\"");
+    assertThat(JsonBaseModel.getMapper().readValue(json, Duration.class)).isEqualTo(duration);
+  }
+
+  @Test
+  public void duration_aboveMaximum_throwsMappingException() {
+    assertThrows(
+        JsonMappingException.class,
+        () -> JsonBaseModel.getMapper().readValue("\"9223372036854775808s\"", Duration.class));
+  }
+
+  @Test
+  public void duration_belowMinimum_throwsMappingException() {
+    assertThrows(
+        JsonMappingException.class,
+        () ->
+            JsonBaseModel.getMapper()
+                .readValue("\"-9223372036854775808.000000001s\"", Duration.class));
+  }
 
   @Test
   public void eventSerialization_usesCamelCase() {

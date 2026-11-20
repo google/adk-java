@@ -935,6 +935,46 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
 
   @Test
   public void runLive_goAwayMidTurn_keepsLlmRequestSpanOpen() throws Exception {
+    List<Event> events = runLiveWithMidTurnMessage(goAway());
+
+    assertFalse(events.stream().anyMatch(event -> event.errorCode().isPresent()));
+  }
+
+  @Test
+  public void runLive_voiceActivityWithGoAway_deliversFractionalAudioOffset() throws Exception {
+    LiveServerMessage message =
+        LiveServerMessage.fromJson(
+            """
+            {
+              "voiceActivity": {"voiceActivityType": "ACTIVITY_END", "audioOffset": "7.280s"},
+              "goAway": {"timeLeft": "30.5s"}
+            }
+            """);
+
+    List<Event> events = runLiveWithMidTurnMessage(message);
+
+    assertEquals(
+        ImmutableList.of(Duration.ofMillis(7280)),
+        events.stream()
+            .flatMap(event -> event.voiceActivity().stream())
+            .flatMap(activity -> activity.audioOffset().stream())
+            .collect(toImmutableList()));
+  }
+
+  @Test
+  public void runLive_unknownMessageMidTurn_reportsErrorAndKeepsLlmRequestSpanOpen()
+      throws Exception {
+    List<Event> events = runLiveWithMidTurnMessage(LiveServerMessage.builder().build());
+
+    assertEquals(
+        ImmutableList.of("Unknown server message."),
+        events.stream()
+            .flatMap(event -> event.errorCode().stream())
+            .map(Object::toString)
+            .collect(toImmutableList()));
+  }
+
+  private List<Event> runLiveWithMidTurnMessage(LiveServerMessage message) throws Exception {
     try (LiveTestHarness live = newLiveTestHarness()) {
       FakeLiveModel model = new FakeLiveModel();
       LlmAgent agent =
@@ -955,15 +995,11 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
       String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
       String llmSpanId = (String) onlyRow(live.rows, "LLM_REQUEST").get("span_id");
 
-      // Unhandled server messages like goAway emit a synthetic error that must not pop the span.
-      transport.push(goAway());
-      await(
-          "goAway synthetic error event",
-          () -> testSubscriber.values().stream().anyMatch(e -> e.errorCode().isPresent()));
-      assertEquals(llmSpanId, live.currentRootSpanId(invocationId).orElse(null));
-
+      // Neither a warning nor an unknown message should close the original request span.
+      transport.push(message);
       transport.push(spoken("Still responding"));
-      await("post-goAway speech", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
+      await(
+          "speech after mid-turn message", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
       transport.push(turnComplete());
       await(
           "turn_complete",
@@ -972,12 +1008,13 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
 
       liveRequestQueue.close();
       assertTrue(testSubscriber.await(5, SECONDS));
-      testSubscriber.assertComplete();
+      testSubscriber.assertComplete().assertNoErrors();
 
       Map<String, Object> llmResponse = onlyRow(live.rows, "LLM_RESPONSE");
       assertEquals(llmSpanId, llmResponse.get("span_id"));
       assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
       live.assertCleanFinalization(invocationSpanId, agentSpanId);
+      return testSubscriber.values();
     }
   }
 
