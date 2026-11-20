@@ -30,6 +30,8 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.Transcription;
+import com.google.genai.types.VoiceActivity;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -61,6 +63,11 @@ public final class EventTest {
           .build();
   private static final NodeInfo NODE_INFO =
       NodeInfo.builder().path("wf@1/a@1").outputFor(ImmutableList.of("wf@1/a@1")).build();
+  private static final VoiceActivity VOICE_ACTIVITY =
+      VoiceActivity.builder()
+          .voiceActivityType("ACTIVITY_END")
+          .audioOffset(Duration.ofMillis(1250))
+          .build();
 
   private static final Event EVENT =
       Event.builder()
@@ -109,6 +116,41 @@ public final class EventTest {
     assertThat(EVENT.timestamp()).isEqualTo(123456789L);
     assertThat(EVENT.actions()).isEqualTo(EVENT_ACTIONS);
     assertThat(EVENT.modelVersion()).hasValue("model_version");
+  }
+
+  @Test
+  public void event_voiceActivity_roundTrip_preservesPayload() {
+    Event event = EVENT.toBuilder().voiceActivity(VOICE_ACTIVITY).build();
+
+    Event restored = Event.fromJson(event.toJson());
+    assertThat(restored.voiceActivity()).hasValue(VOICE_ACTIVITY);
+  }
+
+  @Test
+  public void event_voiceActivity_toBuilder_preservesPayload() {
+    Event event = EVENT.toBuilder().voiceActivity(VOICE_ACTIVITY).build();
+
+    assertThat(event.toBuilder().build()).isEqualTo(event);
+  }
+
+  @Test
+  public void event_voiceActivity_missingFromJson_isAbsent() {
+    Event event = Event.fromJson("{}");
+
+    assertThat(event.voiceActivity()).isEmpty();
+  }
+
+  @Test
+  public void event_voiceActivity_explicitNull_isOmittedOnSerialization() {
+    Event event = Event.fromJson("{\"voiceActivity\":null}");
+
+    assertThat(event.toJson()).doesNotContain("\"voiceActivity\"");
+  }
+
+  @Test
+  public void event_equals_distinguishesVoiceActivity() {
+    assertThat(EVENT.toBuilder().voiceActivity(VoiceActivity.builder().build()).build())
+        .isNotEqualTo(EVENT);
   }
 
   @Test
@@ -465,6 +507,17 @@ public final class EventTest {
             .author("agent")
             .content(Content.fromParts(Part.fromText("hello")))
             .build();
+    assertThat(event.finalResponse()).isTrue();
+  }
+
+  @Test
+  public void finalResponse_isTrueForTextWithVoiceActivity() {
+    Event event =
+        Event.builder()
+            .content(Content.fromParts(Part.fromText("hello")))
+            .voiceActivity(VOICE_ACTIVITY)
+            .build();
+
     assertThat(event.finalResponse()).isTrue();
   }
 
