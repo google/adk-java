@@ -105,10 +105,12 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
+import com.google.genai.types.LiveServerGoAway;
 import com.google.genai.types.Part;
 import com.google.genai.types.PartialArg;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Transcription;
+import com.google.genai.types.VoiceActivity;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
@@ -2968,6 +2970,65 @@ public final class RunnerTest {
     testSubscriber.await();
     testSubscriber.assertComplete();
     assertThat(simplifyEvents(testSubscriber.values())).containsExactly("test agent: from llm");
+  }
+
+  @Test
+  public void runLive_goAway_reachesCallerBeforeSubsequentAnswer() {
+    LiveServerGoAway goAway = LiveServerGoAway.builder().timeLeft(Duration.ofSeconds(30)).build();
+    Content answer = createContent("The connection is still usable.");
+
+    List<Event> events =
+        runLiveControlResponses(
+            LlmResponse.builder().goAway(goAway).build(),
+            LlmResponse.builder().content(answer).turnComplete(true).build());
+
+    assertThat(events.get(0).goAway()).hasValue(goAway);
+    assertThat(events.get(1).content()).hasValue(answer);
+  }
+
+  @Test
+  public void runLive_voiceActivity_reachesCaller() {
+    VoiceActivity voiceActivity =
+        VoiceActivity.builder().voiceActivityType("ACTIVITY_START").build();
+
+    Event event =
+        Iterables.getOnlyElement(
+            runLiveControlResponses(LlmResponse.builder().voiceActivity(voiceActivity).build()));
+
+    assertThat(event.voiceActivity()).hasValue(voiceActivity);
+  }
+
+  private static List<Event> runLiveControlResponses(LlmResponse... responses) {
+    Runner liveRunner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootAgent(
+                        createTestAgentBuilder(createTestLlm(responses))
+                            .executor(Runnable::run)
+                            .build())
+                    .build())
+            .build();
+    Session liveSession = liveRunner.sessionService().createSession("test", "user").blockingGet();
+    LiveRequestQueue queue = new LiveRequestQueue();
+    try {
+      TestSubscriber<Event> subscriber =
+          liveRunner
+              .runLive(
+                  liveSession,
+                  queue,
+                  RunConfig.builder().setStreamingMode(RunConfig.StreamingMode.BIDI).build())
+              .test();
+      subscriber
+          .awaitDone(5, SECONDS)
+          .assertComplete()
+          .assertNoErrors()
+          .assertValueCount(responses.length);
+      return subscriber.values();
+    } finally {
+      queue.close();
+    }
   }
 
   @Test
