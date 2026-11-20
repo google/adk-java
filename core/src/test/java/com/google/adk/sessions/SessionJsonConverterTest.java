@@ -39,7 +39,9 @@ import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.StringList;
+import com.google.genai.types.VoiceActivity;
 import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.HashMap;
@@ -701,6 +703,23 @@ public final class SessionJsonConverterTest {
         objectMapper.readTree(SessionJsonConverter.convertEventToJson(event)).get("rawEvent");
 
     assertThat(rawEvent.get("actions").get("agentState").get("unset").isNull()).isTrue();
+  }
+
+  @Test
+  public void rawEvent_voiceActivity_roundTripsProtobufAudioOffset() throws Exception {
+    VoiceActivity activity = VoiceActivity.builder().audioOffset(Duration.ofMillis(1250)).build();
+    Event event =
+        Event.builder()
+            .author("agent")
+            .invocationId("inv-1")
+            .timestamp(1_700_000_000_123L)
+            .voiceActivity(activity)
+            .build();
+
+    Map<String, Object> stored = asStoredEvent(event);
+    JsonNode raw = objectMapper.valueToTree(stored.get("rawEvent"));
+    assertThat(raw.at("/voiceActivity/audioOffset").textValue()).isEqualTo("1.25s");
+    assertThat(SessionJsonConverter.fromApiEvent(stored).voiceActivity()).hasValue(activity);
   }
 
   @Test
