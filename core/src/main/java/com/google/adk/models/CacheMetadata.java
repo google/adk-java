@@ -38,6 +38,7 @@ import java.util.Locale;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
+// BEGIN_GENERATED_CODE: CacheMetadata
 /**
  * Context cache state carried on an LLM response, and on its event, from one request to the next.
  *
@@ -48,8 +49,6 @@ import org.jspecify.annotations.Nullable;
 @AutoValue
 @JsonDeserialize(builder = CacheMetadata.Builder.class)
 public abstract class CacheMetadata extends JsonBaseModel {
-
-  CacheMetadata() {}
 
   /** Hash of the cacheable state: system instruction, tools and the cached leading contents. */
   @JsonProperty("fingerprint")
@@ -75,11 +74,17 @@ public abstract class CacheMetadata extends JsonBaseModel {
   @JsonProperty("createdAt")
   public abstract Optional<Instant> createdAt();
 
+  /** Returns a builder initialized with the values of this {@link CacheMetadata}. */
   public abstract Builder toBuilder();
 
+  /** Returns a new builder for creating a {@link CacheMetadata}. */
   public static Builder builder() {
     return new AutoValue_CacheMetadata.Builder();
   }
+
+  // END_GENERATED_CODE: CacheMetadata
+
+  CacheMetadata() {}
 
   /** Returns a short description for logs, in the same shape as ADK Python's. */
   @Override
@@ -104,6 +109,7 @@ public abstract class CacheMetadata extends JsonBaseModel {
         minutesToExpiry);
   }
 
+  // BEGIN_GENERATED_CODE: CacheMetadata.Builder
   /**
    * Builder for {@link CacheMetadata}. The snake_case aliases read metadata that ADK Python wrote.
    */
@@ -112,7 +118,7 @@ public abstract class CacheMetadata extends JsonBaseModel {
   public abstract static class Builder {
 
     @JsonCreator
-    static Builder jacksonBuilder() {
+    static Builder create() {
       return CacheMetadata.builder();
     }
 
@@ -142,6 +148,8 @@ public abstract class CacheMetadata extends JsonBaseModel {
     public abstract Builder createdAt(@Nullable Instant createdAt);
 
     abstract CacheMetadata autoBuild();
+
+    // END_GENERATED_CODE: CacheMetadata.Builder
 
     /**
      * Builds the metadata.
