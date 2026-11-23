@@ -36,12 +36,12 @@ import java.util.List;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
+// BEGIN_GENERATED_CODE: LlmResponse
+// Do not edit, code generation overwrites it.
 /** Represents a response received from the LLM. */
 @AutoValue
 @JsonDeserialize(builder = LlmResponse.Builder.class)
 public abstract class LlmResponse extends JsonBaseModel {
-
-  LlmResponse() {}
 
   /**
    * Returns the content of the first candidate in the response, if available.
@@ -134,23 +134,32 @@ public abstract class LlmResponse extends JsonBaseModel {
   @JsonProperty("cacheMetadata")
   public abstract Optional<CacheMetadata> cacheMetadata();
 
+  /** Returns a builder initialized with the values of this {@link LlmResponse}. */
   public abstract Builder toBuilder();
 
+  /** Returns a new builder for creating a {@link LlmResponse}. */
+  public static Builder builder() {
+    return new AutoValue_LlmResponse.Builder();
+  }
+
+  // END_GENERATED_CODE: LlmResponse
+
+  LlmResponse() {}
+
+  // BEGIN_GENERATED_CODE: LlmResponse.Builder
+  // Do not edit, code generation overwrites it.
   /** Builder for constructing {@link LlmResponse} instances. */
   @AutoValue.Builder
   @JsonPOJOBuilder(buildMethodName = "build", withPrefix = "")
   public abstract static class Builder {
 
     @JsonCreator
-    static LlmResponse.Builder jacksonBuilder() {
+    static Builder create() {
       return LlmResponse.builder();
     }
 
     @JsonProperty("content")
     public abstract Builder content(@Nullable Content content);
-
-    @JsonProperty("interrupted")
-    public abstract Builder interrupted(@Nullable Boolean interrupted);
 
     @JsonProperty("groundingMetadata")
     public abstract Builder groundingMetadata(@Nullable GroundingMetadata groundingMetadata);
@@ -176,6 +185,9 @@ public abstract class LlmResponse extends JsonBaseModel {
     @JsonProperty("errorMessage")
     public abstract Builder errorMessage(@Nullable String errorMessage);
 
+    @JsonProperty("interrupted")
+    public abstract Builder interrupted(@Nullable Boolean interrupted);
+
     @JsonProperty("usageMetadata")
     public abstract Builder usageMetadata(
         @Nullable GenerateContentResponseUsageMetadata usageMetadata);
@@ -191,6 +203,10 @@ public abstract class LlmResponse extends JsonBaseModel {
 
     @JsonProperty("cacheMetadata")
     public abstract Builder cacheMetadata(@Nullable CacheMetadata cacheMetadata);
+
+    public abstract LlmResponse build();
+
+    // END_GENERATED_CODE: LlmResponse.Builder
 
     @CanIgnoreReturnValue
     public final Builder response(GenerateContentResponse response) {
@@ -237,16 +253,6 @@ public abstract class LlmResponse extends JsonBaseModel {
       this.modelVersion(response.modelVersion().orElse(null));
       return this;
     }
-
-    abstract LlmResponse autoBuild();
-
-    public LlmResponse build() {
-      return autoBuild();
-    }
-  }
-
-  public static Builder builder() {
-    return new AutoValue_LlmResponse.Builder();
   }
 
   public static LlmResponse create(List<Candidate> candidates) {

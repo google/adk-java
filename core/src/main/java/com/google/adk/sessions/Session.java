@@ -33,20 +33,54 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jspecify.annotations.Nullable;
 
+// BEGIN_GENERATED_CODE: Session
+// Do not edit, code generation overwrites it.
 /** A {@link Session} object that encapsulates the {@link State} and {@link Event}s of a session. */
 @JsonDeserialize(builder = Session.Builder.class)
 public final class Session extends JsonBaseModel {
+
   private final String id;
-
   private final String appName;
-
   private final String userId;
-
   private final State state;
-
   private final List<Event> events;
-
   private Instant lastUpdateTime;
+
+  private Session(
+      String id,
+      String appName,
+      String userId,
+      State state,
+      @Nullable List<Event> events,
+      Instant lastUpdateTime) {
+    this.id = id;
+    this.appName = appName;
+    this.userId = userId;
+    this.state = state;
+    this.events = events != null ? events : Collections.synchronizedList(new ArrayList<>());
+    this.lastUpdateTime = lastUpdateTime;
+  }
+
+  @JsonProperty("id")
+  public String id() {
+    return id;
+  }
+
+  @JsonProperty("appName")
+  public String appName() {
+    return appName;
+  }
+
+  @JsonProperty("userId")
+  public String userId() {
+    return userId;
+  }
+
+  public Instant lastUpdateTime() {
+    return lastUpdateTime;
+  }
+
+  // END_GENERATED_CODE: Session
 
   public static Builder builder(String id) {
     return new Builder(id);
@@ -57,55 +91,22 @@ public final class Session extends JsonBaseModel {
     return new Builder(sessionKey);
   }
 
+  // BEGIN_GENERATED_CODE: Session.Builder
+  // Do not edit, code generation overwrites it.
   /** Builder for {@link Session}. */
   public static final class Builder {
+
     private String id;
     private String appName;
     private String userId;
-    private State state = new State(new ConcurrentHashMap<>());
+    private @Nullable State state;
     private List<Event> events = Collections.synchronizedList(new ArrayList<>());
     private Instant lastUpdateTime = Instant.EPOCH;
-
-    public Builder(String id) {
-      this.id = id;
-    }
-
-    /** Creates a new {@link Builder} with the given session key. */
-    public Builder(SessionKey sessionKey) {
-      this.id = sessionKey.id();
-      this.appName = sessionKey.appName();
-      this.userId = sessionKey.userId();
-    }
-
-    @JsonCreator
-    private Builder() {}
 
     @CanIgnoreReturnValue
     @JsonProperty("id")
     public Builder id(String id) {
       this.id = id;
-      return this;
-    }
-
-    /** Sets the session key. */
-    @CanIgnoreReturnValue
-    public Builder sessionKey(SessionKey sessionKey) {
-      this.id = sessionKey.id();
-      this.appName = sessionKey.appName();
-      this.userId = sessionKey.userId();
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    public Builder state(State state) {
-      this.state = state;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("state")
-    public Builder state(Map<String, Object> state) {
-      this.state = new State(state);
       return this;
     }
 
@@ -133,6 +134,65 @@ public final class Session extends JsonBaseModel {
       return this;
     }
 
+    @CanIgnoreReturnValue
+    public Builder lastUpdateTime(Instant lastUpdateTime) {
+      this.lastUpdateTime = lastUpdateTime;
+      return this;
+    }
+
+    public Session build() {
+      if (id == null) {
+        throw new IllegalStateException("Session id is null");
+      }
+      Session built =
+          new Session(
+              id,
+              appName,
+              userId,
+              state != null ? state : new State(new ConcurrentHashMap<>()),
+              events,
+              lastUpdateTime);
+      return built;
+    }
+
+    // END_GENERATED_CODE: Session.Builder
+
+    public Builder(String id) {
+      this.id = id;
+    }
+
+    /** Creates a new {@link Builder} with the given session key. */
+    public Builder(SessionKey sessionKey) {
+      this.id = sessionKey.id();
+      this.appName = sessionKey.appName();
+      this.userId = sessionKey.userId();
+    }
+
+    @JsonCreator
+    private Builder() {}
+
+    /** Sets the session key. */
+    @CanIgnoreReturnValue
+    public Builder sessionKey(SessionKey sessionKey) {
+      this.id = sessionKey.id();
+      this.appName = sessionKey.appName();
+      this.userId = sessionKey.userId();
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    public Builder state(State state) {
+      this.state = state;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("state")
+    public Builder state(Map<String, Object> state) {
+      this.state = new State(state);
+      return this;
+    }
+
     /**
      * Backs {@link Session#events()} with the given list directly, <b>without copying</b>, so the
      * session reflects a caller-owned live or converting view whose events grow as the owner
@@ -151,12 +211,6 @@ public final class Session extends JsonBaseModel {
     }
 
     @CanIgnoreReturnValue
-    public Builder lastUpdateTime(Instant lastUpdateTime) {
-      this.lastUpdateTime = lastUpdateTime;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
     @JsonProperty("lastUpdateTime")
     public Builder lastUpdateTimeSeconds(double seconds) {
       long secs = (long) seconds;
@@ -165,23 +219,11 @@ public final class Session extends JsonBaseModel {
       this.lastUpdateTime = Instant.ofEpochSecond(secs, nanos);
       return this;
     }
-
-    public Session build() {
-      if (id == null) {
-        throw new IllegalStateException("Session id is null");
-      }
-      return new Session(appName, userId, id, state, events, lastUpdateTime);
-    }
   }
 
   /** Returns the session key. */
   public SessionKey sessionKey() {
     return new SessionKey(appName, userId, id);
-  }
-
-  @JsonProperty("id")
-  public String id() {
-    return id;
   }
 
   @JsonProperty("state")
@@ -246,22 +288,8 @@ public final class Session extends JsonBaseModel {
     }
   }
 
-  @JsonProperty("appName")
-  public String appName() {
-    return appName;
-  }
-
-  @JsonProperty("userId")
-  public String userId() {
-    return userId;
-  }
-
   public void lastUpdateTime(Instant lastUpdateTime) {
     this.lastUpdateTime = lastUpdateTime;
-  }
-
-  public Instant lastUpdateTime() {
-    return lastUpdateTime;
   }
 
   @JsonProperty("lastUpdateTime")
@@ -281,20 +309,5 @@ public final class Session extends JsonBaseModel {
 
   public static Session fromJson(String json) {
     return fromJsonString(json, Session.class);
-  }
-
-  private Session(
-      String appName,
-      String userId,
-      String id,
-      State state,
-      @Nullable List<Event> events,
-      Instant lastUpdateTime) {
-    this.id = id;
-    this.appName = appName;
-    this.userId = userId;
-    this.state = state;
-    this.events = events != null ? events : Collections.synchronizedList(new ArrayList<>());
-    this.lastUpdateTime = lastUpdateTime;
   }
 }

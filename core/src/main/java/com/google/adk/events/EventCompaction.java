@@ -22,6 +22,8 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.google.auto.value.AutoValue;
 import com.google.genai.types.Content;
 
+// BEGIN_GENERATED_CODE: EventCompaction
+// Do not edit, code generation overwrites it.
 /** The compaction of the events. */
 @AutoValue
 @JsonDeserialize(builder = EventCompaction.Builder.class)
@@ -36,17 +38,22 @@ public abstract class EventCompaction {
   @JsonProperty("compactedContent")
   public abstract Content compactedContent();
 
+  /** Returns a new builder for creating a {@link EventCompaction}. */
   public static Builder builder() {
     return new AutoValue_EventCompaction.Builder();
   }
 
+  // END_GENERATED_CODE: EventCompaction
+
+  // BEGIN_GENERATED_CODE: EventCompaction.Builder
+  // Do not edit, code generation overwrites it.
   /** Builder for {@link EventCompaction}. */
   @AutoValue.Builder
   public abstract static class Builder {
 
     @JsonCreator
     static Builder create() {
-      return builder();
+      return EventCompaction.builder();
     }
 
     @JsonProperty("startTimestamp")
@@ -59,5 +66,6 @@ public abstract class EventCompaction {
     public abstract Builder compactedContent(Content compactedContent);
 
     public abstract EventCompaction build();
+    // END_GENERATED_CODE: EventCompaction.Builder
   }
 }
