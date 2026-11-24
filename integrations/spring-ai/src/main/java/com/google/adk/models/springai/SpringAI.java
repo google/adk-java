@@ -249,10 +249,15 @@ public class SpringAI extends BaseLlm {
     private final com.google.adk.models.StreamingResponseAggregator aggregator =
         new com.google.adk.models.StreamingResponseAggregator();
     private final Map<String, String> reasoning = new HashMap<>();
+    // The shared aggregator merges adjacent thought text. Anthropic signs each block
+    // separately, so keep the complete blocks for the final response.
+    private final List<Part> anthropicThinking = new ArrayList<>();
     private @Nullable String modelVersion;
 
     private Flowable<LlmResponse> processChunk(ChatResponse chatResponse) {
-      LlmResponse chunk = messageConverter.toLlmResponse(reasoningDelta(chatResponse));
+      LlmResponse chunk =
+          messageConverter.toLlmResponse(
+              reasoningDelta(chatResponse), /* isStreaming= */ false, anthropicThinking);
       chunk.modelVersion().ifPresent(version -> modelVersion = version);
       // As in Gemini, only the aggregated response reports an error or completes the turn.
       return Flowable.fromOptional(
@@ -303,13 +308,15 @@ public class SpringAI extends BaseLlm {
       Content content = aggregated.content().orElse(null);
       List<Part> parts = content == null ? List.of() : content.parts().orElse(List.of());
       // The aggregator keeps a content without parts as a stream terminator; drop it.
-      if (parts.isEmpty()) {
+      if (parts.isEmpty() && anthropicThinking.isEmpty()) {
         return response.content(null).build();
       }
       // Mutable, like the aggregator's own parts: callbacks may edit them.
-      List<Part> finalParts = new ArrayList<>(parts.size());
+      List<Part> finalParts = new ArrayList<>(anthropicThinking);
       parts.forEach(part -> finalParts.add(withoutThoughtFalse(part)));
-      return response.content(content.toBuilder().parts(finalParts).build()).build();
+      Content.Builder result =
+          content == null ? Content.builder().role("model") : content.toBuilder();
+      return response.content(result.parts(finalParts).build()).build();
     }
   }
 
