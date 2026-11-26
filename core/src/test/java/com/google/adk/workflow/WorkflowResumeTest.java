@@ -344,7 +344,7 @@ public final class WorkflowResumeTest {
     ImmutableList<Event> events =
         session.turn(answer("ask_1", ImmutableMap.of("result", "{\"v\": 1}")));
 
-    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("v", 1L));
+    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("v", 1));
   }
 
   @Test
@@ -1456,7 +1456,7 @@ public final class WorkflowResumeTest {
   }
 
   @Test
-  public void resume_messageOutputNodeWithAnOutputSchema_isRehydratedWithLongIntegers() {
+  public void resume_messageOutputNodeWithAnOutputSchema_isRehydratedWithIntegers() {
     Node chat = new MessageOutputNode("chat", "{\"age\": 42}", AGE_SCHEMA);
     Node ask = longRunningAsk("ask", "ask_1");
     JoinNode join = JoinNode.builder().name("j").build();
@@ -1473,7 +1473,7 @@ public final class WorkflowResumeTest {
 
     assertThat(outputEventAt(events, "wf@1/j@1").output())
         .hasValue(
-            ImmutableMap.of("chat", ImmutableMap.of("age", 42L), "ask", ImmutableMap.of("v", 1)));
+            ImmutableMap.of("chat", ImmutableMap.of("age", 42), "ask", ImmutableMap.of("v", 1)));
   }
 
   @Test

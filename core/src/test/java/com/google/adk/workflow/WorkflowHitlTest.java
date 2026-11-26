@@ -141,7 +141,30 @@ public final class WorkflowHitlTest {
         session.turn(requestAnswer("ask_1", ImmutableMap.of("age", "25")));
 
     // Assert
-    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25L));
+    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25));
+  }
+
+  @Test
+  public void resume_objectAnswerWithQuotedNumbers_reachesTheNodeInTheNarrowestWholeType() {
+    // Arrange
+    Schema integer = Schema.builder().type(Type.Known.INTEGER).build();
+    Schema number = Schema.builder().type(Type.Known.NUMBER).build();
+    Schema sizes =
+        Schema.builder()
+            .type(Type.Known.OBJECT)
+            .properties(ImmutableMap.of("big", integer, "whole", number, "ratio", number))
+            .build();
+    WorkflowSession session = sessionAwaitingAnswer(sizes);
+
+    // Act
+    ImmutableList<Event> events =
+        session.turn(
+            requestAnswer(
+                "ask_1", ImmutableMap.of("big", "2147483648", "whole", "3", "ratio", "1.5")));
+
+    // Assert
+    assertThat(replyInput(events))
+        .isEqualTo(ImmutableMap.of("big", 2147483648L, "whole", 3, "ratio", 1.5));
   }
 
   @Test

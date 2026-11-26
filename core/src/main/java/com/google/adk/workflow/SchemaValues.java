@@ -83,7 +83,7 @@ final class SchemaValues {
    */
   static @Nullable Object check(@Nullable Object value, Schema schema, String what) {
     Object checked = ValueCoercer.coerceValue(jsonForm(value, what), schema, what);
-    // The coercer returns mutable copies and a Long for a converted integer.
+    // The coercer returns mutable copies.
     return checked instanceof Event ? checked : sessionForm(checked, what, /* nullable= */ false);
   }
 

@@ -7526,7 +7526,7 @@ public final class FunctionNodeTest {
     ImmutableList<Event> events =
         session.turn(requestAnswer("age_1", ImmutableMap.of("age", "25")));
 
-    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25L));
+    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25));
   }
 
   @Test
@@ -7911,12 +7911,21 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  public void of_mapPortFedAMessage_readsAJsonIntegerAsALong() {
+  public void of_mapPortFedAMessage_readsAJsonIntegerAsAnInteger() {
     // Act
     Object output = outputOn(counting(), "{\"count\": 42}");
 
+    // Assert: the type a predecessor's output and a stored session hold.
+    assertThat(output).isEqualTo("Integer:42");
+  }
+
+  @Test
+  public void of_mapPortFedAMessage_readsAnIntegerPastTheIntRangeAsALong() {
+    // Act
+    Object output = outputOn(counting(), "{\"count\": 2147483648}");
+
     // Assert
-    assertThat(output).isEqualTo("Long:42");
+    assertThat(output).isEqualTo("Long:2147483648");
   }
 
   @Test
@@ -7929,7 +7938,7 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  public void of_mapPortFedAMessage_readsJsonIntegersInAListAsLongs() {
+  public void of_mapPortFedAMessage_readsJsonIntegersInAListAsIntegers() {
     // Arrange
     FunctionNode<Map<String, Object>, String> counts =
         FunctionNodes.of(
@@ -7946,7 +7955,7 @@ public final class FunctionNodeTest {
     Object output = outputOn(counts, "{\"counts\": [42, 7]}");
 
     // Assert
-    assertThat(output).isEqualTo("Long:42,Long:7");
+    assertThat(output).isEqualTo("Integer:42,Integer:7");
   }
 
   @Test
