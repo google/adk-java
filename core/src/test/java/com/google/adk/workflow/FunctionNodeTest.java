@@ -186,6 +186,8 @@ public final class FunctionNodeTest {
 
   record Order(String id, int quantity) {}
 
+  record Payment(String id, BigDecimal amount) {}
+
   record Price(Number amount) {}
 
   record Reply(String id, Content content) {}
@@ -4277,6 +4279,20 @@ public final class FunctionNodeTest {
   }
 
   @Test
+  public void schemas_bigIntegerAndBigDecimal_getNoNumberSchema() {
+    // Act
+    Optional<Schema> decimalInput = inputSchema(BigDecimal.class);
+    Optional<Schema> integerOutput = outputSchema(BigInteger.class);
+    Optional<Schema> payment = inputSchema(Payment.class);
+
+    // Assert: with no rule of their own, a port gets no schema and a property any value.
+    assertThat(decimalInput).isEmpty();
+    assertThat(integerOutput).isEmpty();
+    assertThat(payment)
+        .hasValue(object(ImmutableMap.of("id", STRING, "amount", ANY), "id", "amount"));
+  }
+
+  @Test
   public void inputSchema_recursiveTypes_areEmptyUnlikeNestedGenerics() {
     // Act
     Optional<Schema> tree = inputSchema(TreeNode.class);
@@ -5031,7 +5047,8 @@ public final class FunctionNodeTest {
     // Arrange
     Map<String, @Nullable Object> values = new HashMap<>();
     values.put("note", null);
-    values.put("huge", new BigInteger("123456789012345678901234567890"));
+    BigInteger huge = new BigInteger("123456789012345678901234567890");
+    values.put("huge", huge);
     values.put("wide", 1L << 40);
     values.put("half", 2.5);
     FunctionNode<Content, Map<String, Object>> numbers =
@@ -5043,7 +5060,7 @@ public final class FunctionNodeTest {
                         "note",
                         nullable(STRING),
                         "huge",
-                        INTEGER,
+                        typed(Type.Known.NUMBER),
                         "wide",
                         INTEGER,
                         "half",
@@ -5059,13 +5076,55 @@ public final class FunctionNodeTest {
     RunResult uncheckedMessageRun = run(chain(reply()));
 
     // Assert
-    assertThat(numbersRun.outputAt("wf@1/numbers@1")).isEqualTo(values);
+    Map<String, @Nullable Object> written = new HashMap<>(values);
+    written.put("huge", huge.doubleValue());
+    assertThat(numbersRun.outputAt("wf@1/numbers@1")).isEqualTo(written);
     assertThat(numbersRun.outputAt("wf@1/numbers@1"))
         .isEqualTo(numbersRun.storedOutputAt("wf@1/numbers@1"));
     assertThat(messageRun.outputAt("wf@1/reply@1"))
         .isEqualTo(uncheckedMessageRun.outputAt("wf@1/reply@1"));
     assertThat(messageRun.outputAt("wf@1/reply@1"))
         .isEqualTo(messageRun.storedOutputAt("wf@1/reply@1"));
+  }
+
+  @Test
+  public void runNode_childWithAnIntegerInputSchemaHandedABigInteger_takesOneInTheLongRange() {
+    // Arrange
+    FunctionNode<Long, String> child =
+        FunctionNodes.builder(Long.class, String.class)
+            .name("child")
+            .inputSchema(INTEGER)
+            .body((ctx, n) -> "Long:" + n)
+            .build();
+
+    // Act
+    RunResult inRange = run(chain(handing(BigInteger.TEN, child)));
+    RunResult pastRange = run(chain(handing(new BigInteger("9223372036854775808"), child)));
+
+    // Assert
+    assertThat(inRange.outputAt("wf@1/parent@1/child@1")).isEqualTo("Long:10");
+    assertThat(pastRange.errorMessage("NodeInputValidationException"))
+        .isEqualTo(
+            "validation error: input of node 'child' does not match its schema: the value is not"
+                + " an integer");
+  }
+
+  @Test
+  public void of_mapOutputHoldingAWholeNumberPastTheDoubleRange_failsTheNode() {
+    // Arrange
+    FunctionNode<Content, Map<String, Object>> huge =
+        FunctionNodes.of(
+            "huge",
+            Content.class,
+            new TypeReference<Map<String, Object>>() {},
+            (ctx, m) -> ImmutableMap.of("n", BigInteger.TEN.pow(400)));
+
+    // Act
+    RunResult result = run(chain(huge));
+
+    // Assert: JSON has no such number, so the node has no output a session could store.
+    assertThat(result.errorMessage("IllegalArgumentException"))
+        .isEqualTo("output of node 'huge' holds a whole number past the double range.");
   }
 
   @Test
@@ -5642,7 +5701,9 @@ public final class FunctionNodeTest {
             WorkflowConfigurationException.class,
             () -> FunctionNodes.of("n", Number.class, String.class, (ctx, in) -> ""));
 
-    assertThat(error).hasMessageThat().contains("Declare the port as Long, Double or BigDecimal");
+    assertThat(error)
+        .hasMessageThat()
+        .contains("Declare the port as Long or Double, or use Object.class.");
   }
 
   @Test
@@ -6886,7 +6947,7 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  public void of_bigIntegerOutput_equalsItsStoredJsonForm() {
+  public void of_bigIntegerOutputPastTheLongRange_isTheDoubleItsStoredJsonFormHolds() {
     BigInteger big = new BigInteger("123456789012345678901234567890");
     FunctionNode<Content, BigInteger> node =
         FunctionNodes.of("big", Content.class, BigInteger.class, (ctx, message) -> big);
@@ -6894,7 +6955,7 @@ public final class FunctionNodeTest {
     RunResult result = run(chain(node));
 
     result.assertCompleted();
-    assertThat(result.outputAt("wf@1/big@1")).isEqualTo(big);
+    assertThat(result.outputAt("wf@1/big@1")).isEqualTo(big.doubleValue());
     assertThat(result.outputAt("wf@1/big@1")).isEqualTo(result.storedOutputAt("wf@1/big@1"));
   }
 
@@ -6910,6 +6971,30 @@ public final class FunctionNodeTest {
     assertThat(result.outputAt("wf@1/decimal@1")).isEqualTo(0.1);
     assertThat(result.outputAt("wf@1/decimal@1"))
         .isEqualTo(result.storedOutputAt("wf@1/decimal@1"));
+  }
+
+  @Test
+  public void of_recordPortWithABigDecimalField_buildsAndOutputsTheAmountAsADouble() {
+    // Arrange
+    FunctionNode<Content, Payment> pay =
+        FunctionNodes.of(
+            "pay",
+            Content.class,
+            Payment.class,
+            (ctx, message) -> new Payment("p1", new BigDecimal("12.50")));
+    FunctionNode<Payment, String> settle =
+        FunctionNodes.of(
+            "settle", Payment.class, String.class, (ctx, p) -> p.id() + " " + p.amount());
+
+    // Act
+    RunResult result = run(chain(pay, settle));
+
+    // Assert: the output's JSON form holds a double, so the next node's BigDecimal loses the scale.
+    result.assertCompleted();
+    assertThat(result.outputAt("wf@1/pay@1"))
+        .isEqualTo(ImmutableMap.of("id", "p1", "amount", 12.5));
+    assertThat(result.outputAt("wf@1/pay@1")).isEqualTo(result.storedOutputAt("wf@1/pay@1"));
+    assertThat(result.outputAt("wf@1/settle@1")).isEqualTo("p1 12.5");
   }
 
   @Test
@@ -7526,7 +7611,7 @@ public final class FunctionNodeTest {
     ImmutableList<Event> events =
         session.turn(requestAnswer("age_1", ImmutableMap.of("age", "25")));
 
-    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25L));
+    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25));
   }
 
   @Test
@@ -7911,25 +7996,46 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  public void of_mapPortFedAMessage_readsAJsonIntegerAsALong() {
+  public void of_mapPortFedAMessage_readsAJsonIntegerAsAnInteger() {
     // Act
     Object output = outputOn(counting(), "{\"count\": 42}");
 
-    // Assert
-    assertThat(output).isEqualTo("Long:42");
+    // Assert: the type a predecessor's output and a stored session hold.
+    assertThat(output).isEqualTo("Integer:42");
   }
 
   @Test
-  public void of_mapPortFedAMessage_readsAnIntegerPastTheLongRangeExactly() {
+  public void of_mapPortFedAMessage_readsAnIntegerPastTheIntRangeAsALong() {
     // Act
-    Object output = outputOn(counting(), "{\"count\": 12345678901234567890}");
+    Object output = outputOn(counting(), "{\"count\": 2147483648}");
 
-    // Assert: ADK Kotlin reads it as a Double, but Java ports can hold an exact BigInteger.
-    assertThat(output).isEqualTo("BigInteger:12345678901234567890");
+    // Assert
+    assertThat(output).isEqualTo("Long:2147483648");
   }
 
   @Test
-  public void of_mapPortFedAMessage_readsJsonIntegersInAListAsLongs() {
+  public void of_mapPortFedAMessage_readsAnIntegerPastTheLongRangeAsTheNearestDouble() {
+    // Arrange
+    FunctionNode<Map<String, Object>, Map<String, Object>> echo =
+        FunctionNodes.of(
+            "echo",
+            new TypeReference<Map<String, Object>>() {},
+            new TypeReference<Map<String, Object>>() {},
+            (ctx, in) -> in);
+
+    // Act
+    Object count = outputOn(counting(), "{\"count\": 12345678901234567890}");
+    RunResult echoed = runOn(chain(echo), "{\"count\": 12345678901234567890}");
+
+    // Assert: as in ADK Kotlin, where JSON has no number type wider than a double.
+    assertThat(count).isEqualTo("Double:1.2345678901234567E19");
+    assertThat(echoed.outputAt("wf@1/echo@1"))
+        .isEqualTo(ImmutableMap.of("count", 1.2345678901234567E19));
+    assertThat(echoed.outputAt("wf@1/echo@1")).isEqualTo(echoed.storedOutputAt("wf@1/echo@1"));
+  }
+
+  @Test
+  public void of_mapPortFedAMessage_readsJsonIntegersInAListAsIntegers() {
     // Arrange
     FunctionNode<Map<String, Object>, String> counts =
         FunctionNodes.of(
@@ -7946,25 +8052,18 @@ public final class FunctionNodeTest {
     Object output = outputOn(counts, "{\"counts\": [42, 7]}");
 
     // Assert
-    assertThat(output).isEqualTo("Long:42,Long:7");
+    assertThat(output).isEqualTo("Integer:42,Integer:7");
   }
 
   @Test
-  public void of_bigIntegerPortFedAWholeNumberPastTheLongRange_readsItExactly() {
+  public void of_bigNumberPortsFedAWholeNumberPastTheLongRange_readTheNearestDouble() {
     // Act
-    Object output = outputOn(describing(BigInteger.class), "12345678901234567890");
+    Object asBigInteger = outputOn(describing(BigInteger.class), "12345678901234567890");
+    Object asBigDecimal = outputOn(describing(BigDecimal.class), "12345678901234567890");
 
-    // Assert
-    assertThat(output).isEqualTo("BigInteger:12345678901234567890");
-  }
-
-  @Test
-  public void of_bigDecimalPortFedAWholeNumberPastTheLongRange_readsItExactly() {
-    // Act
-    Object output = outputOn(describing(BigDecimal.class), "12345678901234567890");
-
-    // Assert
-    assertThat(output).isEqualTo("BigDecimal:12345678901234567890");
+    // Assert: the port reads the message's JSON, which holds the number as a double.
+    assertThat(asBigInteger).isEqualTo("BigInteger:12345678901234567000");
+    assertThat(asBigDecimal).isEqualTo("BigDecimal:1.2345678901234567E+19");
   }
 
   @Test
@@ -7972,6 +8071,7 @@ public final class FunctionNodeTest {
     // Act: a number that is not finite makes the text not JSON, as in ADK Kotlin.
     RunResult inMap = runOn(chain(counting()), "{\"x\": 1e400}");
     RunResult inList = runOn(chain(counting()), "{\"x\": [1, 1e400]}");
+    RunResult wholeNumber = runOn(chain(counting()), "{\"x\": 1" + "0".repeat(400) + "}");
 
     // Assert
     String expected =
@@ -7979,6 +8079,7 @@ public final class FunctionNodeTest {
             + " java.util.Map<java.lang.String,java.lang.Object>.";
     assertThat(inMap.errorMessage("NodeInputValidationException")).isEqualTo(expected);
     assertThat(inList.errorMessage("NodeInputValidationException")).isEqualTo(expected);
+    assertThat(wholeNumber.errorMessage("NodeInputValidationException")).isEqualTo(expected);
   }
 
   @Test

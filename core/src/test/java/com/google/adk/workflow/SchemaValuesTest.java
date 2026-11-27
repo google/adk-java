@@ -28,6 +28,7 @@ import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Type;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -277,6 +278,25 @@ public final class SchemaValuesTest {
     assertThat(error)
         .hasMessageThat()
         .isEqualTo("validation error: " + WHAT + " writes null as java.lang.Object.");
+  }
+
+  @Test
+  public void check_bigIntegerPastTheLongRange_failsIntegerAndPassesNumberAsADouble() {
+    // Arrange
+    BigInteger big = new BigInteger("12345678901234567890");
+
+    // Act
+    Object number = SchemaValues.check(big, typed(Type.Known.NUMBER), WHAT);
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> SchemaValues.check(big, INTEGER, WHAT));
+
+    // Assert: as in ADK Kotlin, where JSON has no number type wider than a double.
+    assertThat(number).isEqualTo(1.2345678901234567E19);
+    assertThat(error)
+        .hasMessageThat()
+        .isEqualTo(
+            "validation error: output of node 'n' does not match its schema: the value is not an"
+                + " integer");
   }
 
   @Test

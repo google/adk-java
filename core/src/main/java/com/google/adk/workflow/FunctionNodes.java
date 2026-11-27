@@ -41,6 +41,9 @@ import org.jspecify.annotations.Nullable;
  *       Other ports drop them.
  * </ul>
  *
+ * <p>A port value passes through its JSON form, which keeps a number only as a plain JSON number,
+ * so carry an exact decimal or a big integer as a {@code String}.
+ *
  * <p>A node's body asks the user for input with {@link #requestInput}.
  */
 @Experimental

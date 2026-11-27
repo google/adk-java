@@ -38,7 +38,7 @@ import org.jspecify.annotations.Nullable;
  *       {@link Content} intact so the schema reads text or JSON.
  *   <li>Validate: runs {@link ValueCoercer} to check the schema and convert literals and messages.
  *   <li>Session form: encodes the mutable result into unmodifiable collections, {@code Integer} (or
- *       {@code Long}, {@code BigInteger}) for integral JSON numbers, else finite {@code Double}.
+ *       {@code Long}) for a whole number in the long range, else finite {@code Double}.
  * </ol>
  *
  * <pre>{@code
@@ -83,7 +83,7 @@ final class SchemaValues {
    */
   static @Nullable Object check(@Nullable Object value, Schema schema, String what) {
     Object checked = ValueCoercer.coerceValue(jsonForm(value, what), schema, what);
-    // The coercer returns mutable copies and a Long for a converted integer.
+    // The coercer returns mutable copies.
     return checked instanceof Event ? checked : sessionForm(checked, what, /* nullable= */ false);
   }
 

@@ -54,6 +54,7 @@ import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.schedulers.Schedulers;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
@@ -312,6 +313,17 @@ public final class AgentToolTest {
         agentTool.runAsync(ImmutableMap.of("request", "test"), toolContext).blockingGet();
 
     assertThat(result).containsExactly("result", ImmutableList.of("a", "b"));
+  }
+
+  @Test
+  public void call_withAWholeNumberPastTheLongRange_returnsItExactly() throws Exception {
+    BigInteger big = new BigInteger("12345678901234567890");
+
+    Map<String, Object> asInteger = resultFor(Schema.builder().type("INTEGER").build(), big);
+    Map<String, Object> asNumber = resultFor(Schema.builder().type("NUMBER").build(), big);
+
+    assertThat(asInteger).containsExactly("result", big);
+    assertThat(asNumber).containsExactly("result", big);
   }
 
   @Test
@@ -1105,6 +1117,23 @@ public final class AgentToolTest {
     // parent invocation's providers rather than from UUID.randomUUID() / the wall clock.
     assertThat(uuidDraws.get()).isAtLeast(3);
     assertThat(clockReads.get()).isAtLeast(1);
+  }
+
+  /** Returns what an agent tool with {@code outputSchema} returns for a model answer {@code n}. */
+  private Map<String, Object> resultFor(Schema outputSchema, Object n) {
+    LlmAgent testAgent =
+        createTestAgentBuilder(
+                createTestLlm(
+                    LlmResponse.builder()
+                        .content(Content.fromParts(Part.fromText(String.valueOf(n))))
+                        .build()))
+            .name("agent_name")
+            .description("agent description")
+            .outputSchema(outputSchema)
+            .build();
+    return AgentTool.create(testAgent)
+        .runAsync(ImmutableMap.of("request", "test"), createToolContext(testAgent))
+        .blockingGet();
   }
 
   private ToolContext createToolContext(BaseAgent agent) {

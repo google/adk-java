@@ -220,18 +220,23 @@ final class ValueCoercer {
     return result;
   }
 
-  /** Returns {@code value} as an integer; an integral number keeps its type. */
+  /**
+   * Returns {@code value} as an integer; an int, long, short or byte keeps its type, and a
+   * converted one is an {@code Integer} if it fits, else a {@code Long}. As in ADK Kotlin, a whole
+   * number past the long range is not one, since JSON carries it as a double.
+   */
   private static @Nullable Object integerValue(Object value) {
-    // INTEGER sets no width, so any BigInteger fits; narrower ports check range when decoding.
     if (value instanceof Integer
         || value instanceof Long
         || value instanceof Short
-        || value instanceof Byte
-        || value instanceof BigInteger) {
+        || value instanceof Byte) {
       return value;
     }
+    if (value instanceof BigInteger whole) {
+      return whole.bitLength() < Long.SIZE ? narrowed(whole.longValue()) : null;
+    }
     return value instanceof Double || value instanceof Float || value instanceof String
-        ? PortScalars.integerLiteral(value)
+        ? narrowed(PortScalars.integerLiteral(value))
         : null;
   }
 
@@ -240,7 +245,17 @@ final class ValueCoercer {
     if (value instanceof Double || value instanceof Float) {
       return Double.isFinite(((Number) value).doubleValue()) ? value : null;
     }
-    return value instanceof Number ? value : PortScalars.numberLiteral(value);
+    return value instanceof Number ? value : narrowed(PortScalars.numberLiteral(value));
+  }
+
+  /**
+   * Returns a whole {@code Long} that fits an int as the {@code Integer} a stored session reads.
+   */
+  private static @Nullable Number narrowed(@Nullable Number number) {
+    if (number instanceof Long whole && whole.intValue() == whole) {
+      return whole.intValue();
+    }
+    return number;
   }
 
   private static String at(String path) {

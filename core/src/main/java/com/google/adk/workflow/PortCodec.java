@@ -359,7 +359,7 @@ final class PortCodec<T> {
     }
     String fix;
     if (Number.class.isAssignableFrom(type.getRawClass())) {
-      fix = "Declare the port as Long, Double or BigDecimal, or use Object.class.";
+      fix = "Declare the port as Long or Double, or use Object.class.";
     } else if (CharSequence.class.isAssignableFrom(type.getRawClass())) {
       fix = "Declare the port as String.";
     } else {
@@ -566,12 +566,11 @@ final class PortCodec<T> {
 
   /**
    * Returns {@code value} in JSON form, with the value types a stored session reads back: maps and
-   * lists (unmodifiable here), strings, booleans, nulls, {@code Integer}, {@code Long} or {@code
-   * BigInteger} for a whole number, and {@code Double} for any other number, a {@code BigDecimal}
-   * included.
+   * lists (unmodifiable here), strings, booleans, nulls, {@code Integer} or {@code Long} for a
+   * whole number in the long range, and {@code Double} for any other number, as in ADK Kotlin.
    *
    * @throws IllegalArgumentException if {@code value} is not of this port's type, has no JSON form,
-   *     holds a NaN or infinite number, or writes null
+   *     holds a NaN, an infinite number or a whole number past the double range, or writes null
    */
   @Nullable Object encode(@Nullable Object value, String what) {
     Object json = encodeNullable(value, what);
@@ -678,6 +677,20 @@ final class PortCodec<T> {
     return !type.isContainerType() && (trustGenericFields || !type.hasGenericTypes());
   }
 
+  /**
+   * Returns a whole number as a stored session reads it: an {@code Integer} or {@code Long} if it
+   * fits, else the nearest double, which is infinite past the double range, as in ADK Kotlin.
+   */
+  static Number wholeNumber(JsonNode node) {
+    if (node.canConvertToInt()) {
+      return node.intValue();
+    }
+    if (node.canConvertToLong()) {
+      return node.longValue();
+    }
+    return node.doubleValue();
+  }
+
   /** Returns {@code node} as the values a stored session reads back, collections unmodifiable. */
   private static @Nullable Object jsonNative(JsonNode node, String what) {
     if (node.isObject()) {
@@ -691,20 +704,20 @@ final class PortCodec<T> {
       node.forEach(item -> list.add(jsonNative(item, what)));
       return Collections.unmodifiableList(list);
     }
-    if (node.isIntegralNumber()) {
-      return node.canConvertToInt()
-          ? node.intValue()
-          : node.canConvertToLong() ? node.longValue() : node.bigIntegerValue();
-    }
     if (node.isNumber()) {
       // Widening a float adds digits it never had.
-      double number =
-          node.isFloat()
-              ? Double.parseDouble(Float.toString(node.floatValue()))
-              : node.doubleValue();
-      if (!Double.isFinite(number)) {
+      Number number =
+          node.isIntegralNumber()
+              ? wholeNumber(node)
+              : node.isFloat()
+                  ? Double.parseDouble(Float.toString(node.floatValue()))
+                  : node.doubleValue();
+      if (!Double.isFinite(number.doubleValue())) {
         throw new IllegalArgumentException(
-            what + " holds a NaN or infinite number, which JSON lacks.");
+            what
+                + (node.isIntegralNumber()
+                    ? " holds a whole number past the double range."
+                    : " holds a NaN or infinite number, which JSON lacks."));
       }
       return number;
     }

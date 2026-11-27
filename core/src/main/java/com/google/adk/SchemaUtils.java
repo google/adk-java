@@ -16,6 +16,7 @@
 
 package com.google.adk;
 
+import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectReader;
@@ -159,7 +160,9 @@ public final class SchemaUtils {
   /**
    * Parses model text as one JSON value against {@code schema}, or returns the text itself if that
    * fails and the schema accepts a string. Returns {@code null} for blank text or a JSON null the
-   * schema allows, and fills omitted properties of a parsed value with their schema defaults.
+   * schema allows, and fills omitted properties of a parsed value with their schema defaults. As
+   * for a workflow value, a whole number past the long range reads as the nearest double, and a
+   * number that is not finite as a double makes the text not JSON.
    *
    * <p>This method is only for use by Agent Development Kit.
    *
@@ -171,7 +174,7 @@ public final class SchemaUtils {
     }
     String reason;
     try {
-      Object value = readStrictJson(output);
+      Object value = withDoubles(readStrictJson(output));
       reason = mismatch(value, schema);
       if (reason == null) {
         return fillDefaults(value, schema);
@@ -203,13 +206,59 @@ public final class SchemaUtils {
   }
 
   /**
+   * Returns a value Jackson read with each {@code BigInteger} in it as the nearest double, as ADK
+   * Kotlin reads a workflow value.
+   *
+   * @throws JsonProcessingException if a number is not finite as a double, which makes the text not
+   *     JSON
+   */
+  private static @Nullable Object withDoubles(@Nullable Object value)
+      throws JsonProcessingException {
+    if (value instanceof Map<?, ?> map) {
+      Map<Object, @Nullable Object> result = new LinkedHashMap<>();
+      for (Map.Entry<?, ?> entry : map.entrySet()) {
+        result.put(entry.getKey(), withDoubles(entry.getValue()));
+      }
+      return result;
+    }
+    if (value instanceof List<?> list) {
+      List<@Nullable Object> result = new ArrayList<>(list.size());
+      for (Object item : list) {
+        result.add(withDoubles(item));
+      }
+      return result;
+    }
+    Object number = value instanceof BigInteger whole ? whole.doubleValue() : value;
+    if (number instanceof Double d && !Double.isFinite(d)) {
+      throw new JsonParseException(null, "A number is not finite as a double.");
+    }
+    return number;
+  }
+
+  /**
    * Returns why {@code value} does not match {@code schema}, enum values included, or empty if it
-   * does. The reason names parts of the schema but never the value, which comes from the user.
+   * does. A number not finite as a double fails anywhere, even where the schema takes any value, as
+   * a workflow value cannot hold it. The reason names parts of the schema but never the value,
+   * which comes from the user.
    *
    * <p>This method is only for use by Agent Development Kit.
    */
   public static Optional<String> findMismatch(@Nullable Object value, Schema schema) {
-    return Optional.ofNullable(mismatch(value, schema, /* strict= */ true));
+    String reason = mismatch(value, schema, /* strict= */ true);
+    if (reason == null && holdsNonFiniteNumber(value)) {
+      reason = "it holds a number that is not finite as a double";
+    }
+    return Optional.ofNullable(reason);
+  }
+
+  private static boolean holdsNonFiniteNumber(@Nullable Object value) {
+    if (value instanceof Map<?, ?> map) {
+      return map.values().stream().anyMatch(SchemaUtils::holdsNonFiniteNumber);
+    }
+    if (value instanceof List<?> list) {
+      return list.stream().anyMatch(SchemaUtils::holdsNonFiniteNumber);
+    }
+    return value instanceof Number number && !Double.isFinite(number.doubleValue());
   }
 
   /**
@@ -403,7 +452,8 @@ public final class SchemaUtils {
 
   /**
    * Returns why {@code value} does not match. If {@code strict}, it also checks enum values at any
-   * depth and the items of a list under an untyped schema, as a workflow node's schema check does.
+   * depth, the items of a list under an untyped schema, and the range of a number, as a workflow
+   * node's schema check does.
    */
   private static @Nullable String mismatch(@Nullable Object value, Schema schema, boolean strict) {
     if (value == null && schema.nullable().orElse(false)) {
@@ -442,8 +492,10 @@ public final class SchemaUtils {
                   || value instanceof Long
                   || value instanceof Short
                   || value instanceof Byte
-                  || value instanceof BigInteger;
-          case NUMBER -> value instanceof Number;
+                  || (value instanceof BigInteger whole
+                      && (!strict || whole.bitLength() < Long.SIZE));
+          case NUMBER ->
+              value instanceof Number number && (!strict || Double.isFinite(number.doubleValue()));
           case BOOLEAN -> value instanceof Boolean;
           case NULL -> value == null;
           case ARRAY -> {

@@ -39,6 +39,7 @@ public final class SchemaUtilsTest {
 
   private static final Schema INTEGER = Schema.builder().type("INTEGER").build();
   private static final Schema STRING = Schema.builder().type("STRING").build();
+  private static final Schema NUMBER = Schema.builder().type("NUMBER").build();
 
   @Test
   public void validateMapOnSchema_nullableField_allowsNull() {
@@ -337,9 +338,39 @@ public final class SchemaUtilsTest {
   }
 
   @Test
-  public void findMismatch_bigIntegerForAnIntegerSchema_matches() {
-    assertThat(SchemaUtils.findMismatch(new BigInteger("123456789012345678901"), INTEGER))
-        .isEmpty();
+  public void findMismatch_bigIntegerInTheLongRangeForAnIntegerSchema_matches() {
+    assertThat(SchemaUtils.findMismatch(BigInteger.valueOf(Long.MAX_VALUE), INTEGER)).isEmpty();
+  }
+
+  @Test
+  public void findMismatch_bigIntegerPastTheLongRangeForAnIntegerSchema_explainsIt() {
+    assertThat(SchemaUtils.findMismatch(new BigInteger("12345678901234567890"), INTEGER))
+        .hasValue("it is not of the schema's type INTEGER");
+  }
+
+  @Test
+  public void findMismatch_numberPastTheDoubleRangeWhereTheSchemaTakesAnyValue_explainsIt() {
+    String reason = "it holds a number that is not finite as a double";
+    Schema openObject = Schema.builder().type("OBJECT").build();
+    Schema openArray = Schema.builder().type("ARRAY").build();
+
+    assertThat(SchemaUtils.findMismatch(BigInteger.TEN.pow(400), Schema.builder().build()))
+        .hasValue(reason);
+    assertThat(SchemaUtils.findMismatch(ImmutableMap.of("x", Double.NaN), openObject))
+        .hasValue(reason);
+    assertThat(SchemaUtils.findMismatch(ImmutableList.of(BigInteger.TEN.pow(400)), openArray))
+        .hasValue(reason);
+    assertThat(SchemaUtils.findMismatch(ImmutableList.of(1, 2.5), openArray)).isEmpty();
+  }
+
+  @Test
+  public void findMismatch_numberPastTheDoubleRangeForANumberSchema_explainsIt() {
+    Schema number = Schema.builder().type("NUMBER").build();
+
+    assertThat(SchemaUtils.findMismatch(BigInteger.TEN.pow(400), number))
+        .hasValue("it is not of the schema's type NUMBER");
+    assertThat(SchemaUtils.findMismatch(Double.POSITIVE_INFINITY, number)).isPresent();
+    assertThat(SchemaUtils.findMismatch(new BigInteger("12345678901234567890"), number)).isEmpty();
   }
 
   @Test
@@ -435,6 +466,51 @@ public final class SchemaUtilsTest {
     Schema schema = Schema.builder().anyOf(ImmutableList.of(INTEGER, STRING)).build();
 
     assertThat(SchemaUtils.parseModelOutput("seven", schema)).isEqualTo("seven");
+  }
+
+  @Test
+  public void parseModelOutput_wholeNumberPastTheLongRange_readsTheNearestDouble() {
+    Schema schema =
+        Schema.builder().type("OBJECT").properties(ImmutableMap.of("n", NUMBER)).build();
+
+    Object output = SchemaUtils.parseModelOutput("{\"n\": 12345678901234567890}", schema);
+
+    assertThat(output).isEqualTo(ImmutableMap.of("n", 1.2345678901234567E19));
+  }
+
+  @Test
+  public void parseModelOutput_wholeNumberPastTheLongRangeInAList_readsTheNearestDouble() {
+    Schema schema = Schema.builder().type("ARRAY").items(NUMBER).build();
+
+    Object output = SchemaUtils.parseModelOutput("[12345678901234567890]", schema);
+
+    assertThat(output).isEqualTo(ImmutableList.of(1.2345678901234567E19));
+  }
+
+  @Test
+  public void parseModelOutput_wholeNumberPastTheLongRangeForAnIntegerSchema_throws() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SchemaUtils.parseModelOutput("12345678901234567890", INTEGER));
+
+    assertThat(thrown).hasMessageThat().contains("it is not of the schema's type INTEGER");
+  }
+
+  @Test
+  public void parseModelOutput_numberPastTheDoubleRange_isNotJson() {
+    String wholeNumber = "1" + "0".repeat(400);
+
+    IllegalArgumentException whole =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SchemaUtils.parseModelOutput(wholeNumber, NUMBER));
+    IllegalArgumentException exponent =
+        assertThrows(
+            IllegalArgumentException.class, () -> SchemaUtils.parseModelOutput("1e400", NUMBER));
+
+    assertThat(whole).hasMessageThat().contains("it is not JSON");
+    assertThat(exponent).hasMessageThat().contains("it is not JSON");
   }
 
   @Test

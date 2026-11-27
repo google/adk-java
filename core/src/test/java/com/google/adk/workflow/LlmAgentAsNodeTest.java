@@ -628,6 +628,33 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
+  public void
+      runAsync_singleTurnNodeWithAnOutputSchema_readsAWholeNumberPastTheLongRangeAsADouble() {
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("count", Schema.builder().type("NUMBER").build()))
+            .build();
+    LlmAgent agent = schemaAgent(schema, "{\"count\": 12345678901234567890}").build();
+
+    NodeRun nodeRun = runWithSuccessor(agent);
+
+    // As in ADK Kotlin, where JSON has no number type wider than a double.
+    assertThat(nodeRun.output()).isEqualTo(ImmutableMap.of("count", 1.2345678901234567E19));
+  }
+
+  @Test
+  public void runAsync_wholeNumberPastTheLongRangeForAnIntegerSchema_failsWithoutQuotingIt() {
+    Schema schema = Schema.builder().type("INTEGER").build();
+    LlmAgent agent = schemaAgent(schema, "12345678901234567890").build();
+
+    var thrown = assertThrows(IllegalArgumentException.class, () -> runWithSuccessor(agent));
+
+    assertThat(thrown).hasMessageThat().contains("is not of the schema's type INTEGER");
+    assertThat(thrown).hasMessageThat().doesNotContain("12345678901234567890");
+  }
+
+  @Test
   public void runAsync_singleTurnNodeThatTransfers_givesTheTargetsReplyAndSavesItToOutputKey() {
     LlmAgent helper = LlmAgent.builder().name("helper").model(modelAnswering("help")).build();
     TestLlm routerModel =

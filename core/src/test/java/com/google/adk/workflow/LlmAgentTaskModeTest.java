@@ -56,6 +56,7 @@ import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Type;
+import java.math.BigInteger;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -271,6 +272,74 @@ public final class LlmAgentTaskModeTest {
                 + " the mandatory parameters with correct types.");
     assertThat(outputEventAt(events, "wf@1/after@1").output())
         .hasValue(ImmutableMap.of("received", ImmutableList.of("red")));
+  }
+
+  @Test
+  public void
+      taskAgentWithAnIntegerOutputSchema_finishingPastTheLongRange_getsAnErrorAndCanRetry() {
+    // The GenAI SDK reads such a function-call argument as a BigInteger.
+    TestLlm model =
+        TestLlm.create(
+            finishTask(ImmutableMap.of("result", new BigInteger("12345678901234567890"))),
+            finishTask(ImmutableMap.of("result", 42)));
+    LlmAgent task =
+        task(model).outputSchema(Schema.builder().type("INTEGER").build()).outputKey("n").build();
+    WorkflowSession session = new WorkflowSession(withSuccessor(task));
+
+    ImmutableList<Event> events = session.turn(go());
+
+    assertThat(errorsIn(model.getLastRequest().contents()))
+        .containsExactly(
+            "Invoking `finish_task()` failed due to validation errors:\n"
+                + "finish_task argument 'result': it is not of the schema's type INTEGER\n"
+                + "You could retry calling this tool, but it is IMPORTANT for you to provide all"
+                + " the mandatory parameters with correct types.");
+    assertThat(outputEventAt(events, "wf@1/after@1").output())
+        .hasValue(ImmutableMap.of("received", 42));
+    assertThat(stateValues(session.storedEvents(), "n")).containsExactly(42);
+  }
+
+  @Test
+  public void
+      taskAgentWithANumberOutputSchema_finishingPastTheDoubleRange_getsAnErrorAndCanRetry() {
+    TestLlm model =
+        TestLlm.create(
+            finishTask(ImmutableMap.of("result", BigInteger.TEN.pow(400))),
+            finishTask(ImmutableMap.of("result", 2.5)));
+    LlmAgent task = task(model).outputSchema(Schema.builder().type("NUMBER").build()).build();
+    WorkflowSession session = new WorkflowSession(withSuccessor(task));
+
+    ImmutableList<Event> events = session.turn(go());
+
+    assertThat(errorsIn(model.getLastRequest().contents())).hasSize(1);
+    assertThat(outputEventAt(events, "wf@1/after@1").output())
+        .hasValue(ImmutableMap.of("received", 2.5));
+  }
+
+  @Test
+  public void taskAgentWithAnUntypedProperty_finishingPastTheDoubleRange_getsAnErrorAndCanRetry() {
+    Schema data =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("data", Schema.builder().build()))
+            .build();
+    TestLlm model =
+        TestLlm.create(
+            finishTask(ImmutableMap.of("data", BigInteger.TEN.pow(400))),
+            finishTask(ImmutableMap.of("data", 1)));
+    LlmAgent task = task(model).outputSchema(data).build();
+    WorkflowSession session = new WorkflowSession(withSuccessor(task));
+
+    ImmutableList<Event> events = session.turn(go());
+
+    assertThat(errorsIn(model.getLastRequest().contents()))
+        .containsExactly(
+            "Invoking `finish_task()` failed due to validation errors:\n"
+                + "finish_task arguments: it holds a number that is not finite as a double\n"
+                + "You could retry calling this tool, but it is IMPORTANT for you to provide all"
+                + " the mandatory parameters with correct types.");
+    assertThat(outputEventAt(events, "wf@1/after@1").output())
+        .hasValue(ImmutableMap.of("received", ImmutableMap.of("data", 1)));
   }
 
   @Test

@@ -71,7 +71,6 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
-import java.math.BigInteger;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -141,7 +140,7 @@ public final class ToolNodesTest {
   public void runNode_jsonObjectText_parsesItIntoArguments() {
     Object output = run(FakeTool.echo("mock_tool"), "  {\"param_a\": 1, \"param_b\": \"value\"}  ");
 
-    assertThat(output).isEqualTo(ImmutableMap.of("param_a", 1L, "param_b", "value"));
+    assertThat(output).isEqualTo(ImmutableMap.of("param_a", 1, "param_b", "value"));
   }
 
   @Test
@@ -165,14 +164,14 @@ public final class ToolNodesTest {
 
     Object output = run(FakeTool.echo("mock_tool"), content);
 
-    assertThat(output).isEqualTo(ImmutableMap.of("x", 1L));
+    assertThat(output).isEqualTo(ImmutableMap.of("x", 1));
   }
 
   @Test
-  public void runNode_jsonObjectTextWithAWholeNumberPastTheLongRange_keepsItExact() {
+  public void runNode_jsonObjectTextWithAWholeNumberPastTheLongRange_readsTheNearestDouble() {
     Object output = run(FakeTool.echo("mock_tool"), "{\"x\": 12345678901234567890}");
 
-    assertThat(output).isEqualTo(ImmutableMap.of("x", new BigInteger("12345678901234567890")));
+    assertThat(output).isEqualTo(ImmutableMap.of("x", 1.2345678901234567E19));
   }
 
   @Test

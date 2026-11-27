@@ -71,6 +71,7 @@ import io.opentelemetry.sdk.trace.data.SpanData;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -170,6 +171,18 @@ public final class LlmAgentTest {
     List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
 
     assertThat(getOnlyElement(events).actions().stateDelta()).containsEntry("answer", 7);
+  }
+
+  @Test
+  public void testRun_withOutputKeyAndAWholeNumberPastTheLongRange_savesItExactly() {
+    // Unlike a single-turn workflow node, which reads it as the nearest double.
+    BigInteger big = new BigInteger("12345678901234567890");
+
+    Object asInteger = savedAnswer(Schema.builder().type("INTEGER").build(), big.toString());
+    Object asNumber = savedAnswer(Schema.builder().type("NUMBER").build(), big.toString());
+
+    assertThat(asInteger).isEqualTo(big);
+    assertThat(asNumber).isEqualTo(big);
   }
 
   @Test
@@ -793,6 +806,17 @@ public final class LlmAgentTest {
         .runConfig(RunConfig.builder().build())
         .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
         .build();
+  }
+
+  /** Returns what an agent with {@code outputSchema} saves to its output key for {@code answer}. */
+  private static Object savedAnswer(Schema outputSchema, String answer) {
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse(answer)))
+            .outputSchema(outputSchema)
+            .outputKey("answer")
+            .build();
+    List<Event> events = agent.runAsync(createInvocationContext(agent)).toList().blockingGet();
+    return getOnlyElement(events).actions().stateDelta().get("answer");
   }
 
   /**
