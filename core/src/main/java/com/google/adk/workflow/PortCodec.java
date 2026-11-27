@@ -359,7 +359,7 @@ final class PortCodec<T> {
     }
     String fix;
     if (Number.class.isAssignableFrom(type.getRawClass())) {
-      fix = "Declare the port as Long, Double or BigDecimal, or use Object.class.";
+      fix = "Declare the port as Long or Double, or use Object.class.";
     } else if (CharSequence.class.isAssignableFrom(type.getRawClass())) {
       fix = "Declare the port as String.";
     } else {
@@ -678,6 +678,14 @@ final class PortCodec<T> {
     return !type.isContainerType() && (trustGenericFields || !type.hasGenericTypes());
   }
 
+  /** Returns a whole number as a stored session reads it: the narrowest type that holds it. */
+  static Number wholeNumber(JsonNode node) {
+    if (node.canConvertToInt()) {
+      return node.intValue();
+    }
+    return node.canConvertToLong() ? node.longValue() : node.bigIntegerValue();
+  }
+
   /** Returns {@code node} as the values a stored session reads back, collections unmodifiable. */
   private static @Nullable Object jsonNative(JsonNode node, String what) {
     if (node.isObject()) {
@@ -692,9 +700,7 @@ final class PortCodec<T> {
       return Collections.unmodifiableList(list);
     }
     if (node.isIntegralNumber()) {
-      return node.canConvertToInt()
-          ? node.intValue()
-          : node.canConvertToLong() ? node.longValue() : node.bigIntegerValue();
+      return wholeNumber(node);
     }
     if (node.isNumber()) {
       // Widening a float adds digits it never had.

@@ -1004,7 +1004,7 @@ public final class ResumeScanTest {
             COUNT_SCHEMA, ImmutableMap.of("result", "{\"count\": \"1\"}"), "ask_1");
 
     // Assert
-    assertThat(answer).isEqualTo(ImmutableMap.of("count", 1L));
+    assertThat(answer).isEqualTo(ImmutableMap.of("count", 1));
   }
 
   @Test

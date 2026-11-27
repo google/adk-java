@@ -141,7 +141,7 @@ public final class ToolNodesTest {
   public void runNode_jsonObjectText_parsesItIntoArguments() {
     Object output = run(FakeTool.echo("mock_tool"), "  {\"param_a\": 1, \"param_b\": \"value\"}  ");
 
-    assertThat(output).isEqualTo(ImmutableMap.of("param_a", 1L, "param_b", "value"));
+    assertThat(output).isEqualTo(ImmutableMap.of("param_a", 1, "param_b", "value"));
   }
 
   @Test
@@ -165,7 +165,7 @@ public final class ToolNodesTest {
 
     Object output = run(FakeTool.echo("mock_tool"), content);
 
-    assertThat(output).isEqualTo(ImmutableMap.of("x", 1L));
+    assertThat(output).isEqualTo(ImmutableMap.of("x", 1));
   }
 
   @Test

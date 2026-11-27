@@ -186,6 +186,8 @@ public final class FunctionNodeTest {
 
   record Order(String id, int quantity) {}
 
+  record Payment(String id, BigDecimal amount) {}
+
   record Price(Number amount) {}
 
   record Reply(String id, Content content) {}
@@ -4277,6 +4279,20 @@ public final class FunctionNodeTest {
   }
 
   @Test
+  public void schemas_bigIntegerAndBigDecimal_getNoNumberSchema() {
+    // Act
+    Optional<Schema> decimalInput = inputSchema(BigDecimal.class);
+    Optional<Schema> integerOutput = outputSchema(BigInteger.class);
+    Optional<Schema> payment = inputSchema(Payment.class);
+
+    // Assert: with no rule of their own, a port gets no schema and a property any value.
+    assertThat(decimalInput).isEmpty();
+    assertThat(integerOutput).isEmpty();
+    assertThat(payment)
+        .hasValue(object(ImmutableMap.of("id", STRING, "amount", ANY), "id", "amount"));
+  }
+
+  @Test
   public void inputSchema_recursiveTypes_areEmptyUnlikeNestedGenerics() {
     // Act
     Optional<Schema> tree = inputSchema(TreeNode.class);
@@ -5642,7 +5658,9 @@ public final class FunctionNodeTest {
             WorkflowConfigurationException.class,
             () -> FunctionNodes.of("n", Number.class, String.class, (ctx, in) -> ""));
 
-    assertThat(error).hasMessageThat().contains("Declare the port as Long, Double or BigDecimal");
+    assertThat(error)
+        .hasMessageThat()
+        .contains("Declare the port as Long or Double, or use Object.class.");
   }
 
   @Test
@@ -6913,6 +6931,30 @@ public final class FunctionNodeTest {
   }
 
   @Test
+  public void of_recordPortWithABigDecimalField_buildsAndOutputsTheAmountAsADouble() {
+    // Arrange
+    FunctionNode<Content, Payment> pay =
+        FunctionNodes.of(
+            "pay",
+            Content.class,
+            Payment.class,
+            (ctx, message) -> new Payment("p1", new BigDecimal("12.50")));
+    FunctionNode<Payment, String> settle =
+        FunctionNodes.of(
+            "settle", Payment.class, String.class, (ctx, p) -> p.id() + " " + p.amount());
+
+    // Act
+    RunResult result = run(chain(pay, settle));
+
+    // Assert: the output's JSON form holds a double, so the next node's BigDecimal loses the scale.
+    result.assertCompleted();
+    assertThat(result.outputAt("wf@1/pay@1"))
+        .isEqualTo(ImmutableMap.of("id", "p1", "amount", 12.5));
+    assertThat(result.outputAt("wf@1/pay@1")).isEqualTo(result.storedOutputAt("wf@1/pay@1"));
+    assertThat(result.outputAt("wf@1/settle@1")).isEqualTo("p1 12.5");
+  }
+
+  @Test
   public void of_floatOutput_equalsItsStoredJsonForm() {
     FunctionNode<Content, Float> node =
         FunctionNodes.of("float", Content.class, Float.class, (ctx, message) -> 0.1f);
@@ -7526,7 +7568,7 @@ public final class FunctionNodeTest {
     ImmutableList<Event> events =
         session.turn(requestAnswer("age_1", ImmutableMap.of("age", "25")));
 
-    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25L));
+    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25));
   }
 
   @Test
@@ -7911,12 +7953,21 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  public void of_mapPortFedAMessage_readsAJsonIntegerAsALong() {
+  public void of_mapPortFedAMessage_readsAJsonIntegerAsAnInteger() {
     // Act
     Object output = outputOn(counting(), "{\"count\": 42}");
 
+    // Assert: the type a predecessor's output and a stored session hold.
+    assertThat(output).isEqualTo("Integer:42");
+  }
+
+  @Test
+  public void of_mapPortFedAMessage_readsAnIntegerPastTheIntRangeAsALong() {
+    // Act
+    Object output = outputOn(counting(), "{\"count\": 2147483648}");
+
     // Assert
-    assertThat(output).isEqualTo("Long:42");
+    assertThat(output).isEqualTo("Long:2147483648");
   }
 
   @Test
@@ -7929,7 +7980,7 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  public void of_mapPortFedAMessage_readsJsonIntegersInAListAsLongs() {
+  public void of_mapPortFedAMessage_readsJsonIntegersInAListAsIntegers() {
     // Arrange
     FunctionNode<Map<String, Object>, String> counts =
         FunctionNodes.of(
@@ -7946,7 +7997,7 @@ public final class FunctionNodeTest {
     Object output = outputOn(counts, "{\"counts\": [42, 7]}");
 
     // Assert
-    assertThat(output).isEqualTo("Long:42,Long:7");
+    assertThat(output).isEqualTo("Integer:42,Integer:7");
   }
 
   @Test

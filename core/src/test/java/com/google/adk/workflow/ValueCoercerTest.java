@@ -70,7 +70,7 @@ public final class ValueCoercerTest {
     Object withoutDefault = check(ImmutableMap.of(), limit);
 
     // Assert
-    assertThat(checked).isEqualTo(ImmutableMap.of("count", 1L, "extra", "x"));
+    assertThat(checked).isEqualTo(ImmutableMap.of("count", 1, "extra", "x"));
     assertThat(input).containsExactly("count", "1", "extra", "x");
     assertThat(withoutDefault).isEqualTo(ImmutableMap.of());
     assertRejects(COUNT, "{\"count\": 1}", ImmutableList.of());
@@ -83,14 +83,16 @@ public final class ValueCoercerTest {
     List<?> integers =
         checkEach(
             INTEGER, 42, 42L, (short) 4, (byte) 2, BigInteger.TEN, large, 42.0, 42f, "1e2", "4.0");
-    List<?> numbers = checkEach(NUMBER, 3, 1.5, 1.5f, "1.5", "3");
+    List<?> pastInt = checkEach(INTEGER, "2147483648", 2147483648.0, "-2147483649");
+    List<?> numbers = checkEach(NUMBER, 3, 1.5, 1.5f, "1.5", "3", "2147483648");
     List<?> booleans = checkEach(BOOLEAN, true, "false");
 
     // Assert
     assertThat(integers)
-        .containsExactly(42, 42L, (short) 4, (byte) 2, BigInteger.TEN, large, 42L, 42L, 100L, 4L)
+        .containsExactly(42, 42L, (short) 4, (byte) 2, BigInteger.TEN, large, 42, 42, 100, 4)
         .inOrder();
-    assertThat(numbers).containsExactly(3, 1.5, 1.5f, 1.5, 3L).inOrder();
+    assertThat(pastInt).containsExactly(2147483648L, 2147483648L, -2147483649L).inOrder();
+    assertThat(numbers).containsExactly(3, 1.5, 1.5f, 1.5, 3, 2147483648L).inOrder();
     assertThat(booleans).containsExactly(true, false).inOrder();
     assertRejects(INTEGER, 3.5, "3.5", true, "abc", "003", "+3", "007", " 3", "42d", "0x1p4");
     assertRejects(INTEGER, "5.", "1_000", "1e19", 1e19, -1e19, new BigDecimal("4"));
@@ -117,9 +119,9 @@ public final class ValueCoercerTest {
     // Assert
     assertThat(red).isEqualTo("red");
     assertThat(redFromContent).isEqualTo("red");
-    assertThat(two).isEqualTo(2L);
-    assertThat(twoFromDouble).isEqualTo(2L);
-    assertThat(list).isEqualTo(ImmutableList.of(1L, 2L));
+    // In a list, since Truth takes an Integer and a Long of one value as equal.
+    assertThat(ImmutableList.of(two, twoFromDouble)).containsExactly(2, 2);
+    assertThat(list).isEqualTo(ImmutableList.of(1, 2));
     assertThat(untypedItemsList).isEqualTo(ImmutableList.of("a", 1));
     assertRejects(RED, "blue");
     assertRejects(oneOrTwo, 3);
@@ -141,9 +143,9 @@ public final class ValueCoercerTest {
     Object text = check("free text", untypedCount);
 
     // Assert
-    assertThat(count).isEqualTo(ImmutableMap.of("count", 3L));
+    assertThat(count).isEqualTo(ImmutableMap.of("count", 3));
     assertThat(withId).isEqualTo(ImmutableMap.of("id", "a"));
-    assertThat(integers).isEqualTo(ImmutableList.of(1L, 2L));
+    assertThat(integers).isEqualTo(ImmutableList.of(1, 2));
     assertThat(text).isEqualTo("free text");
     assertRejects(untypedCount, ImmutableMap.of(), ImmutableMap.of("count", "abc"));
     assertRejects(untypedRequiredOnly, ImmutableMap.of());
@@ -210,9 +212,9 @@ public final class ValueCoercerTest {
     assertThat(keptString).isEqualTo("3");
     assertThat(keptMap).isEqualTo(ImmutableMap.of("count", "42"));
     assertThat(keptList).isEqualTo(ImmutableList.of("1"));
-    assertThat(converted).isEqualTo(3L);
     assertThat(firstNumber).isEqualTo(1.0);
-    assertThat(firstInteger).isEqualTo(1L);
+    // In a list, since Truth takes an Integer and a Long of one value as equal.
+    assertThat(ImmutableList.of(converted, firstInteger)).containsExactly(3, 1).inOrder();
     assertRejects(Schema.builder().anyOf(INTEGER, BOOLEAN).build(), ImmutableList.of(), "x");
   }
 
@@ -229,7 +231,7 @@ public final class ValueCoercerTest {
     Object untyped = check(text("hello"), Schema.builder().build());
 
     // Assert
-    assertThat(asObject).isEqualTo(ImmutableMap.of("count", 42L));
+    assertThat(asObject).isEqualTo(ImmutableMap.of("count", 42));
     assertThat(asString).isEqualTo(json);
     assertThat(asUnion).isEqualTo("42");
     assertThat(asBigInt).isEqualTo(new BigInteger("9223372036854775808"));
@@ -325,7 +327,7 @@ public final class ValueCoercerTest {
             ImmutableMap.of("count", "1"), COUNT, "answer", /* closed= */ true);
 
     // Assert
-    assertThat(checked).isEqualTo(ImmutableMap.of("count", 1L));
+    assertThat(checked).isEqualTo(ImmutableMap.of("count", 1));
   }
 
   @Test

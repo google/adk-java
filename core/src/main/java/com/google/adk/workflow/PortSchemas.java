@@ -47,8 +47,6 @@ import com.google.common.collect.Streams;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Type;
 import java.lang.invoke.MethodType;
-import java.math.BigDecimal;
-import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -67,9 +65,9 @@ final class PortSchemas {
       ImmutableSet.of(
           String.class, CharSequence.class, Character.class, byte[].class, char[].class);
   private static final ImmutableSet<Class<?>> INTEGERS =
-      ImmutableSet.of(Integer.class, Long.class, Short.class, Byte.class, BigInteger.class);
+      ImmutableSet.of(Integer.class, Long.class, Short.class, Byte.class);
   private static final ImmutableSet<Class<?>> NUMBERS =
-      ImmutableSet.of(Float.class, Double.class, BigDecimal.class, Number.class);
+      ImmutableSet.of(Float.class, Double.class, Number.class);
   private static final SerializationConfig CONFIG = PortCodec.MAPPER.getSerializationConfig();
   private static final AnnotationIntrospector ANNOTATIONS = CONFIG.getAnnotationIntrospector();
 
