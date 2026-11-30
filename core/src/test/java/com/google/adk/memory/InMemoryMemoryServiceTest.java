@@ -152,6 +152,61 @@ public final class InMemoryMemoryServiceTest {
   }
 
   @Test
+  public void searchMemory_returnsTheTenBestMatchesInOrder() {
+    Event[] events = new Event[12];
+    for (int i = 0; i < 11; i++) {
+      events[i] = event(Part.fromText("coffee note " + i));
+    }
+    events[11] = event(Part.fromText("coffee order"));
+    InMemoryMemoryService service = new InMemoryMemoryService();
+    service.addSessionToMemory(sessionWith(events)).blockingAwait();
+
+    SearchMemoryResponse response =
+        service.searchMemory(APP_NAME, USER_ID, "coffee order").blockingGet();
+
+    ImmutableList.Builder<String> expected = ImmutableList.<String>builder().add("coffee order");
+    for (int i = 0; i < 9; i++) {
+      expected.add("coffee note " + i);
+    }
+    assertThat(
+            response.memories().stream()
+                .map(memory -> memory.content().parts().get().get(0).text().get()))
+        .containsExactlyElementsIn(expected.build())
+        .inOrder();
+  }
+
+  @Test
+  public void searchMemory_thoughtParts_areNeitherMatchedNorReturned() {
+    Part thought = Part.builder().text("private draft").thought(true).build();
+    Part answer = Part.fromText("public answer");
+    Part attachment = Part.fromUri("gs://example/answer.txt", "text/plain");
+    InMemoryMemoryService service = new InMemoryMemoryService();
+    service.addSessionToMemory(sessionWith(event(thought, answer, attachment))).blockingAwait();
+
+    assertThat(service.searchMemory(APP_NAME, USER_ID, "private").blockingGet().memories())
+        .isEmpty();
+    SearchMemoryResponse response = service.searchMemory(APP_NAME, USER_ID, "public").blockingGet();
+    assertThat(response.memories()).hasSize(1);
+    assertThat(response.memories().get(0).content())
+        .isEqualTo(Content.fromParts(answer, attachment));
+  }
+
+  @Test
+  public void searchMemory_thoughtWords_doNotRaiseTheScore() {
+    Part draftThought = Part.builder().text("draft").thought(true).build();
+    Event thoughtAndAnswer = event(draftThought, Part.fromText("receipt"));
+    Event visibleOnly = event(Part.fromText("draft receipt"));
+    InMemoryMemoryService service = new InMemoryMemoryService();
+    service.addSessionToMemory(sessionWith(thoughtAndAnswer, visibleOnly)).blockingAwait();
+
+    SearchMemoryResponse response =
+        service.searchMemory(APP_NAME, USER_ID, "draft receipt").blockingGet();
+
+    assertThat(response.memories().get(0).content())
+        .isEqualTo(Content.fromParts(Part.fromText("draft receipt")));
+  }
+
+  @Test
   public void searchMemory_nonAsciiWord_matchesWholeWord() {
     InMemoryMemoryService service = new InMemoryMemoryService();
     service
