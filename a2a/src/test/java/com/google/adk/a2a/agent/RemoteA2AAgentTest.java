@@ -31,6 +31,9 @@ import static org.mockito.Mockito.when;
 
 import com.google.adk.a2a.common.A2AClientError;
 import com.google.adk.a2a.common.A2AMetadata;
+import com.google.adk.a2a.converters.DisallowedFileUriException;
+import com.google.adk.a2a.converters.FileUriPolicy;
+import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.Callbacks;
@@ -376,6 +379,110 @@ public final class RemoteA2AAgentTest {
     // A peer placeholder is buffered like streamed text and flushed before the final event.
     assertAggregated(events.get(1));
     assertText(events.get(1), placeholder);
+  }
+
+  @Test
+  public void runAsync_withFileUriPolicy_passesAllowedPeerUri() {
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .streaming(true)
+            .fileUriPolicy(FileUriPolicy.allowPrefixes("gs://peer-artifacts/"))
+            .build();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          createPartialFileEvent("gs://peer-artifacts/app/report.pdf", "application/pdf"),
+          agentCard);
+      // Admitted by the default policy, so only a policy that is applied keeps it out.
+      consumer.accept(
+          createPartialFileEvent("gs://elsewhere/app/report.pdf", "application/pdf"), agentCard);
+      consumer.accept(createFinalEvent("Done"), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Part allowed = events.get(0).content().get().parts().get().get(0);
+    Part other = events.get(1).content().get().parts().get().get(0);
+    assertThat(allowed.fileData().get().fileUri()).hasValue("gs://peer-artifacts/app/report.pdf");
+    assertThat(other.fileData()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_withRejectPolicy_failsInvocation() {
+    for (boolean streaming : new boolean[] {true, false}) {
+      RemoteA2AAgent agent =
+          getAgentBuilder()
+              .streaming(streaming)
+              .fileUriPolicy(
+                  FileUriPolicy.builder()
+                      .onDisallowed(FileUriPolicy.DisallowedAction.REJECT)
+                      .build())
+              .build();
+      mockStreamResponse(consumer -> {
+        consumer.accept(createPartialFileEvent("gs://victim/secret.txt", "text/plain"), agentCard);
+        consumer.accept(createFinalEvent("Done"), agentCard);
+      });
+
+      agent
+          .runAsync(invocationContext)
+          .test()
+          .awaitDone(5, SECONDS)
+          .assertNoValues()
+          .assertError(A2AClientError.class)
+          .assertError(e -> e.getCause() instanceof DisallowedFileUriException)
+          .assertError(e -> !e.getCause().getMessage().contains("victim"));
+    }
+  }
+
+  @Test
+  public void runAsync_withDropPolicy_skipsPeerFilePart() {
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .streaming(true)
+            .fileUriPolicy(
+                FileUriPolicy.builder().onDisallowed(FileUriPolicy.DisallowedAction.DROP).build())
+            .build();
+    mockStreamResponse(consumer -> {
+      consumer.accept(createPartialFileEvent("gs://victim/secret.txt", "text/plain"), agentCard);
+      consumer.accept(createFinalEvent("Done"), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(events).hasSize(1);
+    assertText(events.get(0), "Done");
+  }
+
+  @Test
+  public void builder_withNullPolicyOrConverter_throws() {
+    RemoteA2AAgent.Builder builder = getAgentBuilder();
+
+    assertThrows(NullPointerException.class, () -> builder.fileUriPolicy(null));
+    assertThrows(NullPointerException.class, () -> builder.a2aPartConverter(null));
+  }
+
+  @Test
+  public void runAsync_withPartConverter_usesItForPeerParts() {
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .streaming(true)
+            .a2aPartConverter(a2aPart ->
+                ImmutableList.of(Part.builder().text("converted by custom converter").build()))
+            .build();
+    mockStreamResponse(consumer -> consumer.accept(createFinalEvent("Done"), agentCard));
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertText(events.get(0), "converted by custom converter");
+  }
+
+  @Test
+  public void build_withPolicyAndConverter_throws() {
+    RemoteA2AAgent.Builder builder =
+        getAgentBuilder()
+            .fileUriPolicy(FileUriPolicy.allowAll())
+            .a2aPartConverter(PartConverter.defaultConverter(FileUriPolicy.allowAll()));
+
+    assertThrows(IllegalStateException.class, builder::build);
   }
 
   @Test
