@@ -18,9 +18,14 @@ package com.google.adk.tools.computeruse;
 
 import static java.lang.String.format;
 
+import com.google.adk.models.LlmRequest;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
+import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.types.GenerateContentConfig;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
 import java.lang.reflect.Method;
 import java.util.Base64;
@@ -39,13 +44,26 @@ public class ComputerUseTool extends FunctionTool {
 
   private static final Logger logger = LoggerFactory.getLogger(ComputerUseTool.class);
 
+  private static final int DEFAULT_SCROLL_MAGNITUDE = 800;
+
   private final int[] screenSize;
   private final int[] coordinateSpace;
+  private final boolean predefined;
 
   public ComputerUseTool(Object instance, Method func, int[] screenSize, int[] virtualScreenSize) {
+    this(instance, func, screenSize, virtualScreenSize, /* predefined= */ false);
+  }
+
+  /**
+   * Creates a tool that, when {@code predefined} is true, is one of the model's built-in computer
+   * use actions, sent without a function declaration when the request configures computer use.
+   */
+  ComputerUseTool(
+      Object instance, Method func, int[] screenSize, int[] virtualScreenSize, boolean predefined) {
     super(instance, func, /* isLongRunning= */ false);
     this.screenSize = screenSize;
     this.coordinateSpace = virtualScreenSize;
+    this.predefined = predefined;
   }
 
   private int normalize(Object object, String coordinateName, int index) {
@@ -97,6 +115,16 @@ public class ComputerUseTool extends FunctionTool {
     if (args.containsKey("destination_y")) {
       normalizedArgs.put("destination_y", normalizeY(args.get("destination_y")));
     }
+    // The legacy computer use actions send key_combination keys as one "control+c" string and may
+    // omit the scroll_at magnitude.
+    if (predefined
+        && name().equals("key_combination")
+        && normalizedArgs.get("keys") instanceof String keys) {
+      normalizedArgs.put("keys", Splitter.on('+').splitToList(keys));
+    }
+    if (predefined && name().equals("scroll_at")) {
+      normalizedArgs.putIfAbsent("magnitude", DEFAULT_SCROLL_MAGNITUDE);
+    }
 
     return super.runAsync(normalizedArgs, toolContext)
         .map(
@@ -121,5 +149,26 @@ public class ComputerUseTool extends FunctionTool {
               }
               return result;
             });
+  }
+
+  /**
+   * Registers a predefined action without a function declaration when the request configures
+   * computer use. Otherwise declares the tool as a function.
+   */
+  @Override
+  public Completable processLlmRequest(
+      LlmRequest.Builder llmRequestBuilder, ToolContext toolContext) {
+    boolean computerUseConfigured =
+        llmRequestBuilder
+            .config()
+            .flatMap(GenerateContentConfig::tools)
+            .orElse(ImmutableList.of())
+            .stream()
+            .anyMatch(tool -> tool.computerUse().isPresent());
+    if (!predefined || !computerUseConfigured) {
+      return super.processLlmRequest(llmRequestBuilder, toolContext);
+    }
+    llmRequestBuilder.appendTools(ImmutableList.of(this));
+    return Completable.complete();
   }
 }
