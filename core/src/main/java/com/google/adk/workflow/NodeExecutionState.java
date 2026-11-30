@@ -34,7 +34,6 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Schema;
-import io.reactivex.rxjava3.core.Completable;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -88,8 +87,7 @@ public final class NodeExecutionState {
   private final AtomicReference<OutputState> outputState = new AtomicReference<>(NO_OUTPUT);
   // Set once the node drops its own output because a useAsOutput child holds the output.
   private final AtomicBoolean droppedOwnOutput = new AtomicBoolean();
-  private final AtomicReference<Completable> bodyReturned =
-      new AtomicReference<>(Completable.complete());
+  private final ActivationScope scope;
   private String eventAuthor;
   private @Nullable ImmutableList<Route> selectedRoutes;
   private boolean routesEmitted;
@@ -109,6 +107,11 @@ public final class NodeExecutionState {
     this.runId = builder.runId;
     NodeExecutionState parentState = parent == null ? null : parent.requireNodeState();
     this.outputParent = builder.useAsOutput ? parentState : null;
+    this.scope =
+        new ActivationScope(
+            builder.enclosingScope != null
+                ? builder.enclosingScope
+                : parentState == null ? null : parentState.scope);
     this.nodePath =
         NodeRunner.appendSegment(
             parentState == null ? null : parentState.nodePath,
@@ -485,14 +488,9 @@ public final class NodeExecutionState {
     }
   }
 
-  /** Records that a body of this run started; {@code returned} completes once it returns. */
-  void markBodyStarted(Completable returned) {
-    bodyReturned.set(returned);
-  }
-
-  /** Completes once the body this run started has returned, or at once if none started. */
-  Completable bodyReturned() {
-    return Completable.defer(bodyReturned::get);
+  /** Returns the scope of the work this attempt started. */
+  ActivationScope scope() {
+    return scope;
   }
 
   /**
@@ -761,6 +759,7 @@ public final class NodeExecutionState {
     private Map<String, @Nullable Object> resumeInputs = ImmutableMap.of();
     private @Nullable NodeExecutionState previousAttempt;
     private @Nullable NodeExecutionState topLevelPeer;
+    private @Nullable ActivationScope enclosingScope;
 
     private Builder() {}
 
@@ -834,6 +833,16 @@ public final class NodeExecutionState {
     @CanIgnoreReturnValue
     Builder topLevelPeer(@Nullable NodeExecutionState topLevelPeer) {
       this.topLevelPeer = topLevelPeer;
+      return this;
+    }
+
+    /**
+     * Sets the scope whose attempt waits for this run's attempts, when it is not the parent's, or
+     * null for the parent's.
+     */
+    @CanIgnoreReturnValue
+    Builder enclosingScope(@Nullable ActivationScope enclosingScope) {
+      this.enclosingScope = enclosingScope;
       return this;
     }
 

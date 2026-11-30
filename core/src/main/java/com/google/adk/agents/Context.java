@@ -477,18 +477,23 @@ public class Context extends ReadonlyContext {
    * with modes, that agent runs as a node too, and the result is that of the last agent to run. A
    * single-turn agent runs its target inside its own run.
    *
+   * <p>However this node's attempt ends, it cancels the children still running and waits for them
+   * to stop, so a resume or a retry runs such a child again. Disposing the whole run cancels them
+   * too, but returns without waiting.
+   *
    * <p>It fails with {@link DynamicNodeFailedException} if the child fails, as when an agent's
    * handoff is invalid: to the agent itself, to a task or single-turn sub-agent or peer, to a
    * parent or peer its flags forbid, or to an agent outside its sub-agents, parent and peers. It
-   * fails with {@link IllegalStateException} if this is not a workflow node's context, if this
-   * node's {@link Node#rerunOnResume} is false, or if {@code config} delegates an output that this
-   * node already has or has delegated; with {@link StateSchemaException}, starting no child, once
-   * an {@link #emit} in this node's body was rejected; with {@link IllegalArgumentException} if a
-   * child or handoff target name cannot form a node path, or if the child's input schema rejects
-   * {@code nodeInput}; or with {@link com.google.adk.workflow.NodeInputValidationException} (an
-   * {@code IllegalArgumentException}) if the input port or builder input schema of a {@link
-   * com.google.adk.workflow.FunctionNode} child rejects {@code nodeInput}. A child whose input is
-   * rejected does not start.
+   * fails with {@link java.util.concurrent.CancellationException} if this node's attempt has ended
+   * or a cancel has interrupted its body. It fails with {@link IllegalStateException} if this is
+   * not a workflow node's context, if this node's {@link Node#rerunOnResume} is false, or if {@code
+   * config} delegates an output that this node already has or has delegated; with {@link
+   * StateSchemaException}, starting no child, once an {@link #emit} in this node's body was
+   * rejected; with {@link IllegalArgumentException} if a child or handoff target name cannot form a
+   * node path, or if the child's input schema rejects {@code nodeInput}; or with {@link
+   * com.google.adk.workflow.NodeInputValidationException} (an {@code IllegalArgumentException}) if
+   * the input port or builder input schema of a {@link com.google.adk.workflow.FunctionNode} child
+   * rejects {@code nodeInput}. A child whose input is rejected does not start.
    */
   @Experimental
   public final Maybe<Object> runNode(Node node, @Nullable Object nodeInput, RunNodeConfig config) {

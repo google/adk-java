@@ -38,10 +38,15 @@ import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.core.FlowableOperator;
+import io.reactivex.rxjava3.core.FlowableSubscriber;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Scheduler;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.CompositeDisposable;
+import io.reactivex.rxjava3.disposables.Disposable;
+import io.reactivex.rxjava3.observers.DisposableSingleObserver;
+import io.reactivex.rxjava3.plugins.RxJavaPlugins;
 import io.reactivex.rxjava3.processors.FlowableProcessor;
 import io.reactivex.rxjava3.processors.UnicastProcessor;
 import io.reactivex.rxjava3.subjects.CompletableSubject;
@@ -50,12 +55,15 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
+import org.reactivestreams.Subscriber;
+import org.reactivestreams.Subscription;
 
 /**
  * The runner for one workflow node, which times out an attempt that exceeds the node's optional
@@ -67,6 +75,9 @@ import org.jspecify.annotations.Nullable;
  */
 @Experimental
 public final class NodeRunner {
+
+  private static final String CALLER_ENDED_MESSAGE =
+      "Node '%s' has ended, so its child runs are canceled.";
 
   /** Sink that receives the events of a workflow run. */
   @Experimental
@@ -94,6 +105,7 @@ public final class NodeRunner {
   private final ImmutableSet<String> openInterrupts;
   private final boolean checkInput;
   private final @Nullable NodeExecutionState topLevelPeer;
+  private final @Nullable ActivationScope enclosingScope;
 
   private NodeRunner(Builder builder) {
     checkState(builder.node != null, "A node runner needs a node.");
@@ -121,6 +133,7 @@ public final class NodeRunner {
     this.openInterrupts = builder.openInterrupts;
     this.checkInput = builder.checkInput;
     this.topLevelPeer = builder.topLevelPeer;
+    this.enclosingScope = builder.enclosingScope;
   }
 
   /**
@@ -257,21 +270,39 @@ public final class NodeRunner {
         "Node '%s' must rerun on resume to run child nodes: a child it runs may be interrupted, and"
             + " the workflow reruns the caller on resume to collect the child's output.",
         parentState.node().name());
+    String name = node.name();
     // No graph validates a child that a node runs itself, so check that it keeps paths intact.
-    NodeNames.validate(node.name());
-    // Taken before the input check, as in Kotlin, so a rejected call still uses up its run ID.
-    String runId =
-        reservedRunId != null
-            ? reservedRunId
-            : config.runId().orElseGet(() -> parentState.nextChildRunId(node.name()));
-    // Checked in the caller, as in Kotlin, so a rejected input fails the caller and no child runs.
-    Object input = asBaseNode(node).childInput(nodeInput);
+    NodeNames.validate(name);
     // A workflow takes its output from its terminal node, so it never delegates it to a child.
     boolean delegatesOutput = config.useAsOutput() && !(parentState.node() instanceof Workflow);
-    if (delegatesOutput) {
-      parentState.claimOutputDelegation();
+    String givenRunId = reservedRunId != null ? reservedRunId : config.runId().orElse(null);
+    // Under the scope's lock, so that, as in Kotlin, an ended attempt starts no child run, claims
+    // nothing and takes no run ID from the retry. A call that takes one just before the end is
+    // rejected as it starts, like any child canceled as it starts. A failed claim takes no run ID.
+    Optional<String> runId =
+        parentState
+            .scope()
+            .ifOpen(() -> {
+              if (delegatesOutput) {
+                parentState.claimOutputDelegation();
+              }
+              return givenRunId != null ? givenRunId : parentState.nextChildRunId(name);
+            });
+    if (runId.isEmpty()) {
+      return NodeRunner.<Object>callerEnded(parentState.node().name()).toMaybe();
     }
-    return sharedChildRun(parent, node, input, runId, config)
+    // Checked after the run ID, as in Kotlin, so a rejected input fails the caller, still uses up
+    // its run ID and runs no child.
+    Object input;
+    try {
+      input = asBaseNode(node).childInput(nodeInput);
+    } catch (RuntimeException e) {
+      if (delegatesOutput) {
+        parentState.releaseOutputDelegation();
+      }
+      throw e;
+    }
+    return sharedChildRun(parent, node, input, runId.get(), config)
         .doOnError(error -> {
           if (delegatesOutput) {
             parentState.releaseOutputDelegation();
@@ -284,12 +315,13 @@ public final class NodeRunner {
    * Returns the run of {@code node} under {@code runId} shared by the caller's calls with that run
    * ID, starting it if needed, with the handoffs it requests. A run that fails or waits for an
    * output it did not produce is not shared, so a later call runs the child again. The run is
-   * canceled only once every call waiting on it is canceled.
+   * canceled once every call waiting on it is canceled, or when the caller's attempt ends.
    */
   private static Single<Context> sharedChildRun(
       Context parent, Node node, @Nullable Object nodeInput, String runId, RunNodeConfig config) {
     return Single.defer(() -> {
-      ConcurrentMap<String, SharedChildRun> childRuns = parent.requireNodeState().childRuns();
+      NodeExecutionState parentState = parent.requireNodeState();
+      ConcurrentMap<String, SharedChildRun> childRuns = parentState.childRuns();
       String childKey = segment(node.name(), runId);
       SharedChildRun created = new SharedChildRun();
       SharedChildRun existing = childRuns.putIfAbsent(childKey, created);
@@ -305,15 +337,26 @@ public final class NodeRunner {
               childRuns.remove(childKey, run);
             }
           });
-      if (existing != null) {
-        return call;
-      }
-      // Start after the call subscribes, so a cancel reaches a child blocked as it starts.
       return Single.create(emitter -> {
-        emitter.setDisposable(call.subscribe(emitter::onSuccess, emitter::onError));
+        // tryOnError, as the run can fail while this call is disposed: the caller's attempt ends,
+        // or this call was the last to leave.
+        emitter.setDisposable(call.subscribe(emitter::onSuccess, emitter::tryOnError));
+        if (existing != null) {
+          return;
+        }
+        // Start after the call subscribes, so a cancel reaches a child blocked as it starts.
+        String callerName = parentState.node().name();
+        if (!parentState
+            .scope()
+            .add(Disposable.fromAction(() -> run.cancel(callerName)), run.ended())) {
+          run.cancel(callerName);
+          return;
+        }
         run.start(
             // Defer so a throw from scan or intercept fails the run instead of leaking it.
-            Single.defer(() -> runOrReplayChild(parent, node, nodeInput, runId, config))
+            Single.defer(() ->
+                    runOrReplayChild(
+                        parent, node, nodeInput, runId, config, /* enclosingScope= */ null))
                 .flatMap(first ->
                     followHandoffs(parent, node, first, config)
                         .doOnSuccess(last -> {
@@ -330,10 +373,16 @@ public final class NodeRunner {
 
   /**
    * Runs {@code node} as a child of {@code parent}, or replays the result it recorded in an earlier
-   * turn under the same run ID.
+   * turn under the same run ID. Its attempts start in {@code enclosingScope}, or in the parent's
+   * scope when null.
    */
   private static Single<Context> runOrReplayChild(
-      Context parent, Node node, @Nullable Object nodeInput, String runId, RunNodeConfig config) {
+      Context parent,
+      Node node,
+      @Nullable Object nodeInput,
+      String runId,
+      RunNodeConfig config,
+      @Nullable ActivationScope enclosingScope) {
     NodeExecutionState parentState = parent.requireNodeState();
     String childKey = segment(node.name(), runId);
     ResumeScan.RecoveredNode recovered =
@@ -374,6 +423,7 @@ public final class NodeRunner {
         .resumeInputs(interception.resumeInputs())
         .openInterrupts(interception.interrupts())
         .checkInput(false)
+        .enclosingScope(enclosingScope)
         .build()
         .run(nodeInput);
   }
@@ -383,6 +433,8 @@ public final class NodeRunner {
    * {@code config}, requests, and returns the context of the run that ends the loop. Each target
    * runs, or replays, with the sub-branch setting of {@code config} on the branch and in the scope
    * of the run that handed off, under the context it resolves to or at the top of the invocation.
+   * As in Kotlin, each target runs within {@code caller}'s attempt, which waits for it, even under
+   * an agent whose attempt has ended.
    */
   static Single<Context> followHandoffs(
       Context caller, Node node, Context first, RunNodeConfig config) {
@@ -392,6 +444,7 @@ public final class NodeRunner {
     // Unlike Python, each hop also branches from the run that handed off, so it sees that history.
     AtomicReference<@Nullable String> branch =
         new AtomicReference<>(first.invocationContext().branch().orElse(null));
+    ActivationScope callerScope = caller.requireNodeState().scope();
     return TransferTarget.followHandoffs(
         node,
         first,
@@ -407,7 +460,7 @@ public final class NodeRunner {
           Context parent = target.parent();
           Single<Context> hop;
           if (parent == null) {
-            hop = runAtTopLevel(target.agent(), caller, scoped);
+            hop = runAtTopLevel(target.agent(), caller, scoped, callerScope);
           } else {
             String runId = parent.requireNodeState().nextChildRunId(name);
             // Only a run under the caller takes the caller's output.
@@ -415,7 +468,9 @@ public final class NodeRunner {
                 scoped.toBuilder()
                     .useAsOutput(config.useAsOutput() && parent.equals(caller))
                     .build();
-            hop = runOrReplayChild(parent, target.agent(), /* nodeInput= */ null, runId, child);
+            hop =
+                runOrReplayChild(
+                    parent, target.agent(), /* nodeInput= */ null, runId, child, callerScope);
           }
           return hop.doOnSuccess(next -> {
             scope.set(next.requireNodeState().isolationScope().orElse(scope.get()));
@@ -426,9 +481,11 @@ public final class NodeRunner {
 
   /**
    * Runs {@code node} at the top of the invocation, beside the root node above {@code context}, or
-   * replays it from history, with the branch and isolation settings of {@code config}.
+   * replays it from history, with the branch and isolation settings of {@code config}. Its attempts
+   * start in {@code enclosingScope}.
    */
-  private static Single<Context> runAtTopLevel(Node node, Context context, RunNodeConfig config) {
+  private static Single<Context> runAtTopLevel(
+      Node node, Context context, RunNodeConfig config, ActivationScope enclosingScope) {
     Context root = context;
     while (root.requireNodeState().parent().isPresent()) {
       root = root.requireNodeState().parent().get();
@@ -440,6 +497,7 @@ public final class NodeRunner {
         .eventSink(rootState.eventSink())
         .runId(rootState.nextTopLevelRunId(node.name()))
         .topLevelPeer(rootState)
+        .enclosingScope(enclosingScope)
         .useSubBranch(config.useSubBranch())
         .overrideBranch(config.overrideBranch().orElse(null))
         .overrideIsolationScope(config.overrideIsolationScope().orElse(null))
@@ -571,7 +629,14 @@ public final class NodeRunner {
                               Context context = newContext(resumeInputs, previousAttempt.get());
                               previousAttempt.set(context.requireNodeState());
                               Activation activation = new Activation(context);
-                              return activation.run(nodeInput).toSingleDefault(activation);
+                              Completable run = activation.run(nodeInput);
+                              // After the chain is built, whose doFinally closes the scope.
+                              if (!context.requireNodeState().scope().open()) {
+                                // The caller's end cancels every run it started, this one too, and
+                                // an error here could race that cancel and go undelivered.
+                                return Single.never();
+                              }
+                              return run.toSingleDefault(activation);
                             })
                         .compose(Tracing.withContext(traceContext))))
         .takeUntil(activation -> !activation.retries(policy))
@@ -593,6 +658,16 @@ public final class NodeRunner {
       state.addInterruptIds(openInterrupts);
     }
     return context;
+  }
+
+  /**
+   * Fails a call that starts after the attempt of {@code callerName} ended, unless that end already
+   * canceled it, which then has no one left to tell.
+   */
+  private static <T> Single<T> callerEnded(String callerName) {
+    return Single.create(emitter ->
+        emitter.tryOnError(
+            new CancellationException(String.format(CALLER_ENDED_MESSAGE, callerName))));
   }
 
   /** Returns the wait before attempt {@code attempt}; there is none before the first. */
@@ -619,6 +694,7 @@ public final class NodeRunner {
             .resumeInputs(resumeInputs)
             .previousAttempt(previousAttempt)
             .topLevelPeer(topLevelPeer)
+            .enclosingScope(enclosingScope)
             .build());
   }
 
@@ -670,14 +746,34 @@ public final class NodeRunner {
       Completable body =
           asBaseNode(node)
               .run(context, nodeInput, checkInput)
+              // A throw from canceling the node would skip this attempt's doFinally and hang it.
+              .lift(new ReportingCancel())
               // Avoid concatMapCompletable: its prefetch would let the node run ahead of the sink.
               .flatMapCompletable(this::dispatch, /* delayErrors= */ true, /* maxConcurrency= */ 1);
-      return withTimeout(body)
+      // A close that waits resumes on another thread, so it restores the caller's trace context.
+      io.opentelemetry.context.Context traceContext = io.opentelemetry.context.Context.current();
+      Completable closeScope =
+          Completable.defer(nodeState.scope()::close).compose(Tracing.withContext(traceContext));
+      // Every end of the attempt waits for the work it started before it finishes or fails. As in
+      // Kotlin, the timeout also bounds the wait for work the body left running.
+      return withTimeout(body.andThen(closeScope))
           .andThen(Completable.defer(this::flushPending))
-          .onErrorResumeNext(this::onError)
+          // As in Kotlin, the rejection of an emit that the body caught fails the node instead of
+          // its timeout. Read once the attempt's work has stopped, so the body can no longer emit.
+          .onErrorResumeNext(error ->
+              closeScope.andThen(
+                  Completable.defer(() ->
+                      onError(
+                          error instanceof NodeTimeoutException
+                              ? nodeState.bodyRejectionOr(error)
+                              : error))))
           // A run cut short stays unfinished, so a later call in this turn reruns it.
           .doOnSubscribe(unused -> nodeState.markStarted())
-          .doOnComplete(nodeState::markFinished);
+          .doOnComplete(nodeState::markFinished)
+          // After a cancel has reached the node, stops the rest of its work without waiting.
+          .doFinally(() -> {
+            var unused = nodeState.scope().close();
+          });
     }
 
     /** Returns whether {@code policy} retries this attempt. */
@@ -690,23 +786,15 @@ public final class NodeRunner {
               .orElse(false);
     }
 
-    /**
-     * Fails {@code run} if it outlasts the node's timeout: with a {@link NodeTimeoutException}, or,
-     * as in Kotlin, with the rejection of an {@code emit} that its body caught.
-     */
+    /** Fails {@code run} with a {@link NodeTimeoutException} if it outlasts the node's timeout. */
     private Completable withTimeout(Completable run) {
       Optional<Duration> timeout = node.config().timeout();
       if (timeout.isEmpty()) {
         return run;
       }
       Duration limit = timeout.get();
-      // The timeout only interrupts a body, so the node fails once the body has returned.
-      Completable timedOut =
-          nodeState
-              .bodyReturned()
-              .andThen(
-                  Completable.error(() ->
-                      nodeState.bodyRejectionOr(new NodeTimeoutException(node.name(), limit))));
+      // Like any failure, the timeout fails the node once the attempt's work has stopped.
+      Completable timedOut = Completable.error(() -> new NodeTimeoutException(node.name(), limit));
       io.opentelemetry.context.Context traceContext = io.opentelemetry.context.Context.current();
       // Off the caller's thread, so a body that blocks does not block the caller.
       return completeOn(invocationContext.scheduler())
@@ -929,8 +1017,9 @@ public final class NodeRunner {
   }
 
   /**
-   * A run of a child that a node's calls with one run ID share. It is canceled only once every call
-   * waiting on it is canceled, so a canceled call never makes another call run the child again.
+   * A run of a child shared by a node's calls with one run ID. A canceled call leaves the run going
+   * for the other calls, so none of them runs the child again; the run is canceled once every
+   * waiting call is, or when the attempt of the node that started it ends.
    */
   static final class SharedChildRun {
     private final SingleSubject<Context> result = SingleSubject.create();
@@ -942,6 +1031,10 @@ public final class NodeRunner {
     @GuardedBy("this")
     private boolean canceled;
 
+    // Set by whichever ends the run first, the child or cancel(), so only one reports a result.
+    @GuardedBy("this")
+    private boolean ended;
+
     /** Adds a waiting call, or returns false if the run was already canceled. */
     private synchronized boolean join() {
       if (canceled) {
@@ -951,15 +1044,63 @@ public final class NodeRunner {
       return true;
     }
 
-    /** Starts the run unless every call has left, and reports its result to every waiting call. */
+    /** Starts the run unless it was canceled, and reports its result to every waiting call. */
     private void start(Single<Context> child) {
       synchronized (this) {
         if (canceled) {
           return;
         }
       }
+      // Not the container overload: after a cancel, its disposed observer reports a late error.
+      DisposableSingleObserver<Context> observer =
+          new DisposableSingleObserver<>() {
+            @Override
+            public void onSuccess(Context context) {
+              if (end()) {
+                result.onSuccess(context);
+              }
+            }
+
+            @Override
+            public void onError(Throwable error) {
+              if (end()) {
+                result.onError(error);
+              }
+            }
+          };
       // Added before it subscribes, so a cancel reaches a child blocked as it starts.
-      child.subscribe(result::onSuccess, result::onError, run);
+      run.add(observer);
+      child.subscribe(observer);
+    }
+
+    /** Marks the run ended, or returns false if it already was. */
+    private synchronized boolean end() {
+      if (ended) {
+        return false;
+      }
+      ended = true;
+      return true;
+    }
+
+    /** Completes once the run has a result, which a cancel makes a failure. */
+    private Completable ended() {
+      return result.ignoreElement().onErrorComplete();
+    }
+
+    /**
+     * Cancels the run unless it ended, and fails the calls still waiting on it with a {@link
+     * CancellationException}.
+     */
+    private void cancel(String callerName) {
+      synchronized (this) {
+        if (ended) {
+          return;
+        }
+        ended = true;
+        canceled = true;
+      }
+      ActivationScope.disposeReporting(run);
+      result.onError(new CancellationException(String.format(CALLER_ENDED_MESSAGE, callerName)));
     }
 
     /**
@@ -968,13 +1109,59 @@ public final class NodeRunner {
      */
     private boolean leave() {
       synchronized (this) {
-        if (--waitingCalls > 0 || result.hasValue() || result.hasThrowable()) {
+        if (--waitingCalls > 0 || ended) {
           return false;
         }
+        ended = true;
         canceled = true;
       }
-      run.dispose();
+      ActivationScope.disposeReporting(run);
+      // No call waits for it, but ended() does.
+      result.onError(
+          new CancellationException("Every call waiting on the child run was canceled."));
       return true;
+    }
+  }
+
+  /**
+   * Passes a node's events through and sends an exception thrown by canceling the node to {@link
+   * RxJavaPlugins} instead of up the cancel, so the runtime operators above it still run.
+   */
+  private static final class ReportingCancel implements FlowableOperator<Event, Event> {
+    @Override
+    public Subscriber<? super Event> apply(Subscriber<? super Event> downstream) {
+      return new FlowableSubscriber<Event>() {
+        @Override
+        public void onSubscribe(Subscription upstream) {
+          downstream.onSubscribe(
+              new Subscription() {
+                @Override
+                public void request(long n) {
+                  upstream.request(n);
+                }
+
+                @Override
+                public void cancel() {
+                  ActivationScope.disposeReporting(Disposable.fromRunnable(upstream::cancel));
+                }
+              });
+        }
+
+        @Override
+        public void onNext(Event event) {
+          downstream.onNext(event);
+        }
+
+        @Override
+        public void onError(Throwable error) {
+          downstream.onError(error);
+        }
+
+        @Override
+        public void onComplete() {
+          downstream.onComplete();
+        }
+      };
     }
   }
 
@@ -1065,6 +1252,7 @@ public final class NodeRunner {
     private ImmutableSet<String> openInterrupts = ImmutableSet.of();
     private boolean checkInput = true;
     private @Nullable NodeExecutionState topLevelPeer;
+    private @Nullable ActivationScope enclosingScope;
 
     private Builder() {}
 
@@ -1154,6 +1342,16 @@ public final class NodeRunner {
     @CanIgnoreReturnValue
     Builder topLevelPeer(@Nullable NodeExecutionState topLevelPeer) {
       this.topLevelPeer = topLevelPeer;
+      return this;
+    }
+
+    /**
+     * Sets the scope whose attempt waits for this run's attempts, when it is not the parent's, or
+     * null for the parent's.
+     */
+    @CanIgnoreReturnValue
+    Builder enclosingScope(@Nullable ActivationScope enclosingScope) {
+      this.enclosingScope = enclosingScope;
       return this;
     }
 

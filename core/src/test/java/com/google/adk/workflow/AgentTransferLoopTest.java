@@ -36,6 +36,7 @@ import static com.google.adk.workflow.WorkflowResumeTesting.replyInput;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 import com.google.adk.agents.AgentMode;
@@ -56,6 +57,7 @@ import com.google.adk.workflow.WorkflowResumeTesting.FailedTurn;
 import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
@@ -66,6 +68,8 @@ import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -1215,6 +1219,54 @@ public final class AgentTransferLoopTest {
     assertThat(
             events.stream().filter(event -> event.output().isPresent()).map(event -> pathOf(event)))
         .containsExactly("coordinator@1", "wf@1/driver@1");
+  }
+
+  @Test
+  public void workflowRetry_waitsForTheBodyOfATopLevelHandoffTargetToStop() throws Exception {
+    // The target runs a body that ignores the interrupt, so a retry that does not wait starts
+    // beside it.
+    List<String> timeline = Collections.synchronizedList(new ArrayList<>());
+    CountDownLatch bodyStarted = new CountDownLatch(1);
+    AtomicInteger bodyRuns = new AtomicInteger();
+    FunctionNode<Object, String> stubborn =
+        FunctionNodes.builder(Object.class, String.class)
+            .name("stubborn")
+            .body((ctx, input) -> {
+              int run = bodyRuns.incrementAndGet();
+              timeline.add("start " + run);
+              bodyStarted.countDown();
+              Uninterruptibles.sleepUninterruptibly(300, MILLISECONDS);
+              timeline.add("end " + run);
+              return "done";
+            })
+            .build();
+    HandingOffAgent child = new HandingOffAgent("child", "coordinator");
+    ScriptedAgent coordinator =
+        new ScriptedAgent(
+            "coordinator",
+            /* rerunOnResume= */ true,
+            (ctx, run) -> ctx.runNode(stubborn).ignoreElement().toFlowable(),
+            child);
+    LlmAgent unusedRoot = chat("root", says("unused"), coordinator);
+    Node driver = dispatcher("driver", (ctx, input) -> ctx.runNode(child).toFlowable());
+    AtomicInteger siblingRuns = new AtomicInteger();
+    Node sibling =
+        dispatcher(
+            "sibling",
+            (ctx, input) ->
+                Flowable.fromCallable(() -> {
+                  if (siblingRuns.incrementAndGet() == 1) {
+                    assertThat(bodyStarted.await(10, SECONDS)).isTrue();
+                    throw new IllegalStateException("sibling failed");
+                  }
+                  return "sibling done";
+                }));
+
+    var unused =
+        new WorkflowSession(retriedWorkflow(new Edge(START, driver), new Edge(START, sibling)))
+            .turn(go());
+
+    assertThat(timeline).containsExactly("start 1", "end 1", "start 2", "end 2").inOrder();
   }
 
   @Test

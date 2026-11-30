@@ -210,6 +210,11 @@ public class Runner {
      * similarly, a bounded scheduler limits how many thread-blocking graph nodes run at once, and
      * deadlocks once every thread holds a node blocked on {@code runNode(...).blockingGet()} for a
      * child, such as a nested workflow or a {@code FunctionNode}, that also needs a thread.
+     *
+     * <p>When a workflow node's attempt has to wait for work it started, such as a child its body
+     * left running or a body that ignores its interrupt, the rest of the attempt, including its
+     * final or error event and the session append and plugin callbacks for it, continues on a
+     * {@code Schedulers.io()} thread whatever this scheduler is.
      */
     @CanIgnoreReturnValue
     public Builder scheduler(@Nullable Scheduler scheduler) {

@@ -78,6 +78,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
@@ -1286,6 +1287,28 @@ public final class ToolNodesTest {
     assertThat(plugin.calls).contains("error lookup no data");
   }
 
+  @Test
+  public void runNode_toolSucceeds_doesNotDisposeTheFinishedTool() {
+    AtomicBoolean disposed = new AtomicBoolean();
+    BaseTool tool = disposeRecordingTool(Single.just(ImmutableMap.of("status", "ok")), disposed);
+
+    Object output = run(tool, ImmutableMap.of());
+
+    assertThat(output).isEqualTo(ImmutableMap.of("status", "ok"));
+    assertThat(disposed.get()).isFalse();
+  }
+
+  @Test
+  public void runNode_toolFails_doesNotDisposeTheFinishedTool() {
+    AtomicBoolean disposed = new AtomicBoolean();
+    BaseTool tool =
+        disposeRecordingTool(Single.error(new IllegalStateException("no data")), disposed);
+
+    assertThrows(IllegalStateException.class, () -> run(tool, ImmutableMap.of()));
+
+    assertThat(disposed.get()).isFalse();
+  }
+
   private static Object run(BaseTool tool, @Nullable Object nodeInput) {
     return run(tool, context(), nodeInput);
   }
@@ -1395,6 +1418,18 @@ public final class ToolNodesTest {
           Object limit = ((Map<?, ?>) confirmation.get().payload()).get("limit");
           return ImmutableMap.of("transferred", args.get("amount"), "limit", limit);
         });
+  }
+
+  /** Returns a tool named {@code lookup} that returns {@code result} and records a dispose. */
+  private static BaseTool disposeRecordingTool(
+      Single<Map<String, Object>> result, AtomicBoolean disposed) {
+    return new BaseTool("lookup", "A fake tool.") {
+      @Override
+      public Single<Map<String, Object>> runAsync(
+          Map<String, Object> args, ToolContext toolContext) {
+        return result.doOnDispose(() -> disposed.set(true));
+      }
+    };
   }
 
   /** Runs {@code node} as the root of a workflow run and returns the events it sends. */
