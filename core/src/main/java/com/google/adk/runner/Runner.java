@@ -194,11 +194,12 @@ public class Runner {
      * Sets the {@link Scheduler} for the work ADK hands off to worker threads in this runner's
      * invocations: the sub-agents of a {@code ParallelAgent}, tool calls in {@link
      * RunConfig.ToolExecutionMode#PARALLEL_SUBSCRIBE} mode, the nodes of a workflow graph and the
-     * items of a {@code parallelNode}, workflow node retries and attempts with a timeout, and the
-     * hop that starts the live send loop. A workflow {@code FunctionNode} decodes its input and
-     * runs its confirmation predicate and body on it, unless {@code FunctionNode.Builder#scheduler}
-     * sets another; then only the hand-back after them runs on it. The runs that an {@code
-     * AgentTool} nests inherit it. An agent-level {@code ParallelAgent.Builder#scheduler} or {@code
+     * items of a {@code parallelNode}, workflow node retries and attempts with a timeout, the hop
+     * that starts the live send loop, and the work that resumes after a wait for this runner to
+     * save events. A workflow {@code FunctionNode} decodes its input and runs its confirmation
+     * predicate and body on it, unless {@code FunctionNode.Builder#scheduler} sets another; then
+     * only the hand-back after them runs on it. The runs that an {@code AgentTool} nests inherit
+     * it. An agent-level {@code ParallelAgent.Builder#scheduler} or {@code
      * LlmAgent.Builder#executor} takes precedence. {@code null} (the default) selects {@code
      * Schedulers.io()}.
      *
