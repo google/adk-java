@@ -18,12 +18,11 @@ package com.google.adk.workflow;
 
 import static com.google.common.base.Strings.isNullOrEmpty;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectReader;
 import com.google.adk.JsonBaseModel;
+import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
@@ -35,11 +34,7 @@ import com.google.common.collect.Sets;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
-import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
-import com.google.genai.types.Type;
-import java.math.BigInteger;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -63,12 +58,7 @@ import org.jspecify.annotations.Nullable;
 final class ResumeScan {
 
   private static final String RESULT_KEY = "result";
-  // Stands for text that is not JSON, since the JSON text null reads as a null value.
-  private static final Object NOT_JSON = new Object();
-  private static final ObjectReader STRICT_JSON =
-      JsonBaseModel.getMapper()
-          .readerFor(Object.class)
-          .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+  private static final ImmutableSet<String> MESSAGE_KEYS = ImmutableSet.of("role", "parts");
 
   private ResumeScan() {}
 
@@ -83,8 +73,9 @@ final class ResumeScan {
   /**
    * Reconstructs the direct children of the node at {@code basePath} from the final events of
    * {@code invocationId} in one forward pass, keyed by their {@code name@runId} segment. An empty
-   * base path reconstructs root nodes. A user event can only answer an interrupt; any other event
-   * reports the progress of the node that emitted it.
+   * base path reconstructs root nodes. A user event answers an interrupt, or, as a plain reply in a
+   * task's scope, starts a new turn for the node running that task; any other event reports the
+   * progress of the node that emitted it.
    */
   static ImmutableMap<String, RecoveredNode> scan(
       List<Event> events, String basePath, String invocationId) {
@@ -95,6 +86,7 @@ final class ResumeScan {
       }
       if (Objects.equals(event.author(), Role.USER)) {
         reconstruction.recordAnswers(event);
+        reconstruction.recordReply(event);
       } else {
         reconstruction.recordNodeEvent(event);
       }
@@ -104,12 +96,13 @@ final class ResumeScan {
 
   /**
    * Decides whether {@code node} runs again or replays its result from {@code recovered}. In order:
-   * a node with unanswered interrupts waits on them, unless it reruns on resume and has answers; a
-   * node that failed, in {@code recovered} or {@code failedThisTurn}, reruns; a recorded output,
-   * route or transfer replays; a node {@code canceledMidRun} in this turn reruns; an answered node
-   * that does not rerun on resume completes with its answers. Otherwise a node that reruns on
-   * resume reruns unless it finished since its last answer, and a {@code dynamic} node reruns while
-   * a graph node does not.
+   * a node with unanswered interrupts waits on them, unless it reruns on resume and has answers,
+   * when it replays a handoff whose target alone still waits and reruns otherwise; a node that
+   * failed, in {@code recovered} or {@code failedThisTurn}, reruns; a recorded output, route or
+   * transfer replays, though a reply to one of its tasks does not replay a transfer; a node {@code
+   * canceledMidRun} in this turn reruns; an answered node that does not rerun on resume completes
+   * with its answers. Otherwise a node that reruns on resume reruns unless it finished since its
+   * last answer or reply, and a {@code dynamic} node reruns while a graph node does not.
    */
   static Interception intercept(
       Node node,
@@ -125,23 +118,41 @@ final class ResumeScan {
       // A workflow replays its own children, so it always runs.
       return Interception.run(resolved);
     }
-    String transfer = recovered.transferToAgent;
+    // A single-turn agent ran its target itself, so it runs again to resume into that target.
+    String transfer =
+        node instanceof BaseAgent agent && TransferTarget.runsTargetInline(agent)
+            ? null
+            : recovered.transferToAgent;
     String branch = recovered.branch;
     ImmutableSet<String> unresolved = recovered.unresolved();
 
     if (!unresolved.isEmpty()) {
-      return node.rerunOnResume() && !resolved.isEmpty()
-          ? Interception.run(resolved)
-          : Interception.waitOn(branch, unresolved, transfer);
+      if (node.rerunOnResume() && !resolved.isEmpty()) {
+        // As in Kotlin, a handoff whose target alone still waits replays, so the target resumes.
+        if (transfer != null
+            && TransferTarget.handsOff(node)
+            && Collections.disjoint(unresolved, recovered.directInterruptIds)) {
+          return Interception.replay(/* output= */ null, /* route= */ null, branch, transfer);
+        }
+        // Agents must wait on open calls; other nodes may proceed without them, as in Kotlin.
+        return Interception.run(
+            resolved, node instanceof LlmAgent ? unresolved : ImmutableSet.of());
+      }
+      return Interception.waitOn(branch, unresolved, transfer);
     }
     // A node that takes on a child's failure leaves no error event, so this turn records it.
     if (recovered.failed || failedThisTurn) {
       return Interception.run(resolved);
     }
     Object output = recovered.output;
-    if (output != null || recovered.route != null || transfer != null) {
+    // A reply reruns a node that handed off inline; a handoff the workflow follows replays.
+    boolean replaysTransfer =
+        transfer != null && (!recovered.repliedTo || TransferTarget.handsOff(node));
+    if (output != null || recovered.route != null || replaysTransfer) {
       return Interception.replay(
-          output instanceof Content content ? processRehydratedOutput(node, content) : output,
+          recovered.outputFromContent && output instanceof Content content
+              ? processRehydratedOutput(node, content, recovered.outputDelegated)
+              : output,
           recovered.route,
           branch,
           transfer);
@@ -153,6 +164,12 @@ final class ResumeScan {
     if (!recovered.interruptIds.isEmpty() && !node.rerunOnResume()) {
       Object answers = resolved.size() == 1 ? resolved.values().iterator().next() : resolved;
       return Interception.replay(answers, /* route= */ null, branch, /* transferToAgent= */ null);
+    }
+    // An agent node that already replied in this invocation waits for the next turn, so a sibling's
+    // resume does not call its model again.
+    if (node instanceof LlmAgent && node.waitForOutput() && recovered.finishedAfterResume) {
+      return Interception.replay(
+          /* output= */ null, /* route= */ null, branch, /* transferToAgent= */ null);
     }
     // A rerun node that finished without an output stays done, so its side effects don't repeat.
     boolean shouldRun =
@@ -166,7 +183,7 @@ final class ResumeScan {
   /**
    * Returns the context that {@code node} would have finished with, carrying the replayed result of
    * {@code interception} without running the node. The node replays on the branch it recorded, or
-   * else on the branch of {@code scheduled}.
+   * else on the branch of {@code scheduled}, and in the scope it recorded, if any.
    */
   static Context replayContext(
       Context parent,
@@ -174,6 +191,7 @@ final class ResumeScan {
       Node node,
       String runId,
       boolean useAsOutput,
+      @Nullable RecoveredNode recovered,
       Interception interception) {
     InvocationContext invocationContext =
         interception.branch() == null
@@ -188,29 +206,40 @@ final class ResumeScan {
                 .parent(parent)
                 .runId(runId)
                 .useAsOutput(useAsOutput)
+                .isolationScope(recovered == null ? null : recovered.isolationScope)
                 .build());
     interception.replayOn(context);
     return context;
   }
 
   /**
-   * Returns the output of a node whose content was its output: the content's text, read as JSON
-   * when the node has an output schema that does not accept a string. Blank text is no output.
+   * Returns the output of a node whose content was its output: the content itself when the node has
+   * no output schema, is not an {@link LlmAgent} and gave the message itself rather than through a
+   * {@code delegated} child. Otherwise it is the content's text, read as JSON when the schema does
+   * not accept a string, or as the enum value it quotes, and blank text is no output.
    *
    * @throws IllegalArgumentException if the schema needs JSON and the text is not JSON
    */
-  static @Nullable Object processRehydratedOutput(Node node, Content content) {
-    String text = textOf(content).trim();
+  static @Nullable Object processRehydratedOutput(Node node, Content content, boolean delegated) {
+    Optional<Schema> schema = node.outputSchema();
+    // An LlmAgent's output is its text, not the message, and a delegate may be an LlmAgent.
+    if (schema.isEmpty() && !delegated && !(node instanceof LlmAgent)) {
+      return content;
+    }
+    String text = MessageReader.textOf(content).trim();
     if (text.isEmpty()) {
       return null;
     }
-    Optional<Schema> schema = node.outputSchema();
-    // Model text is raw rather than JSON-quoted, so it stays text when the schema accepts strings.
-    if (schema.isEmpty() || acceptsString(schema.get())) {
+    if (schema.isEmpty()) {
       return text;
     }
-    Object value = readJson(text);
-    if (value == NOT_JSON) {
+    // Model text is raw rather than JSON-quoted, so it stays text when the schema accepts strings,
+    // unless it quotes one of the schema's enum values.
+    if (MessageReader.acceptsString(schema.get())) {
+      return MessageReader.enumValueOrText(schema.get(), text);
+    }
+    Object value = MessageReader.readJson(text);
+    if (value == MessageReader.NOT_JSON) {
       throw new IllegalArgumentException(
           "Validation failed for rehydrated output against schema: value is not valid JSON.");
     }
@@ -218,11 +247,14 @@ final class ResumeScan {
   }
 
   /**
-   * Unwraps and validates the answer {@code response} to interrupt {@code interruptId}. A {@code
-   * {"result": value}} envelope is unwrapped, and a string value inside it is read as JSON unless
-   * {@code schema} accepts a string.
+   * Unwraps the answer {@code response} to interrupt {@code interruptId} and returns it converted
+   * to {@code schema}'s types. A {@code {"result": value}} envelope is unwrapped, and a string
+   * value inside it is read as JSON unless {@code schema} accepts a string (where a JSON-quoted
+   * enum value still reads as the value). An undeclared key is kept, except in the answer to a tool
+   * confirmation request, whose schema is closed.
    *
-   * @throws IllegalArgumentException if the answer does not match {@code schema}
+   * @throws IllegalArgumentException if the answer does not match {@code schema}, or a confirmation
+   *     answer has an undeclared key
    */
   static @Nullable Object validateAnswer(
       @Nullable Schema schema, @Nullable Object response, String interruptId) {
@@ -230,12 +262,13 @@ final class ResumeScan {
     if (schema == null) {
       return answer;
     }
-    String mismatch = valueMismatch(answer, schema);
-    if (mismatch != null) {
+    boolean closed = interruptId.startsWith(ToolConfirmations.INTERRUPT_ID_PREFIX);
+    try {
+      return ValueCoercer.coerceValue(answer, schema, "answer", closed);
+    } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException(
-          "Validation failed for interrupt " + interruptId + ": " + mismatch);
+          "Validation failed for interrupt " + interruptId + ": " + e.getMessage(), e);
     }
-    return answer;
   }
 
   private static @Nullable Object unwrapAnswer(@Nullable Schema schema, @Nullable Object response) {
@@ -243,119 +276,13 @@ final class ResumeScan {
       return response;
     }
     Object value = map.get(RESULT_KEY);
-    if (!(value instanceof String text) || (schema != null && acceptsString(schema))) {
+    if (!(value instanceof String text)) {
       return value;
     }
-    Object json = readJson(text);
-    return json == NOT_JSON ? text : json;
-  }
-
-  /** Returns whether {@code schema} accepts a string, directly or through an {@code anyOf}. */
-  private static boolean acceptsString(Schema schema) {
-    return typeOf(schema) == Type.Known.STRING
-        || schema.anyOf().orElse(ImmutableList.of()).stream().anyMatch(ResumeScan::acceptsString);
-  }
-
-  /** Reads {@code text} as strict JSON, or returns {@link #NOT_JSON} if it is not JSON. */
-  private static @Nullable Object readJson(String text) {
-    try {
-      return STRICT_JSON.readValue(text);
-    } catch (JsonProcessingException e) {
-      return NOT_JSON;
+    if (schema != null && MessageReader.acceptsString(schema)) {
+      return MessageReader.enumValueOrText(schema, text);
     }
-  }
-
-  /**
-   * Returns why {@code value} does not match {@code schema}, or null if it does. The reason names
-   * parts of the schema but never the value, which comes from the user.
-   */
-  private static @Nullable String valueMismatch(@Nullable Object value, Schema schema) {
-    if (value == null && schema.nullable().orElse(false)) {
-      return null;
-    }
-    // Check maps before anyOf so each member is validated as an object with its required keys.
-    if (value instanceof Map<?, ?> map) {
-      return mapMismatch(map, schema);
-    }
-    List<Schema> anyOf = schema.anyOf().orElse(ImmutableList.of());
-    if (!anyOf.isEmpty()
-        && anyOf.stream().allMatch(member -> valueMismatch(value, member) != null)) {
-      return "it matches none of the schema's anyOf alternatives";
-    }
-    Type.Known type = typeOf(schema);
-    if (type == null || type == Type.Known.TYPE_UNSPECIFIED) {
-      return null;
-    }
-    boolean matches =
-        switch (type) {
-          case STRING -> value instanceof String;
-          case INTEGER ->
-              value instanceof Integer
-                  || value instanceof Long
-                  || value instanceof Short
-                  || value instanceof Byte
-                  || value instanceof BigInteger;
-          case NUMBER -> value instanceof Number;
-          case BOOLEAN -> value instanceof Boolean;
-          case NULL -> value == null;
-          case ARRAY -> {
-            if (!(value instanceof Collection<?> items)) {
-              yield false;
-            }
-            Optional<Schema> itemSchema = schema.items();
-            yield itemSchema.isEmpty()
-                || items.stream().allMatch(item -> valueMismatch(item, itemSchema.get()) == null);
-          }
-          case OBJECT -> false;
-          default -> true;
-        };
-    return matches ? null : "it is not of the schema's type " + type;
-  }
-
-  /** Returns why {@code map} does not match {@code schema}, or null if it does. */
-  private static @Nullable String mapMismatch(Map<?, ?> map, Schema schema) {
-    Type.Known type = typeOf(schema);
-    if (type != null && type != Type.Known.OBJECT && type != Type.Known.TYPE_UNSPECIFIED) {
-      return "the schema's type is " + type + ", not an object";
-    }
-    List<Schema> anyOf = schema.anyOf().orElse(ImmutableList.of());
-    if (!anyOf.isEmpty() && anyOf.stream().allMatch(member -> mapMismatch(map, member) != null)) {
-      return "it matches none of the schema's anyOf alternatives";
-    }
-    Optional<Map<String, Schema>> properties = schema.properties();
-    if (properties.isPresent()) {
-      for (Map.Entry<?, ?> entry : map.entrySet()) {
-        Schema property = properties.get().get(String.valueOf(entry.getKey()));
-        // An undeclared key comes from the user, so the reason does not name it.
-        if (property == null) {
-          return "it has a key the schema does not declare";
-        }
-        if (valueMismatch(entry.getValue(), property) != null) {
-          return "property '" + entry.getKey() + "' does not match its schema";
-        }
-      }
-    }
-    for (String required : schema.required().orElse(ImmutableList.of())) {
-      if (!map.containsKey(required)) {
-        return "required property '" + required + "' is missing";
-      }
-    }
-    return null;
-  }
-
-  private static Type.@Nullable Known typeOf(Schema schema) {
-    return schema.type().map(Type::knownEnum).orElse(null);
-  }
-
-  /** Returns the text of the non-thought parts of {@code content}. */
-  private static String textOf(Content content) {
-    StringBuilder text = new StringBuilder();
-    for (Part part : content.parts().orElse(ImmutableList.of())) {
-      if (!part.thought().orElse(false)) {
-        part.text().ifPresent(text::append);
-      }
-    }
-    return text.toString();
+    return MessageReader.jsonOrText(text);
   }
 
   /** Reads the response schema that an {@value RequestInput#FUNCTION_CALL_NAME} call carried. */
@@ -377,14 +304,38 @@ final class ResumeScan {
    */
   static final class RecoveredNode {
     @Nullable Object output;
+
+    /** Whether {@link #output} is a message read from an event's content, not its output field. */
+    boolean outputFromContent;
+
+    /** Whether {@link #output} came from a descendant that delegated it to this node. */
+    boolean outputDelegated;
+
     boolean failed;
     @Nullable ImmutableList<Route> route;
     @Nullable String branch;
     @Nullable String transferToAgent;
+
+    /** The non-empty scope the node ran in, kept on a rerun as Python does, or null for none. */
+    @Nullable String isolationScope;
+
+    /** The scopes of the node's own events and its descendants', so a reply finds its node. */
+    final Set<String> taskScopes = new HashSet<>();
+
+    /**
+     * Whether a plain reply in one of {@link #taskScopes} came after the latest event of the node
+     * or its descendants.
+     */
+    boolean repliedTo;
+
     final Set<String> interruptIds = new LinkedHashSet<>();
+
+    /** The interrupts that the node raised itself, not a descendant. */
+    final Set<String> directInterruptIds = new HashSet<>();
+
     final Map<String, @Nullable Object> resolvedResponses = new LinkedHashMap<>();
 
-    /** Whether the node's last direct event, since its last answer, shows that it finished. */
+    /** Whether the node's last direct event, since its last answer or reply, shows it finished. */
     boolean finishedAfterResume;
 
     /** Returns the IDs of the interrupts the node raised that are not answered yet. */
@@ -403,6 +354,7 @@ final class ResumeScan {
   /**
    * How a node that already ran resumes: whether it runs again with {@code resumeInputs}, keyed by
    * interrupt ID, or replays its result on {@code branch}, where null keeps its scheduled branch.
+   * When a node reruns, it keeps waiting on {@code interrupts} if it ends without a result.
    */
   record Interception(
       boolean shouldRun,
@@ -415,12 +367,17 @@ final class ResumeScan {
 
     /** The node runs again and reads {@code resumeInputs}. */
     static Interception run(Map<String, @Nullable Object> resumeInputs) {
+      return run(resumeInputs, ImmutableSet.of());
+    }
+
+    /** The node reruns, reads {@code resumeInputs}, and keeps waiting on {@code open}. */
+    static Interception run(Map<String, @Nullable Object> resumeInputs, ImmutableSet<String> open) {
       return new Interception(
           /* shouldRun= */ true,
           /* output= */ null,
           /* route= */ null,
           /* branch= */ null,
-          ImmutableSet.of(),
+          open,
           resumeInputs,
           /* transferToAgent= */ null);
     }
@@ -459,6 +416,7 @@ final class ResumeScan {
     /** Records the replayed result on {@code context} without sending it. */
     void replayOn(Context context) {
       NodeExecutionState state = context.requireNodeState();
+      state.markReplay();
       if (output != null) {
         state.produceOutput(output);
       }
@@ -505,15 +463,51 @@ final class ResumeScan {
       // False for an event that a descendant of the owner emitted.
       boolean isDirect = eventPath.equals(ownerPath);
       RecoveredNode node = recovered.computeIfAbsent(key, unused -> new RecoveredNode());
+      event.isolationScope().filter(scope -> !scope.isEmpty()).ifPresent(node.taskScopes::add);
+      // Any event of the node or a descendant after a reply shows the node already ran for it.
+      node.repliedTo = false;
+      if (isDirect) {
+        event
+            .isolationScope()
+            .filter(scope -> !scope.isEmpty())
+            .ifPresent(scope -> node.isolationScope = scope);
+      }
       // The finish check below reads the failure and the interrupts that these record.
-      recordOutcome(event, isDirect, ownerPath, node);
-      boolean raisedAny = recordRaisedInterrupts(event, node);
+      int at = key.lastIndexOf('@');
+      recordOutcome(event, isDirect, ownerPath, at < 0 ? key : key.substring(0, at), node);
+      boolean raisedAny = recordRaisedInterrupts(event, isDirect, node);
+      if (isDirect && raisedAny && event.actions().transferToAgent().isEmpty()) {
+        // A later interrupt means the run continued, so the earlier transfer is not its result.
+        node.transferToAgent = null;
+      }
       if (isDirect) {
         node.finishedAfterResume =
             !raisedAny
                 && !node.failed
                 && event.functionCalls().isEmpty()
                 && event.functionResponses().isEmpty();
+      }
+    }
+
+    /**
+     * Records the user event {@code event} as a reply for the nodes whose task scopes hold its
+     * scope, when it is a plain reply: one whose function responses, if any, carry no call ID.
+     */
+    void recordReply(Event event) {
+      if (event.content().isEmpty()
+          || event.functionResponses().stream()
+              .anyMatch(response -> response.id().filter(id -> !id.isEmpty()).isPresent())) {
+        return;
+      }
+      String scope = event.isolationScope().orElse(null);
+      if (scope == null) {
+        return;
+      }
+      for (RecoveredNode node : recovered.values()) {
+        if (node.taskScopes.contains(scope)) {
+          node.finishedAfterResume = false;
+          node.repliedTo = true;
+        }
       }
     }
 
@@ -575,15 +569,21 @@ final class ResumeScan {
     }
 
     /**
-     * Records the output, routes, transfer and failure that {@code event} shows for the node at
-     * {@code ownerPath}. A descendant's event counts only if the descendant's output is also the
-     * owner's, as with {@code useAsOutput}.
+     * Records the output, routes, transfer and failure that {@code event} shows for the node named
+     * {@code nodeName} at {@code ownerPath}. A descendant's event counts only if the descendant's
+     * output is also the owner's, as with {@code useAsOutput}.
      */
     private static void recordOutcome(
-        Event event, boolean isDirect, String ownerPath, RecoveredNode node) {
+        Event event, boolean isDirect, String ownerPath, String nodeName, RecoveredNode node) {
       Object eventOutput = event.output().orElse(null);
-      if (eventOutput == null && event.nodeInfo().map(NodeInfo::messageAsOutput).orElse(false)) {
-        eventOutput = event.content().orElse(null);
+      boolean fromContent = false;
+      if (event.nodeInfo().map(NodeInfo::messageAsOutput).orElse(false)) {
+        if (eventOutput == null) {
+          eventOutput = event.content().orElse(null);
+          fromContent = eventOutput != null;
+        } else {
+          eventOutput = asMessage(eventOutput);
+        }
       }
       boolean isDelegated =
           eventOutput != null
@@ -593,6 +593,8 @@ final class ResumeScan {
       }
       if (eventOutput != null) {
         node.output = eventOutput;
+        node.outputFromContent = fromContent;
+        node.outputDelegated = !isDirect;
         // A delegate's output event carries the delegate's branch, not this node's.
         if (isDirect && event.output().isPresent()) {
           node.branch = event.branch().orElse(null);
@@ -600,10 +602,13 @@ final class ResumeScan {
       }
       Optional<ImmutableList<Route>> route = event.actions().route();
       Optional<String> transfer = event.actions().transferToAgent();
+      // Within the same node run, a sub-agent can return control to its agent node; that ends the
+      // hand-off rather than recording a transfer.
+      boolean handsOff = transfer.filter(agent -> !agent.equals(nodeName)).isPresent();
       route.ifPresent(routes -> node.route = routes);
-      transfer.ifPresent(agent -> node.transferToAgent = agent);
+      transfer.ifPresent(agent -> node.transferToAgent = handsOff ? agent : null);
       // A result or a later event without an error clears a failure; a failure drops the result.
-      boolean hasResult = eventOutput != null || route.isPresent() || transfer.isPresent();
+      boolean hasResult = eventOutput != null || route.isPresent() || handsOff;
       if (hasResult || event.errorCode().isEmpty()) {
         node.failed = false;
       } else {
@@ -615,10 +620,25 @@ final class ResumeScan {
     }
 
     /**
+     * Returns {@code value} converted to a message if it is a message's JSON form, which is how a
+     * stored session gives back a message output; returns any other value unchanged.
+     */
+    private static Object asMessage(Object value) {
+      if (value instanceof Map<?, ?> map && MESSAGE_KEYS.containsAll(map.keySet())) {
+        try {
+          return JsonBaseModel.getMapper().convertValue(map, Content.class);
+        } catch (IllegalArgumentException e) {
+          return value;
+        }
+      }
+      return value;
+    }
+
+    /**
      * Records the interrupts {@code event} raises for {@code node} (long-running calls and requests
      * for input, together with their response schemas) and returns whether it raised any.
      */
-    private boolean recordRaisedInterrupts(Event event, RecoveredNode node) {
+    private boolean recordRaisedInterrupts(Event event, boolean isDirect, RecoveredNode node) {
       Set<String> raised =
           new LinkedHashSet<>(event.longRunningToolIds().orElse(ImmutableSet.of()));
       for (FunctionCall call : event.functionCalls()) {
@@ -639,6 +659,9 @@ final class ResumeScan {
         // An interrupt raised again waits for a new answer, as in Python.
         node.resolvedResponses.remove(id);
         node.interruptIds.add(id);
+        if (isDirect) {
+          node.directInterruptIds.add(id);
+        }
         interruptOwner.put(id, node);
       }
       return !raised.isEmpty();

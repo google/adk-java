@@ -16,6 +16,7 @@
 
 package com.google.adk.models.chat;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -581,6 +582,64 @@ public final class ChatCompletionsResponseTest {
     assertThat(response.usageMetadata().get().thoughtsTokenCount()).hasValue(4);
 
     assertThat(response.customMetadata().get()).isEmpty();
+  }
+
+  @Test
+  public void testToLlmResponse_cachedTokens() throws Exception {
+    String json =
+        """
+        {
+          "choices": [{
+            "message": {
+              "role": "assistant",
+              "content": "hello"
+            },
+            "finish_reason": "stop"
+          }],
+          "usage": {
+            "prompt_tokens": 2006,
+            "completion_tokens": 300,
+            "total_tokens": 2306,
+            "prompt_tokens_details": {
+              "cached_tokens": 1920
+            }
+          }
+        }
+        """;
+
+    ChatCompletionsResponse.ChatCompletion completion =
+        objectMapper.readValue(json, ChatCompletionsResponse.ChatCompletion.class);
+
+    LlmResponse response = completion.toLlmResponse();
+
+    assertThat(response.usageMetadata().get().promptTokenCount()).hasValue(2006);
+    assertThat(response.usageMetadata().get().cachedContentTokenCount()).hasValue(1920);
+  }
+
+  @Test
+  public void testToLlmResponse_cachedAndAudioTokensArePreservedTogether() throws Exception {
+    String json =
+        """
+        {
+          "choices": [{"message": {"role": "assistant", "content": "hello"},
+                       "finish_reason": "stop"}],
+          "usage": {
+            "prompt_tokens": 2006,
+            "completion_tokens": 300,
+            "total_tokens": 2306,
+            "prompt_tokens_details": {"cached_tokens": 1920, "audio_tokens": 80},
+            "completion_tokens_details": {"audio_tokens": 40, "reasoning_tokens": 20}
+          }
+        }
+        """;
+    LlmResponse response =
+        objectMapper.readValue(json, ChatCompletionsResponse.ChatCompletion.class).toLlmResponse();
+
+    var usage = response.usageMetadata().get();
+    assertThat(usage.cachedContentTokenCount()).hasValue(1920);
+    assertThat(usage.thoughtsTokenCount()).hasValue(20);
+    assertThat(getOnlyElement(usage.promptTokensDetails().get()).tokenCount()).hasValue(80);
+    assertThat(getOnlyElement(usage.candidatesTokensDetails().get()).tokenCount()).hasValue(40);
   }
 
   @Test

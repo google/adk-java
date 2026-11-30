@@ -17,9 +17,11 @@
 package com.google.adk.runner;
 
 import static com.google.adk.testing.ResumabilityTestUtils.answerCall;
+import static com.google.adk.testing.ResumabilityTestUtils.approveConfirmation;
 import static com.google.adk.testing.ResumabilityTestUtils.assertEndOfAgent;
 import static com.google.adk.testing.ResumabilityTestUtils.assertNoEndOfAgent;
 import static com.google.adk.testing.ResumabilityTestUtils.confirmingEchoFunctionTool;
+import static com.google.adk.testing.ResumabilityTestUtils.functionResponseContent;
 import static com.google.adk.testing.ResumabilityTestUtils.longRunningEchoFunctionTool;
 import static com.google.adk.testing.ResumabilityTestUtils.newSession;
 import static com.google.adk.testing.ResumabilityTestUtils.pauseThenSay;
@@ -30,6 +32,7 @@ import static com.google.adk.testing.ResumabilityTestUtils.resumableRunner;
 import static com.google.adk.testing.ResumabilityTestUtils.resume;
 import static com.google.adk.testing.ResumabilityTestUtils.resumeFlowable;
 import static com.google.adk.testing.ResumabilityTestUtils.runTurn;
+import static com.google.adk.testing.ResumabilityTestUtils.runTurnAskingConfirmation;
 import static com.google.adk.testing.ResumabilityTestUtils.textAgent;
 import static com.google.adk.testing.TestUtils.createFunctionCallLlmResponse;
 import static com.google.adk.testing.TestUtils.createLlmResponse;
@@ -55,6 +58,7 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.LoopAgent;
 import com.google.adk.agents.ParallelAgent;
+import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.SequentialAgent;
 import com.google.adk.apps.App;
@@ -62,12 +66,15 @@ import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.flows.llmflows.Functions;
+import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.BasePlugin;
 import com.google.adk.sessions.Session;
 import com.google.adk.telemetry.Tracing;
 import com.google.adk.testing.ResumabilityTestUtils.Tools;
 import com.google.adk.testing.TestBaseAgent;
 import com.google.adk.testing.TestLlm;
+import com.google.adk.tools.BaseTool;
+import com.google.adk.tools.BaseToolset;
 import com.google.adk.tools.FunctionTool;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -393,6 +400,67 @@ public final class RunnerResumabilityTest {
     // The root is an LlmAgent ancestor of the paused agent, so the resume re-enters it rather than
     // routing past it, and it closes itself once the sub-agent finishes.
     assertThat(simplifyResumableEvents(resumed)).contains("root_agent: end_of_agent");
+  }
+
+  // A parent regaining control after a resume calls its model instead of replaying its transfer.
+  @Test
+  public void runAsync_resumable_subAgentTransfersBackAfterResume_rootAnswers() {
+    TestLlm testLlm =
+        createTestLlm(
+            transferTo("sub_agent_1"),
+            createFunctionCallLlmResponse(
+                "lro_call_id", "pendingTool", ImmutableMap.of("message", "hello")),
+            transferTo("root_agent"),
+            createTextLlmResponse("root answer"));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm).name("sub_agent_1").tools(pendingFunctionTool()).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    Runner runner = resumableRunner(rootAgent);
+    Session session = newSession(runner);
+    runTurn(runner, session, "hi");
+
+    ImmutableList<Event> resumed =
+        answerCall(runner, session, "lro_call_id", "pendingTool", ImmutableMap.of("message", "ok"));
+
+    assertThat(simplifyEvents(resumed)).contains("root_agent: root answer");
+  }
+
+  // Resuming uses root's newer transfer over the older transfer back, so the sub-agent resumes.
+  @Test
+  public void runAsync_resumable_rootTransfersAgainAfterTransferBack_resumesSubAgent() {
+    TestLlm testLlm =
+        createTestLlm(
+            transferTo("sub_agent_1"),
+            transferTo("root_agent"),
+            transferTo("sub_agent_1"),
+            createFunctionCallLlmResponse(
+                "lro_call_id", "pendingTool", ImmutableMap.of("message", "hello")),
+            createTextLlmResponse("sub answer"));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm).name("sub_agent_1").tools(pendingFunctionTool()).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    Runner runner = resumableRunner(rootAgent);
+    Session session = newSession(runner);
+    runTurn(runner, session, "hi");
+
+    ImmutableList<Event> resumed =
+        answerCall(runner, session, "lro_call_id", "pendingTool", ImmutableMap.of("message", "ok"));
+
+    assertThat(simplifyEvents(resumed)).contains("sub_agent_1: sub answer");
+  }
+
+  private static LlmResponse transferTo(String agentName) {
+    return createLlmResponse(
+        Content.fromParts(
+            Part.fromFunctionCall("transfer_to_agent", ImmutableMap.of("agent_name", agentName))));
   }
 
   // An invocation paused on two long-running calls stays paused until both are answered.
@@ -2126,5 +2194,92 @@ public final class RunnerResumabilityTest {
     // The long-running branch paused after one model call; the other branch still completed.
     assertThat(longRunningLlm.getRequests()).hasSize(1);
     assertThat(simplifyEvents(events)).contains("plain_branch: plain branch done");
+  }
+
+  @Test
+  public void runAsync_withToolConfirmationAndContextFilteredToolset_resumesConfirmedTool() {
+    BaseToolset contextFilteredToolset =
+        contextFilteredConfirmingEchoToolset(/* returnToolsOnNullContext= */ false);
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "tool_call_id", "echoTool", ImmutableMap.of("message", "hello")),
+            createTextLlmResponse("Response after user confirmed."));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).name("agent").tools(contextFilteredToolset).build();
+    Runner runner = resumableRunner(agent);
+    Session session =
+        runner
+            .sessionService()
+            .createSession("test", "user", ImmutableMap.of("tool_enabled", true), null)
+            .blockingGet();
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "from user");
+    ImmutableList<Event> eventsAfterConfirmation =
+        approveConfirmation(runner, session, confirmationCall);
+
+    assertThat(simplifyResumableEvents(eventsAfterConfirmation))
+        .containsExactly(
+            "agent: FunctionResponse(name=echoTool, response={message=hello})",
+            "agent: Response after user confirmed.",
+            "agent: end_of_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void
+      runAsync_withToolConfirmationAndContextFilteredToolsetDisabledOnResume_skipsDisabledTool() {
+    BaseToolset contextFilteredToolset =
+        contextFilteredConfirmingEchoToolset(/* returnToolsOnNullContext= */ true);
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "tool_call_id", "echoTool", ImmutableMap.of("message", "hello")),
+            createTextLlmResponse("Tool was disabled before resume."));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).name("agent").tools(contextFilteredToolset).build();
+    Runner runner = resumableRunner(agent);
+    Session session =
+        runner
+            .sessionService()
+            .createSession("test", "user", ImmutableMap.of("tool_enabled", true), null)
+            .blockingGet();
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "from user");
+    ImmutableList<Event> eventsAfterConfirmation =
+        resume(
+            runner,
+            session,
+            /* invocationId= */ null,
+            functionResponseContent(
+                confirmationCall.id().orElseThrow(),
+                confirmationCall.name().orElseThrow(),
+                ImmutableMap.of("confirmed", true)),
+            ImmutableMap.of("tool_enabled", false));
+
+    assertThat(simplifyResumableEvents(eventsAfterConfirmation))
+        .containsExactly("agent: Tool was disabled before resume.", "agent: end_of_agent")
+        .inOrder();
+  }
+
+  private static BaseToolset contextFilteredConfirmingEchoToolset(
+      boolean returnToolsOnNullContext) {
+    return new BaseToolset() {
+      @Override
+      public Flowable<BaseTool> getTools(@Nullable ReadonlyContext readonlyContext) {
+        if (readonlyContext == null) {
+          return returnToolsOnNullContext
+              ? Flowable.just(confirmingEchoFunctionTool())
+              : Flowable.empty();
+        }
+        if (Objects.equals(readonlyContext.state().get("tool_enabled"), true)) {
+          return Flowable.just(confirmingEchoFunctionTool());
+        }
+        return Flowable.empty();
+      }
+
+      @Override
+      public void close() {}
+    };
   }
 }

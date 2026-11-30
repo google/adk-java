@@ -46,6 +46,7 @@ import io.a2a.spec.TaskState;
 import io.a2a.spec.TaskStatusUpdateEvent;
 import io.a2a.spec.TextPart;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,6 +67,21 @@ public final class ResponseConverter {
   private static final Logger logger = LoggerFactory.getLogger(ResponseConverter.class);
   private static final JavaType CUSTOM_METADATA_LIST_TYPE =
       objectMapper.getTypeFactory().constructCollectionType(List.class, CustomMetadata.class);
+  // Custom metadata keys that hold a task or context ID.
+  private static final ImmutableSet<String> REMOTE_ID_KEYS =
+      ImmutableSet.of(
+          AdkMetadataKey.TASK_ID.getType(),
+          AdkMetadataKey.CONTEXT_ID.getType(),
+          EventConverter.LEGACY_TASK_ID_KEY,
+          EventConverter.LEGACY_CONTEXT_ID_KEY);
+  // Object-valued event-field keys. Citation counts, as in ADK Python, but is not read.
+  private static final ImmutableList<String> OBJECT_FIELD_KEYS =
+      ImmutableList.of(
+          A2AMetadataKey.GROUNDING_METADATA.getType(),
+          A2AMetadataKey.USAGE_METADATA.getType(),
+          A2AMetadataKey.CUSTOM_METADATA.getType(),
+          "adk_citation_metadata");
+
   private static final ImmutableSet<TaskState> PENDING_STATES =
       ImmutableSet.of(TaskState.WORKING, TaskState.SUBMITTED);
 
@@ -73,9 +89,9 @@ public final class ResponseConverter {
 
   /**
    * Converts a A2A {@link ClientEvent} to an ADK {@link Event}, based on the event type. Returns an
-   * empty optional if the event should be ignored (e.g. if the event is not a final update for
-   * TaskArtifactUpdateEvent, if the message is empty for TaskStatusUpdateEvent, or if no part could
-   * be converted from a message or from the message of a status update that does not end the turn).
+   * empty optional if the event should be ignored: a TaskArtifactUpdateEvent that is not a final
+   * update, a TaskStatusUpdateEvent with an empty message or none of whose parts convert and that
+   * does not end the turn, or a message none of whose parts convert and that reports no error code.
    *
    * @throws IllegalArgumentException if the event type is not supported.
    */
@@ -83,7 +99,7 @@ public final class ResponseConverter {
       ClientEvent event, InvocationContext invocationContext) {
     if (event instanceof MessageEvent messageEvent) {
       return Optional.of(messageToEvent(messageEvent.getMessage(), invocationContext))
-          .filter(ResponseConverter::hasParts);
+          .filter(converted -> hasParts(converted) || converted.errorCode().isPresent());
     } else if (event instanceof TaskEvent taskEvent) {
       return Optional.of(taskToEvent(taskEvent.getTask(), invocationContext));
     } else if (event instanceof TaskUpdateEvent updateEvent) {
@@ -137,7 +153,7 @@ public final class ResponseConverter {
       return Optional.of(
           updateEventMetadata(
               eventPart,
-              artifactEvent.getMetadata(),
+              mergeMetadata(artifactEvent.getArtifact().metadata(), artifactEvent.getMetadata()),
               artifactEvent.getTaskId(),
               artifactEvent.getContextId()));
     }
@@ -146,8 +162,9 @@ public final class ResponseConverter {
       var status = statusEvent.getStatus();
       var taskState = event.getTask().getStatus().state();
 
+      Message statusMessage = status.message();
       Optional<Event> messageEvent =
-          Optional.ofNullable(status.message())
+          Optional.ofNullable(statusMessage)
               .map(
                   value -> {
                     if (taskState == TaskState.FAILED) {
@@ -168,11 +185,15 @@ public final class ResponseConverter {
                 .map(builder -> builder.partial(false))
                 .map(Event.Builder::build);
       }
+      Map<String, Object> metadata =
+          mergeMetadata(
+              statusMessage == null ? null : statusMessage.getMetadata(),
+              statusEvent.getMetadata());
       return messageEvent.map(
           finalMessageEvent ->
               updateEventMetadata(
                   finalMessageEvent,
-                  statusEvent.getMetadata(),
+                  metadata,
                   statusEvent.getTaskId(),
                   statusEvent.getContextId()));
     }
@@ -227,9 +248,10 @@ public final class ResponseConverter {
   }
 
   /**
-   * Converts an A2A {@link Task} to an ADK {@link Event}. If the artifacts are present, the last
-   * artifact is used. If not, the status message is used. If not, the last history message is used.
-   * If none of these are present, an empty event is returned.
+   * Converts an A2A {@link Task} to an ADK {@link Event} with the parts of its artifacts and status
+   * message. Its metadata comes from the first artifact, then the status message, that has an event
+   * field, with keys missing there taken from the task's own metadata. A pending task with no parts
+   * gives an empty event.
    */
   public static Event taskToEvent(Task task, InvocationContext invocationContext) {
     ImmutableList.Builder<Part> genaiParts = ImmutableList.builder();
@@ -274,7 +296,63 @@ public final class ResponseConverter {
     }
     eventBuilder.turnComplete(isFinal);
     return updateEventMetadata(
-        eventBuilder.build(), task.getMetadata(), task.getId(), task.getContextId());
+        eventBuilder.build(),
+        mergeMetadata(innerMetadata(task), task.getMetadata()),
+        task.getId(),
+        task.getContextId());
+  }
+
+  /**
+   * Returns the metadata of the first of {@code task}'s artifacts, then its status message, that
+   * has an event field, or an empty map if none does.
+   */
+  private static Map<String, Object> innerMetadata(Task task) {
+    for (Artifact artifact : task.getArtifacts()) {
+      if (hasEventFields(artifact.metadata())) {
+        return artifact.metadata();
+      }
+    }
+    Message statusMessage = task.getStatus().message();
+    if (statusMessage != null && hasEventFields(statusMessage.getMetadata())) {
+      return statusMessage.getMetadata();
+    }
+    return ImmutableMap.of();
+  }
+
+  /**
+   * Returns whether {@code metadata} has an event field: a grounding, usage, custom or citation
+   * metadata object, a non-empty custom metadata list as ADK Java reads it, or an error code that
+   * is not JSON null. A JSON string is read first. Unlike ADK Python, a value counts without being
+   * validated.
+   */
+  private static boolean hasEventFields(@Nullable Map<String, Object> metadata) {
+    if (metadata == null) {
+      return false;
+    }
+    for (String key : OBJECT_FIELD_KEYS) {
+      if (readMetadataValue(metadata.get(key)) instanceof Map) {
+        return true;
+      }
+    }
+    if (readMetadataValue(metadata.get(A2AMetadataKey.CUSTOM_METADATA.getType()))
+            instanceof List<?> list
+        && !list.isEmpty()) {
+      return true;
+    }
+    return readMetadataValue(metadata.get(A2AMetadataKey.ERROR_CODE.getType())) != null;
+  }
+
+  /** Returns {@code value}, with a JSON string read into its value first. */
+  private static @Nullable Object readMetadataValue(@Nullable Object value) {
+    if (!(value instanceof String text)) {
+      return value;
+    }
+    try {
+      return objectMapper.readValue(text, Object.class);
+    } catch (JsonProcessingException e) {
+      // Text that is not JSON is the value itself.
+      return text;
+    }
   }
 
   /** GenAI parts converted from A2A parts, and the ids of the long-running calls among them. */
@@ -309,16 +387,36 @@ public final class ResponseConverter {
     return new ConvertedParts(parts.build(), longRunningToolIds.build());
   }
 
+  /**
+   * Returns a copy of {@code inner}, the metadata of an artifact or status message, with keys that
+   * are missing or Java null taken from {@code outer}, the task's or update's own metadata. A JSON
+   * {@code "null"} string is a value. {@code outer} is a fallback for peers that write it there.
+   */
+  private static Map<String, Object> mergeMetadata(
+      @Nullable Map<String, Object> inner, @Nullable Map<String, Object> outer) {
+    Map<String, Object> merged = outer == null ? new HashMap<>() : new HashMap<>(outer);
+    if (inner != null) {
+      inner.forEach(
+          (key, value) -> {
+            if (value != null) {
+              merged.put(key, value);
+            }
+          });
+    }
+    return merged;
+  }
+
+  /**
+   * Returns a copy of {@code event} with the grounding, usage, custom metadata and error code from
+   * {@code clientMetadata}, plus {@code taskId} and {@code contextId} when not null. Task and
+   * context IDs in the forwarded custom metadata are dropped, since they belong to calls the remote
+   * agent made itself.
+   */
   private static Event updateEventMetadata(
       Event event,
       @Nullable Map<String, Object> clientMetadata,
       @Nullable String taskId,
       @Nullable String contextId) {
-    if (taskId == null || contextId == null) {
-      logger.warn("Task ID or context ID is null, skipping metadata update.");
-      return event;
-    }
-
     if (clientMetadata == null) {
       clientMetadata = ImmutableMap.of();
     }
@@ -332,26 +430,41 @@ public final class ResponseConverter {
             GenerateContentResponseUsageMetadata.class));
 
     ImmutableList.Builder<CustomMetadata> customMetadataList = ImmutableList.builder();
-    customMetadataList
-        .add(
-            CustomMetadata.builder()
-                .key(AdkMetadataKey.TASK_ID.getType())
-                .stringValue(taskId)
-                .build())
-        .add(
-            CustomMetadata.builder()
-                .key(AdkMetadataKey.CONTEXT_ID.getType())
-                .stringValue(contextId)
-                .build());
-    List<CustomMetadata> parsedCustomMetadata =
-        parseMetadata(clientMetadata, A2AMetadataKey.CUSTOM_METADATA, CUSTOM_METADATA_LIST_TYPE);
-    if (parsedCustomMetadata != null) {
-      customMetadataList.addAll(parsedCustomMetadata);
+    if (taskId != null) {
+      customMetadataList.add(
+          CustomMetadata.builder()
+              .key(AdkMetadataKey.TASK_ID.getType())
+              .stringValue(taskId)
+              .build());
     }
-    eventBuilder.customMetadata(customMetadataList.build());
+    if (contextId != null) {
+      customMetadataList.add(
+          CustomMetadata.builder()
+              .key(AdkMetadataKey.CONTEXT_ID.getType())
+              .stringValue(contextId)
+              .build());
+    }
+    // ADK Python's custom metadata map cannot fill this list, so it is skipped quietly.
+    List<CustomMetadata> parsedCustomMetadata =
+        readMetadataValue(clientMetadata.get(A2AMetadataKey.CUSTOM_METADATA.getType()))
+                instanceof Map
+            ? null
+            : parseMetadata(
+                clientMetadata, A2AMetadataKey.CUSTOM_METADATA, CUSTOM_METADATA_LIST_TYPE);
+    if (parsedCustomMetadata != null) {
+      for (CustomMetadata m : parsedCustomMetadata) {
+        // A peer can send a null entry, which is dropped like other malformed metadata.
+        if (m != null && m.key().filter(REMOTE_ID_KEYS::contains).isEmpty()) {
+          customMetadataList.add(m);
+        }
+      }
+    }
+    ImmutableList<CustomMetadata> customMetadata = customMetadataList.build();
+    if (!customMetadata.isEmpty()) {
+      eventBuilder.customMetadata(customMetadata);
+    }
 
-    eventBuilder.errorCode(
-        parseMetadata(clientMetadata, A2AMetadataKey.ERROR_CODE, FinishReason.class));
+    eventBuilder.errorCode(errorCode(clientMetadata));
 
     return eventBuilder.build();
   }
@@ -381,6 +494,27 @@ public final class ResponseConverter {
     } catch (IllegalArgumentException | JsonProcessingException e) {
       logDroppedMetadata(key, e);
       return null;
+    }
+  }
+
+  /**
+   * Returns the error code in {@code clientMetadata}. ADK Python and Go send it as a bare string; a
+   * JSON string is decoded first, and other text, such as a number Go sends, is the error code
+   * itself.
+   */
+  private static @Nullable FinishReason errorCode(Map<String, Object> clientMetadata) {
+    if (!(clientMetadata.get(A2AMetadataKey.ERROR_CODE.getType()) instanceof String value)) {
+      return parseMetadata(clientMetadata, A2AMetadataKey.ERROR_CODE, FinishReason.class);
+    }
+    if (value.isEmpty()) {
+      return null;
+    }
+    try {
+      FinishReason reason = objectMapper.readValue(value, FinishReason.class);
+      // A JSON-encoded empty string reports no error code either, as in ADK Python.
+      return reason == null || reason.toString().isEmpty() ? null : reason;
+    } catch (JsonProcessingException e) {
+      return new FinishReason(value);
     }
   }
 

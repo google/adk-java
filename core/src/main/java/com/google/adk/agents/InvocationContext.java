@@ -34,6 +34,7 @@ import com.google.adk.sessions.BaseSessionService;
 import com.google.adk.sessions.Session;
 import com.google.adk.summarizer.EventsCompactionConfig;
 import com.google.adk.workflow.Node;
+import com.google.adk.workflow.NodeInfo;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -48,6 +49,7 @@ import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,6 +81,8 @@ public class InvocationContext {
   // Shared by reference so a sub-agent's checkpoint is visible to its parent and the runner.
   private final Map<String, Map<String, Object>> agentStates;
   private final Map<String, Boolean> endOfAgents;
+  // Shared by reference, so every context of the invocation sees the inputs that nodes inject.
+  private final Set<Event> nodeInputs;
   @Nullable private final Scheduler scheduler;
   private final InstantSource instantSource;
   private final UuidProvider uuidProvider;
@@ -86,6 +90,10 @@ public class InvocationContext {
   @Nullable private String branch;
   private BaseAgent agent;
   private final @Nullable Node node;
+  private final @Nullable AgentModeOverride agentModeOverride;
+  private final @Nullable String nodePath;
+  private final @Nullable String isolationScope;
+  private final @Nullable Context nodeContext;
   private boolean endInvocation;
 
   protected InvocationContext(Builder builder) {
@@ -100,6 +108,10 @@ public class InvocationContext {
     this.invocationId = builder.resolveInvocationId();
     this.agent = builder.agent;
     this.node = builder.node;
+    this.agentModeOverride = builder.agentModeOverride;
+    this.nodePath = builder.nodePath;
+    this.isolationScope = builder.isolationScope;
+    this.nodeContext = builder.nodeContext;
     this.session = builder.session;
     this.userContent = builder.userContent;
     this.runConfig = builder.runConfig;
@@ -114,6 +126,7 @@ public class InvocationContext {
     this.callbackContextData = builder.callbackContextData;
     this.agentStates = builder.agentStates;
     this.endOfAgents = builder.endOfAgents;
+    this.nodeInputs = builder.nodeInputs;
     this.scheduler = builder.scheduler;
     this.instantSource = builder.instantSource;
     this.uuidProvider = builder.uuidProvider;
@@ -194,6 +207,91 @@ public class InvocationContext {
     return Optional.ofNullable(node);
   }
 
+  /**
+   * Returns the mode {@code agent} runs in as a workflow node in this context, or empty when it
+   * runs without one.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public Optional<AgentMode> agentMode(BaseAgent agent) {
+    return agentModeOverride != null && agentModeOverride.agent().equals(agent)
+        ? Optional.of(agentModeOverride.mode())
+        : Optional.empty();
+  }
+
+  /**
+   * Returns the model steps {@code agent} has taken in its workflow node run, which its delegation
+   * rounds share, or 0 outside such a run.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public int stepsTaken(BaseAgent agent) {
+    return agentModeOverride != null && agentModeOverride.agent().equals(agent)
+        ? agentModeOverride.steps().count.get()
+        : 0;
+  }
+
+  /**
+   * Counts a model call of {@code agent} in its workflow node run, and does nothing outside one.
+   */
+  private void countStep(BaseAgent agent) {
+    if (agentModeOverride != null && agentModeOverride.agent().equals(agent)) {
+      agentModeOverride.steps().count.incrementAndGet();
+    }
+  }
+
+  /**
+   * Returns the path of the workflow node the agent runs as, or empty outside a workflow.
+   * Sub-agents of the node share this path.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public Optional<String> nodePath() {
+    return Optional.ofNullable(nodePath);
+  }
+
+  /**
+   * Returns the isolation scope of the workflow node that the agent runs as, or empty when the node
+   * is unscoped or outside a workflow.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public Optional<String> isolationScope() {
+    return Optional.ofNullable(isolationScope);
+  }
+
+  /**
+   * Returns the context of the workflow node that the agent runs as, so its tools can run a
+   * sub-agent as a child node, or empty outside a workflow and for the node agent's sub-agents.
+   */
+  Optional<Context> nodeContext() {
+    return Optional.ofNullable(nodeContext);
+  }
+
+  /**
+   * Returns whether {@code event} is a user turn that a workflow node other than this context's
+   * added as its input, which the agent here does not see. Outside a node, every node's input is
+   * another node's.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public boolean isOtherNodeInput(Event event) {
+    return nodeInputs.contains(event) && !event.nodeInfo().map(NodeInfo::path).equals(nodePath());
+  }
+
+  /**
+   * Records {@code event} as a node's input for the rest of the invocation. It stays recorded after
+   * the node removes it, so a copy of the session events taken earlier still filters it out.
+   */
+  void trackNodeInput(Event event) {
+    nodeInputs.add(event);
+  }
+
   /** Returns the session associated with this invocation. */
   public Session session() {
     return session;
@@ -201,7 +299,7 @@ public class InvocationContext {
 
   /**
    * Returns a snapshot of the session's events, keeping only those on the branch this invocation is
-   * running on.
+   * running on, without other workflow nodes' inputs.
    *
    * <p>The rule is author-asymmetric on purpose, so a confirmation the user answered on a
    * sub-branch stays visible while a descendant agent's own events do not.
@@ -213,7 +311,9 @@ public class InvocationContext {
     // Only the user-response cross-check needs these, and a null or empty branch skips it.
     ImmutableSet<String> branchFunctionCallIds =
         isNullOrEmpty(scopeBranch) ? ImmutableSet.of() : branchFunctionCallIds(events, scopeBranch);
+    // Another node's input can be the latest user event, which confirmation and resume read.
     return events.stream()
+        .filter(event -> !isOtherNodeInput(event))
         .filter(event -> isOnCurrentBranch(event, scopeBranch, branchFunctionCallIds))
         .collect(toImmutableList());
   }
@@ -314,10 +414,17 @@ public class InvocationContext {
   /**
    * Returns the {@link Scheduler} on which this invocation runs the work ADK hands to worker
    * threads: the sub-agents of a {@code ParallelAgent}, tool calls in {@code
-   * ToolExecutionMode.PARALLEL_SUBSCRIBE} mode, workflow node retries and attempts with a timeout,
-   * and the hop that starts the live send loop. An agent-level setting ({@code
-   * ParallelAgent.Builder#scheduler}, {@code LlmAgent.Builder#executor}) takes precedence over it.
-   * Defaults to {@link Schedulers#io()}.
+   * ToolExecutionMode.PARALLEL_SUBSCRIBE} mode, the nodes of a workflow graph and the items of a
+   * {@code parallelNode}, workflow node retries and attempts with a timeout, the hop that starts
+   * the live send loop, and the work that resumes after a wait for the {@code Runner} to save
+   * events. A workflow {@code FunctionNode} decodes its input and runs its confirmation predicate
+   * and body on it, unless {@code FunctionNode.Builder#scheduler} sets another; then only the
+   * hand-back after them runs on it. An agent-level setting ({@code
+   * ParallelAgent.Builder#scheduler}, {@code LlmAgent.Builder#executor}) takes precedence over this
+   * scheduler, which defaults to {@link Schedulers#io()}. A bounded scheduler limits how many
+   * thread-blocking graph nodes run at once, and it deadlocks once every thread holds a node
+   * blocked on {@code runNode(...).blockingGet()} for a child, such as a nested workflow or a
+   * {@code FunctionNode}, that also needs a thread.
    */
   public Scheduler scheduler() {
     return scheduler != null ? scheduler : Schedulers.io();
@@ -355,12 +462,14 @@ public class InvocationContext {
 
   /**
    * Increments the count of LLM calls made during this invocation and throws an exception if the
-   * limit defined in {@link RunConfig} is exceeded.
+   * limit defined in {@link RunConfig} is exceeded. In a workflow node run it also counts a model
+   * step of the node's agent, which its delegation rounds share.
    *
    * @throws LlmCallsLimitExceededException if the call limit is exceeded
    */
   public void incrementLlmCallsCount() throws LlmCallsLimitExceededException {
     this.invocationCostManager.incrementAndEnforceLlmCallsLimit(this.runConfig);
+    countStep(agent);
   }
 
   /** Returns the events compaction configuration for the current agent run. */
@@ -483,7 +592,7 @@ public class InvocationContext {
    * Returns the current session's events, optionally filtered to the current invocation and/or the
    * current branch. Reads the in-memory {@link Session#events()} list, which {@link
    * BaseSessionService#appendEvent} keeps in sync. A {@code null}-branch event is visible on any
-   * branch.
+   * branch, and other workflow nodes' inputs never are.
    *
    * @param currentInvocation whether to filter to events from this invocation.
    * @param currentBranch whether to filter to events on this branch (or with no branch).
@@ -496,6 +605,7 @@ public class InvocationContext {
       results = new ArrayList<>(eventsOnCurrentBranch());
     } else {
       results = new ArrayList<>(session.immutableEvents());
+      results.removeIf(this::isOtherNodeInput);
     }
     if (currentInvocation) {
       results.removeIf(event -> !invocationId.equals(event.invocationId()));
@@ -650,6 +760,30 @@ public class InvocationContext {
     }
   }
 
+  /**
+   * The mode a workflow node runs its agent in, keyed to that agent so the sub-agents it reaches
+   * run without it, and the model steps it took in the node run.
+   */
+  private record AgentModeOverride(BaseAgent agent, AgentMode mode, StepCounter steps) {}
+
+  /**
+   * The model steps an agent took in its node run, shared by the contexts copied from it. Equal by
+   * value, as {@link InvocationCostManager} is, so it keeps {@link InvocationContext#equals}.
+   */
+  private static final class StepCounter {
+    private final AtomicInteger count = new AtomicInteger();
+
+    @Override
+    public boolean equals(Object o) {
+      return this == o || (o instanceof StepCounter that && count.get() == that.count.get());
+    }
+
+    @Override
+    public int hashCode() {
+      return Integer.hashCode(count.get());
+    }
+  }
+
   /** Builder for {@link InvocationContext}. */
   public static class Builder {
 
@@ -667,6 +801,10 @@ public class InvocationContext {
       this.invocationIdSet = true;
       this.agent = context.agent;
       this.node = context.node;
+      this.agentModeOverride = context.agentModeOverride;
+      this.nodePath = context.nodePath;
+      this.isolationScope = context.isolationScope;
+      this.nodeContext = context.nodeContext;
       this.session = context.session;
       this.userContent = context.userContent;
       this.runConfig = context.runConfig;
@@ -682,6 +820,7 @@ public class InvocationContext {
       // Shared by reference, not copied: the checkpoints belong to the invocation, not a context.
       this.agentStates = context.agentStates;
       this.endOfAgents = context.endOfAgents;
+      this.nodeInputs = context.nodeInputs;
       this.scheduler = context.scheduler;
       this.instantSource = context.instantSource;
       this.uuidProvider = context.uuidProvider;
@@ -699,6 +838,10 @@ public class InvocationContext {
     private boolean invocationIdSet;
     private BaseAgent agent;
     private @Nullable Node node;
+    private @Nullable AgentModeOverride agentModeOverride;
+    private @Nullable String nodePath;
+    private @Nullable String isolationScope;
+    private @Nullable Context nodeContext;
     private Session session;
     @Nullable private Content userContent = null;
     private RunConfig runConfig = RunConfig.builder().build();
@@ -710,6 +853,8 @@ public class InvocationContext {
     private Map<String, Object> callbackContextData = new ConcurrentHashMap<>();
     private Map<String, Map<String, Object>> agentStates = new ConcurrentHashMap<>();
     private Map<String, Boolean> endOfAgents = new ConcurrentHashMap<>();
+    private Set<Event> nodeInputs =
+        Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     @Nullable private Scheduler scheduler = null;
     private InstantSource instantSource = InstantSource.system();
     private UuidProvider uuidProvider = UuidProvider.SYSTEM;
@@ -819,6 +964,34 @@ public class InvocationContext {
     @Experimental
     public Builder node(@Nullable Node node) {
       this.node = node;
+      return this;
+    }
+
+    /** Sets the path of the workflow node that the agent runs as. */
+    @CanIgnoreReturnValue
+    Builder nodePath(String nodePath) {
+      this.nodePath = nodePath;
+      return this;
+    }
+
+    /** Sets the isolation scope of the workflow node that the agent runs as. */
+    @CanIgnoreReturnValue
+    Builder isolationScope(@Nullable String isolationScope) {
+      this.isolationScope = isolationScope;
+      return this;
+    }
+
+    /** Sets the context of the workflow node that the agent runs as. */
+    @CanIgnoreReturnValue
+    Builder nodeContext(@Nullable Context nodeContext) {
+      this.nodeContext = nodeContext;
+      return this;
+    }
+
+    /** Sets the mode {@code agent} runs in as a workflow node, replacing any earlier one. */
+    @CanIgnoreReturnValue
+    Builder agentMode(BaseAgent agent, AgentMode mode) {
+      this.agentModeOverride = new AgentModeOverride(agent, mode, new StepCounter());
       return this;
     }
 
@@ -1024,6 +1197,10 @@ public class InvocationContext {
         && Objects.equals(invocationId, that.invocationId)
         && Objects.equals(agent, that.agent)
         && Objects.equals(node, that.node)
+        && Objects.equals(agentModeOverride, that.agentModeOverride)
+        && Objects.equals(nodePath, that.nodePath)
+        && Objects.equals(isolationScope, that.isolationScope)
+        && Objects.equals(nodeContext, that.nodeContext)
         && Objects.equals(session, that.session)
         && Objects.equals(userContent, that.userContent)
         && Objects.equals(runConfig, that.runConfig)
@@ -1050,6 +1227,10 @@ public class InvocationContext {
         invocationId,
         agent,
         node,
+        agentModeOverride,
+        nodePath,
+        isolationScope,
+        nodeContext,
         session,
         userContent,
         runConfig,

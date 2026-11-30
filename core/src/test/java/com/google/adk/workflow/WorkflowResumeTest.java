@@ -34,10 +34,12 @@ import static com.google.adk.workflow.WorkflowResumeTesting.outputEventAt;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.replyInput;
+import static com.google.adk.workflow.WorkflowResumeTesting.requestAnswer;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
@@ -46,12 +48,14 @@ import com.google.adk.events.EventActions;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.plugins.BasePlugin;
 import com.google.adk.plugins.Plugin;
+import com.google.adk.testing.TestBaseAgent;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.ToolContext;
 import com.google.adk.workflow.WorkflowResumeTesting.FailedTurn;
+import com.google.adk.workflow.WorkflowResumeTesting.JsonSessionService;
 import com.google.adk.workflow.WorkflowResumeTesting.MessageOutputNode;
 import com.google.adk.workflow.WorkflowResumeTesting.WaitingNode;
 import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
@@ -81,6 +85,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jspecify.annotations.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -339,7 +344,20 @@ public final class WorkflowResumeTest {
     ImmutableList<Event> events =
         session.turn(answer("ask_1", ImmutableMap.of("result", "{\"v\": 1}")));
 
-    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("v", 1));
+    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("v", 1L));
+  }
+
+  @Test
+  public void resume_textAnswerUnderResultHoldingAnInfiniteNumber_staysText() {
+    Node ask = longRunningAsk("ask", "ask_1");
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, ask), new Edge(ask, captureInput("reply"))));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("result", "1e400")));
+
+    // As in ADK Kotlin, a number that is not finite makes the text not JSON.
+    assertThat(replyInput(events)).isEqualTo("1e400");
   }
 
   @Test
@@ -886,7 +904,7 @@ public final class WorkflowResumeTest {
   }
 
   @Test
-  public void resume_messageOutputNode_isRehydratedToItsText() {
+  public void resume_messageOutputNode_isRehydratedToItsMessage() {
     Node chat = new MessageOutputNode("chat", "agent said hi", /* schema= */ null);
     Node ask = longRunningAsk("ask", "ask_1");
     JoinNode join = JoinNode.builder().name("j").build();
@@ -901,8 +919,513 @@ public final class WorkflowResumeTest {
 
     ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
 
+    // The successor gets the message it got live, not the message's text.
     assertThat(outputEventAt(events, "wf@1/j@1").output())
-        .hasValue(ImmutableMap.of("chat", "agent said hi", "ask", ImmutableMap.of("v", 1)));
+        .hasValue(
+            ImmutableMap.of("chat", modelText("agent said hi"), "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_replayedMessageOutput_isResentAsAMessageForTheNextResume() {
+    Node chat = new MessageOutputNode("chat", "agent said hi", /* schema= */ null);
+    Node first = longRunningAsk("first", "ask_1");
+    Node second = longRunningAsk("second", "ask_2");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat),
+                new Edge(START, first),
+                new Edge(START, second),
+                new Edge(chat, join),
+                new Edge(first, join),
+                new Edge(second, join)));
+    session.advance(go());
+
+    ImmutableList<Event> resumed = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+    ImmutableList<Event> last = session.turn(answer("ask_2", ImmutableMap.of("v", 2)));
+
+    // The message goes out again as the output, marked as a message, not as content.
+    Event resent = outputEventAt(resumed, "wf@1/chat@1");
+    assertThat(resent.content()).isEmpty();
+    assertThat(resent.nodeInfo().orElseThrow().messageAsOutput()).isTrue();
+    assertThat(outputEventAt(last, "wf@1/j@1").output())
+        .hasValue(
+            ImmutableMap.of(
+                "chat",
+                modelText("agent said hi"),
+                "first",
+                ImmutableMap.of("v", 1),
+                "second",
+                ImmutableMap.of("v", 2)));
+  }
+
+  @Test
+  public void resume_nodeOutputtingAMessage_isRehydratedToTheMessage() {
+    Node chat = emitter("chat", modelText("agent said hi"));
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat),
+                new Edge(START, ask),
+                new Edge(chat, join),
+                new Edge(ask, join)));
+
+    ImmutableList<Event> first = session.turn(go());
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    // Marked as a message, the output reads back as one from a stored session too.
+    assertThat(outputEventAt(first, "wf@1/chat@1").nodeInfo().orElseThrow().messageAsOutput())
+        .isTrue();
+    assertThat(outputEventAt(events, "wf@1/j@1").output())
+        .hasValue(
+            ImmutableMap.of("chat", modelText("agent said hi"), "ask", ImmutableMap.of("v", 1)));
+  }
+
+  record Profile(String id, int age) {}
+
+  // Captures the live value a successor gets before JsonSessionService serializes JoinNode's map.
+  private static Node recordInput(AtomicReference<@Nullable Object> received) {
+    return new TestNode(
+        "rec",
+        (ctx, input) -> {
+          received.set(input);
+          return Flowable.just("done");
+        });
+  }
+
+  @Test
+  public void resume_eventWithContentAndMessageOutputFromJsonStore_replaysTheMessage() {
+    Node chat =
+        new TestNode(
+            "chat",
+            (ctx, input) ->
+                Flowable.just(
+                    newEvent()
+                        .content(modelText("working"))
+                        .output(modelText("agent said hi"))
+                        .build()));
+    Node first = longRunningAsk("first", "ask_1");
+    Node second = longRunningAsk("second", "ask_2");
+    JoinNode join = JoinNode.builder().name("j").build();
+    AtomicReference<@Nullable Object> received = new AtomicReference<>();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat),
+                new Edge(START, first),
+                new Edge(START, second),
+                new Edge(chat, join),
+                new Edge(first, join),
+                new Edge(second, join),
+                new Edge(join, recordInput(received))),
+            new JsonSessionService());
+
+    ImmutableList<Event> live = session.turn(go());
+    session.advance(answer("ask_1", ImmutableMap.of("v", 1)));
+    session.advance(answer("ask_2", ImmutableMap.of("v", 2)));
+
+    assertThat(outputEventAt(live, "wf@1/chat@1").nodeInfo().orElseThrow().messageAsOutput())
+        .isTrue();
+    assertThat(received.get())
+        .isEqualTo(
+            ImmutableMap.of(
+                "chat",
+                modelText("agent said hi"),
+                "first",
+                ImmutableMap.of("v", 1),
+                "second",
+                ImmutableMap.of("v", 2)));
+  }
+
+  @Test
+  public void
+      resume_eventWithContentAndMessageOutputIntoTypedNodeFromJsonStore_readsTheMessageAsJson() {
+    Node chat =
+        new TestNode(
+            "chat",
+            (ctx, input) ->
+                Flowable.just(
+                    newEvent()
+                        .content(modelText("working"))
+                        .output(modelText("{\"id\": \"u1\", \"age\": 3}"))
+                        .build()));
+    FunctionNode<Profile, String> describe =
+        FunctionNodes.builder(Profile.class, String.class)
+            .name("describe")
+            .requireConfirmation(true)
+            .body((ctx, profile) -> profile.id() + ":" + profile.age())
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, chat), new Edge(chat, describe)), new JsonSessionService());
+    session.advance(go());
+
+    ImmutableList<Event> events =
+        session.turn(
+            requestAnswer(
+                "wf_tool_confirmation:wf@1/describe@1", ImmutableMap.of("confirmed", true)));
+
+    assertThat(outputEventAt(events, "wf@1/describe@1").output()).hasValue("u1:3");
+  }
+
+  @Test
+  public void resume_preMarkedEventWithContentAndMessageOutputFromJsonStore_keepsTheOutput() {
+    Node chat =
+        new TestNode(
+            "chat",
+            (ctx, input) ->
+                Flowable.just(
+                    newEvent()
+                        .content(modelText("working"))
+                        .output(modelText("agent said hi"))
+                        .nodeInfo(NodeInfo.builder().messageAsOutput(true).build())
+                        .build()));
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    AtomicReference<@Nullable Object> received = new AtomicReference<>();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat),
+                new Edge(START, ask),
+                new Edge(chat, join),
+                new Edge(ask, join),
+                new Edge(join, recordInput(received))),
+            new JsonSessionService());
+
+    ImmutableList<Event> live = session.turn(go());
+    session.advance(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    assertThat(outputEventAt(live, "wf@1/chat@1").nodeInfo().orElseThrow().messageAsOutput())
+        .isTrue();
+    assertThat(received.get())
+        .isEqualTo(
+            ImmutableMap.of("chat", modelText("agent said hi"), "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_childWorkflowEndingInAMessageNode_outputsTheMessage() {
+    Node terminal = new MessageOutputNode("chat", "{\"age\": 3}", /* schema= */ null);
+
+    Object output =
+        resumedChildWorkflowOutput(/* schema= */ null, terminal, /* twoPauses= */ false);
+
+    assertThat(output)
+        .isEqualTo(
+            ImmutableMap.of("inner", modelText("{\"age\": 3}"), "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_childWorkflowWithOutputSchemaEndingInAMessageNode_outputsCheckedValue() {
+    Node terminal = new MessageOutputNode("chat", "{\"age\": \"3\"}", /* schema= */ null);
+
+    Object output = resumedChildWorkflowOutput(AGE_SCHEMA, terminal, /* twoPauses= */ false);
+
+    assertThat(output)
+        .isEqualTo(
+            ImmutableMap.of("inner", ImmutableMap.of("age", 3), "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_childWorkflowWithOutputSchemaEndingInDelegatedAgent_outputsTheLiveValue() {
+    // Arrange: the agent replies " hi \n", which it outputs as "hi".
+    Schema text = Schema.builder().type(Type.Known.STRING).build();
+    Workflow inner = workflowOver(text, delegatingTo(agentReplying(" hi \n")));
+    Workflow live = workflow(new Edge(START, inner), new Edge(inner, captureInput("reply")));
+
+    ImmutableList<Event> liveEvents = new WorkflowSession(live, /* resumable= */ false).turn(go());
+    Object resumed =
+        resumedChildWorkflowOutput(
+            text, delegatingTo(agentReplying(" hi \n")), /* twoPauses= */ true);
+
+    assertThat(replyInput(liveEvents)).isEqualTo("hi");
+    assertThat(resumed).isEqualTo(ImmutableMap.of("inner", "hi", "ask2", ImmutableMap.of("v", 2)));
+  }
+
+  @Test
+  public void resume_agentTerminalOfAWorkflowWithAnObjectSchema_failsAsTheLiveRunDoes() {
+    // Arrange: the agent's output is its text, which an object schema rejects.
+    String reply = "{\"age\": \"3\"}";
+    WorkflowSession resumed =
+        new WorkflowSession(agentTerminalRoot(reply, AGE_SCHEMA, longRunningAsk("ask", "ask_1")));
+    resumed.advance(go());
+
+    FailedTurn live =
+        new WorkflowSession(
+                agentTerminalRoot(reply, AGE_SCHEMA, emitter("ask", "x")), /* resumable= */ false)
+            .failingTurn(go());
+    FailedTurn afterResume = resumed.failingTurn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    assertThat(live.error()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(afterResume.error()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(afterResume.error()).hasMessageThat().isEqualTo(live.error().getMessage());
+  }
+
+  @Test
+  public void resume_agentTerminalOfAWorkflowWithAnEnumSchema_outputsTheLiveValue() {
+    Schema color = Schema.builder().type(Type.Known.STRING).enum_("red").build();
+
+    ImmutableList<Object> outputs = liveAndResumedReplyInputs("red\n", color);
+
+    assertThat(outputs).containsExactly("red", "red");
+  }
+
+  @Test
+  public void resume_agentTerminalOfAWorkflowWithAStringSchema_outputsTheLiveValue() {
+    Schema text = Schema.builder().type(Type.Known.STRING).build();
+
+    ImmutableList<Object> outputs = liveAndResumedReplyInputs(" hi \n", text);
+
+    assertThat(outputs).containsExactly("hi", "hi");
+  }
+
+  private static LlmAgent agentReplying(String reply) {
+    return LlmAgent.builder()
+        .name("agent")
+        .mode(AgentMode.SINGLE_TURN)
+        .model(TestLlm.create(TestUtils.createTextLlmResponse(reply)))
+        .build();
+  }
+
+  /** Returns a node named d2 that delegates its output to {@code child}. */
+  private static Node delegatingTo(Node child) {
+    return dispatcher(
+        "d2", (ctx, input) -> ctx.runNode(child, null, USE_AS_OUTPUT).ignoreElement().toFlowable());
+  }
+
+  private static Workflow workflowOver(Schema schema, Node terminal) {
+    return Workflow.builder()
+        .name("inner")
+        .outputSchema(schema)
+        .edges(new Edge(START, terminal))
+        .build();
+  }
+
+  /**
+   * Returns a workflow that runs inner, then reply. Inner, under {@code schema}, runs an agent
+   * replying {@code reply} beside {@code sibling}, whose successor outputs nothing, so the agent's
+   * output is inner's only terminal output.
+   */
+  private static Workflow agentTerminalRoot(String reply, Schema schema, Node sibling) {
+    Node sink = new TestNode("sink", (ctx, input) -> Flowable.empty());
+    Workflow inner =
+        Workflow.builder()
+            .name("inner")
+            .outputSchema(schema)
+            .edges(
+                new Edge(START, agentReplying(reply)),
+                new Edge(START, sibling),
+                new Edge(sibling, sink))
+            .build();
+    return workflow(new Edge(START, inner), new Edge(inner, captureInput("reply")));
+  }
+
+  /**
+   * Returns what reply received from {@link #agentTerminalRoot} live and after a resume, which
+   * checks the agent's replayed output.
+   */
+  private static ImmutableList<Object> liveAndResumedReplyInputs(String reply, Schema schema) {
+    WorkflowSession session =
+        new WorkflowSession(agentTerminalRoot(reply, schema, longRunningAsk("ask", "ask_1")));
+    session.advance(go());
+    ImmutableList<Event> live =
+        new WorkflowSession(
+                agentTerminalRoot(reply, schema, emitter("ask", "x")), /* resumable= */ false)
+            .turn(go());
+    ImmutableList<Event> resumed = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+    return ImmutableList.of(replyInput(live), replyInput(resumed));
+  }
+
+  private static Object resumedChildWorkflowOutput(
+      @Nullable Schema schema, Node terminal, boolean twoPauses) {
+    Workflow.Builder inner = Workflow.builder().name("inner").edges(new Edge(START, terminal));
+    if (schema != null) {
+      inner.outputSchema(schema);
+    }
+    Workflow child = inner.build();
+    Node ask = longRunningAsk("ask", "ask_1");
+    Node lastAsk = twoPauses ? longRunningAsk("ask2", "ask_2") : ask;
+    JoinNode join = JoinNode.builder().name("j").build();
+    ImmutableList.Builder<Edge> edges =
+        ImmutableList.<Edge>builder()
+            .add(new Edge(START, child), new Edge(START, ask), new Edge(child, join));
+    if (twoPauses) {
+      edges.add(new Edge(ask, lastAsk));
+    }
+    edges.add(new Edge(lastAsk, join));
+    WorkflowSession session = new WorkflowSession(workflow(edges.build().toArray(Edge[]::new)));
+    session.advance(go());
+    if (twoPauses) {
+      session.advance(answer("ask_1", ImmutableMap.of("v", 1)));
+    }
+    String finalId = twoPauses ? "ask_2" : "ask_1";
+    int finalValue = twoPauses ? 2 : 1;
+    ImmutableList<Event> events = session.turn(answer(finalId, ImmutableMap.of("v", finalValue)));
+    return outputEventAt(events, "wf@1/j@1").output().orElseThrow();
+  }
+
+  @Test
+  public void resume_callerDelegatingToANodeOutputtingAMessage_isRehydratedToTheMessage() {
+    Node chat = emitter("chat", modelText("hi"));
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) -> ctx.runNode(chat, null, USE_AS_OUTPUT).ignoreElement().toFlowable());
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, caller),
+                new Edge(START, ask),
+                new Edge(caller, join),
+                new Edge(ask, join)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    assertThat(outputEventAt(events, "wf@1/j@1").output())
+        .hasValue(ImmutableMap.of("caller", modelText("hi"), "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_callerDelegatingToASingleTurnAgent_isRehydratedToTheAgentsText() {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .mode(AgentMode.SINGLE_TURN)
+            .model(TestLlm.create(TestUtils.createTextLlmResponse("agent said hi")))
+            .build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) -> ctx.runNode(agent, null, USE_AS_OUTPUT).ignoreElement().toFlowable());
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, caller),
+                new Edge(START, ask),
+                new Edge(caller, join),
+                new Edge(ask, join)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    // Live, the caller output the agent's text, so the replay gives the text too.
+    assertThat(outputEventAt(events, "wf@1/j@1").output())
+        .hasValue(ImmutableMap.of("caller", "agent said hi", "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_customAgentMessageOutput_isRehydratedToItsMessage() {
+    Node agent =
+        new TestBaseAgent(
+            "agent",
+            "description",
+            () ->
+                Flowable.just(
+                    newEvent()
+                        .author("agent")
+                        .content(modelText("agent said hi"))
+                        .nodeInfo(NodeInfo.builder().messageAsOutput(true).build())
+                        .build()),
+            /* subAgents= */ null,
+            /* beforeAgentCallbacks= */ null,
+            /* afterAgentCallbacks= */ null);
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, agent),
+                new Edge(START, ask),
+                new Edge(agent, join),
+                new Edge(ask, join)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    // Only an LlmAgent outputs its text; any other agent gives the message it output.
+    assertThat(outputEventAt(events, "wf@1/j@1").output())
+        .hasValue(
+            ImmutableMap.of("agent", modelText("agent said hi"), "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_singleTurnAgentWithoutAnOutputSchema_isRehydratedToItsText() {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .mode(AgentMode.SINGLE_TURN)
+            .model(TestLlm.create(TestUtils.createTextLlmResponse("agent said hi")))
+            .build();
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, agent),
+                new Edge(START, ask),
+                new Edge(agent, join),
+                new Edge(ask, join)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    // Live, an agent's output is its text, so the replay gives the text too.
+    assertThat(outputEventAt(events, "wf@1/j@1").output())
+        .hasValue(ImmutableMap.of("agent", "agent said hi", "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_messageOutputNodeWithAnEnumSchema_isRehydratedToTheQuotedName() {
+    // Arrange
+    Schema status = Schema.builder().type(Type.Known.STRING).enum_("OPEN", "SHIPPED").build();
+    Node chat = new MessageOutputNode("chat", "\"SHIPPED\"", status);
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat),
+                new Edge(START, ask),
+                new Edge(chat, join),
+                new Edge(ask, join)));
+    session.advance(go());
+
+    // Act
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    // Assert: as an enum port reads it live, the quoted name reads as the name.
+    assertThat(outputEventAt(events, "wf@1/j@1").output())
+        .hasValue(ImmutableMap.of("chat", "SHIPPED", "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
+  public void resume_messageOutputNodeWithAnAnyOfSchema_unquotesOnlyEnumConstrainedStrings() {
+    // Arrange
+    Schema text = Schema.builder().type(Type.Known.STRING).build();
+    Schema letters = Schema.builder().type(Type.Known.STRING).enum_("A", "B").build();
+    Schema digits = Schema.builder().type(Type.Known.INTEGER).enum_("1", "2").build();
+    Schema openEnum = Schema.builder().anyOf(letters, text).build();
+    Schema closedEnum = Schema.builder().anyOf(letters, digits).build();
+
+    // Act
+    Object openMember = rehydratedChat("\"A\"", openEnum);
+    Object openOther = rehydratedChat("\"C\"", openEnum);
+    Object closedMember = rehydratedChat("\"A\"", closedEnum);
+    Object digit = rehydratedChat("\"1\"", Schema.builder().anyOf(text, digits).build());
+
+    // Assert: anyOf(enum, string) keeps raw text; anyOf(enum, integer) unquotes the enum value.
+    assertThat(openMember).isEqualTo("\"A\"");
+    assertThat(openOther).isEqualTo("\"C\"");
+    assertThat(closedMember).isEqualTo("A");
+    assertThat(digit).isEqualTo("\"1\"");
   }
 
   @Test
@@ -933,16 +1456,42 @@ public final class WorkflowResumeTest {
   }
 
   @Test
+  public void resume_messageOutputNodeWithAnOutputSchema_isRehydratedWithLongIntegers() {
+    Node chat = new MessageOutputNode("chat", "{\"age\": 42}", AGE_SCHEMA);
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat),
+                new Edge(START, ask),
+                new Edge(chat, join),
+                new Edge(ask, join)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    assertThat(outputEventAt(events, "wf@1/j@1").output())
+        .hasValue(
+            ImmutableMap.of("chat", ImmutableMap.of("age", 42L), "ask", ImmutableMap.of("v", 1)));
+  }
+
+  @Test
   public void resume_nodeThatFailedInAnEarlierTurn_runsAgain() {
     AtomicInteger flakyRuns = new AtomicInteger();
+    CompletableSubject asked = CompletableSubject.create();
+    // The first run fails only after ask has emitted its question, so the failure cannot cancel it.
     Node flaky =
         new TestNode(
             "flaky",
             (ctx, input) ->
                 flakyRuns.incrementAndGet() == 1
-                    ? Flowable.error(new IllegalStateException("first run fails"))
+                    ? asked.andThen(Flowable.error(new IllegalStateException("first run fails")))
                     : Flowable.just("recovered"));
-    Node ask = longRunningAsk("ask", "ask_1");
+    Node ask =
+        new TestNode(
+            "ask",
+            (ctx, input) -> Flowable.just(interrupt("ask_1")).doOnComplete(asked::onComplete));
     JoinNode join = JoinNode.builder().name("j").build();
     WorkflowSession session =
         new WorkflowSession(
@@ -1302,11 +1851,21 @@ public final class WorkflowResumeTest {
                         ctx.runNode(broken, null, runId("b")),
                         (first, second, third) -> "unreached")
                     .toFlowable());
+    List<Throwable> undeliverable = Collections.synchronizedList(new ArrayList<>());
+    Consumer<? super Throwable> previousHandler = RxJavaPlugins.getErrorHandler();
+    RxJavaPlugins.setErrorHandler(undeliverable::add);
 
-    FailedTurn turn = new WorkflowSession(workflow(new Edge(START, caller))).failingTurn(go());
+    FailedTurn turn;
+    try {
+      turn = new WorkflowSession(workflow(new Edge(START, caller))).failingTurn(go());
+    } finally {
+      RxJavaPlugins.setErrorHandler(previousHandler);
+    }
 
     assertThat(turn.error()).isInstanceOf(IllegalStateException.class);
     assertThat(stalled.runs()).isEqualTo(1);
+    // The last call to leave cancels the run, which the disposed calls do not report.
+    assertThat(undeliverable).isEmpty();
   }
 
   @Test
@@ -1321,11 +1880,21 @@ public final class WorkflowResumeTest {
                 secondJoined.andThen(Flowable.error(new IllegalStateException("sibling fails"))));
     WorkflowSession session =
         new WorkflowSession(workflow(new Edge(START, caller), new Edge(START, sibling)));
+    List<Throwable> undeliverable = Collections.synchronizedList(new ArrayList<>());
+    Consumer<? super Throwable> previousHandler = RxJavaPlugins.getErrorHandler();
+    RxJavaPlugins.setErrorHandler(undeliverable::add);
 
-    FailedTurn turn = session.failingTurn(go());
+    FailedTurn turn;
+    try {
+      turn = session.failingTurn(go());
+    } finally {
+      RxJavaPlugins.setErrorHandler(previousHandler);
+    }
 
     assertThat(turn.error()).isInstanceOf(IllegalStateException.class);
     assertThat(stalled.runs()).isEqualTo(1);
+    // The caller's end cancels the run, which the disposed joining call does not report.
+    assertThat(undeliverable).isEmpty();
   }
 
   @Test
@@ -1556,6 +2125,23 @@ public final class WorkflowResumeTest {
 
     assertThat(turn.error()).isInstanceOf(IllegalArgumentException.class);
     assertThat(turn.error()).hasMessageThat().contains("rehydrated output");
+  }
+
+  /** Returns the output of a node named chat that wrote {@code text}, as a resume rehydrates it. */
+  private static @Nullable Object rehydratedChat(String text, Schema schema) {
+    Node chat = new MessageOutputNode("chat", text, schema);
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat),
+                new Edge(START, ask),
+                new Edge(chat, join),
+                new Edge(ask, join)));
+    session.advance(go());
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+    return ((Map<?, ?>) outputEventAt(events, "wf@1/j@1").output().orElseThrow()).get("chat");
   }
 
   private static ImmutableList<Event> interruptEvents(List<Event> events) {

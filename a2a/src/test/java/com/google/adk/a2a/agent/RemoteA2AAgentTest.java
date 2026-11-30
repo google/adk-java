@@ -22,6 +22,8 @@ import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -36,12 +38,16 @@ import com.google.adk.agents.RunConfig;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
 import com.google.adk.plugins.PluginManager;
+import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
+import com.google.genai.types.FinishReason;
+import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import io.a2a.client.Client;
@@ -75,12 +81,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import org.jspecify.annotations.Nullable;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -89,6 +97,9 @@ import org.mockito.ArgumentCaptor;
 
 @RunWith(JUnit4.class)
 public final class RemoteA2AAgentTest {
+
+  private static final ImmutableMap<String, Object> AUTH_CONFIG =
+      ImmutableMap.of("authScheme", "oauth2", "rawAuthCredential", "secret");
 
   private Client mockClient;
   private AgentCard agentCard;
@@ -653,6 +664,373 @@ public final class RemoteA2AAgentTest {
   }
 
   @Test
+  public void runAsync_answeringRemoteCall_sendsAnswerInItsTask() {
+    // Recorded under the keys ResponseConverter writes.
+    Message message =
+        sendAnswer(
+            functionCall("fn", "call-1"),
+            ImmutableList.of(
+                metadata("a2a:task_id", "task-1"), metadata("a2a:context_id", "context-1")),
+            functionResponse("fn", "call-1", ImmutableMap.of("result", "ok")));
+
+    assertThat(message.getTaskId()).isEqualTo("task-1");
+    assertThat(message.getContextId()).isEqualTo("context-1");
+    DataPart answer = (DataPart) Iterables.getOnlyElement(message.getParts());
+    assertThat(answer.getMetadata()).containsEntry("adk_type", "function_response");
+    assertThat(answer.getData()).containsEntry("id", "call-1");
+  }
+
+  @Test
+  public void runAsync_answeringRemoteCallWithoutIds_sendsNoIds() {
+    Message message =
+        sendAnswer(
+            functionCall("fn", "call-1"),
+            ImmutableList.of(),
+            functionResponse("fn", "call-1", ImmutableMap.of("result", "ok")));
+
+    assertThat(message.getTaskId()).isNull();
+    assertThat(message.getContextId()).isNull();
+  }
+
+  @Test
+  public void runAsync_answerWithTextBesideResponse_sendsOnlyResponse() {
+    Message message =
+        sendAnswer(
+            functionCall("fn", "call-1"),
+            ImmutableList.of(),
+            Part.builder().text("Here you go").build(),
+            functionResponse("fn", "call-1", ImmutableMap.of("result", "ok")));
+
+    DataPart answer = (DataPart) Iterables.getOnlyElement(message.getParts());
+    assertThat(answer.getData()).containsEntry("id", "call-1");
+  }
+
+  @Test
+  public void runAsync_answerWithCredentialBesideResponse_sendsOnlyResponse() {
+    Message message =
+        sendAnswer(
+            functionCall("fn", "call-1"),
+            ImmutableList.of(metadata("a2a:task_id", "task-1")),
+            functionResponse("fn", "call-1", ImmutableMap.of("result", "ok")),
+            functionResponse("adk_request_credential", "cred-1", ImmutableMap.of("token", "t")),
+            functionResponse("other", "x-1", ImmutableMap.of("result", AUTH_CONFIG)));
+
+    assertThat(message.getTaskId()).isEqualTo("task-1");
+    DataPart answer = (DataPart) Iterables.getOnlyElement(message.getParts());
+    assertThat(answer.getData()).containsEntry("id", "call-1");
+  }
+
+  @Test
+  public void runAsync_answerWithCredentialResponseFirst_resumesItsTask() {
+    Message message =
+        sendAnswer(
+            functionCall("fn", "call-1"),
+            ImmutableList.of(metadata("a2a:task_id", "task-1")),
+            functionResponse("adk_request_credential", "cred-1", ImmutableMap.of("token", "t")),
+            functionResponse("fn", "call-1", ImmutableMap.of("result", "ok")));
+
+    assertThat(message.getTaskId()).isEqualTo("task-1");
+    DataPart answer = (DataPart) Iterables.getOnlyElement(message.getParts());
+    assertThat(answer.getData()).containsEntry("id", "call-1");
+  }
+
+  @Test
+  public void runAsync_credentialOnlyAnswer_emitsEmptyEventWithoutCalling() {
+    RemoteA2AAgent agent = createAgent();
+    InvocationContext context =
+        answerContext(
+            credentialCall(),
+            ImmutableList.of(),
+            functionResponse("adk_request_credential", "cred-1", AUTH_CONFIG));
+
+    assertEmitsEmptyEventWithoutCalling(agent, context);
+  }
+
+  @Test
+  public void runAsync_credentialOnlyAnswerToRelayedCall_sendsHistoryWithoutCredentials() {
+    // Another agent relayed the call, so the history since this agent's last turn holds more.
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("hello").build()),
+            event("other_agent", credentialCall()),
+            event("user", functionResponse("adk_request_credential", "cred-1", AUTH_CONFIG)));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isNull();
+    assertThat(((TextPart) Iterables.getOnlyElement(message.getParts())).getText())
+        .isEqualTo("hello");
+  }
+
+  @Test
+  public void runAsync_historyWithCredentials_sendsItWithoutThem() {
+    InvocationContext context =
+        historyContext(
+            event(
+                "other_agent",
+                functionResponse("lookup", "x-1", ImmutableMap.of("result", AUTH_CONFIG)),
+                Part.builder().text("done").build()),
+            event("user", Part.builder().text("next question").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getParts().stream().map(part -> ((TextPart) part).getText()))
+        .containsExactly("For context:", "[other_agent] said: done", "next question")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_nothingSinceLastTurn_emitsEmptyEventWithoutCalling() {
+    RemoteA2AAgent agent = createAgent();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("hello").build()),
+            event("remote-agent", Part.builder().text("hi").build()));
+
+    assertEmitsEmptyEventWithoutCalling(agent, context);
+  }
+
+  /** Asserts that the agent ends the turn with one empty event and makes no remote call. */
+  @SuppressWarnings("unchecked") // cast for Mockito
+  private void assertEmitsEmptyEventWithoutCalling(
+      RemoteA2AAgent agent, InvocationContext context) {
+    List<Event> events = agent.runAsync(context).toList().blockingGet();
+
+    Event event = Iterables.getOnlyElement(events);
+    assertThat(event.author()).isEqualTo("remote-agent");
+    assertThat(event.content().flatMap(Content::parts)).isEmpty();
+    verify(mockClient, never())
+        .sendMessage(any(Message.class), any(List.class), any(Consumer.class), any());
+  }
+
+  @Test
+  public void runAsync_afterRemoteResponse_sendsItsContextId() {
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("hello").build()),
+            remoteResponse("context-1", Part.builder().text("hi").build()),
+            event("user", Part.builder().text("how are you?").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getContextId()).isEqualTo("context-1");
+    assertThat(message.getTaskId()).isNull();
+  }
+
+  @Test
+  public void runAsync_afterLaterEventWithoutResponse_sendsLastResponsesContextId() {
+    // An event this agent authored without a recorded response, such as a callback's.
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("hello").build()),
+            remoteResponse("context-1", Part.builder().text("hi").build()),
+            event("remote-agent", Part.builder().text("noted").build()),
+            event("user", Part.builder().text("how are you?").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  public void runAsync_afterAnotherAgentsResponse_sendsOwnContextId() {
+    Event otherAgentsResponse =
+        remoteResponse("context-2", Part.builder().text("bye").build()).toBuilder()
+            .author("other-agent")
+            .build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("hello").build()),
+            remoteResponse("context-1", Part.builder().text("hi").build()),
+            otherAgentsResponse,
+            event("user", Part.builder().text("how are you?").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  public void runAsync_afterEventWithContextButNoResponse_sendsItsContextId() {
+    // When a response fails to serialize, its event keeps the context ID but no a2a:response.
+    Event unrecordedResponse =
+        event("remote-agent", Part.builder().text("hi").build()).toBuilder()
+            .customMetadata(ImmutableList.of(metadata("a2a:context_id", "context-1")))
+            .build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("hello").build()),
+            unrecordedResponse,
+            event("user", Part.builder().text("how are you?").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_secondTurnAfterTaskReply_sendsItsContextId() {
+    RemoteA2AAgent agent = createAgent();
+    InvocationContext firstTurn =
+        historyContext(event("user", Part.builder().text("hello").build()));
+    mockStreamResponse(consumer -> consumer.accept(createFinalEvent("hi"), agentCard));
+    List<Event> replies = agent.runAsync(firstTurn).toList().blockingGet();
+
+    ImmutableList<Event> history =
+        ImmutableList.<Event>builder()
+            .addAll(firstTurn.session().immutableEvents())
+            .addAll(replies)
+            .add(event("user", Part.builder().text("how are you?").build()))
+            .build();
+    var unused =
+        agent.runAsync(historyContext(history.toArray(new Event[0]))).toList().blockingGet();
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient, times(2))
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    assertThat(messageCaptor.getAllValues().get(1).getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_secondTurnAfterStreamedReply_sendsItsContextId() {
+    RemoteA2AAgent agent = createAgent();
+    InvocationContext firstTurn =
+        historyContext(event("user", Part.builder().text("hello").build()));
+    mockStreamResponse(consumer -> {
+      consumer.accept(createPartialEvent("Hello ", true, false), agentCard);
+      consumer.accept(createPartialEvent("World!", true, false), agentCard);
+      consumer.accept(createFinalEvent("Done"), agentCard);
+    });
+    List<Event> replies = agent.runAsync(firstTurn).toList().blockingGet();
+
+    ImmutableList<Event> history =
+        ImmutableList.<Event>builder()
+            .addAll(firstTurn.session().immutableEvents())
+            .addAll(replies)
+            .add(event("user", Part.builder().text("how are you?").build()))
+            .build();
+    var unused =
+        agent.runAsync(historyContext(history.toArray(new Event[0]))).toList().blockingGet();
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient, times(2))
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    assertThat(messageCaptor.getAllValues().get(1).getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  public void runAsync_afterResponseWithoutContext_sendsNoContextId() {
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("hello").build()),
+            remoteResponse(null, Part.builder().text("hi").build()),
+            event("user", Part.builder().text("how are you?").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getContextId()).isNull();
+  }
+
+  @Test
+  public void runAsync_firstTurn_sendsNoContextId() {
+    Message message =
+        sendAndCapture(historyContext(event("user", Part.builder().text("hello").build())));
+
+    assertThat(message.getContextId()).isNull();
+  }
+
+  /** Runs the agent in {@code context} and returns the message sent. */
+  @SuppressWarnings("unchecked") // cast for Mockito
+  private Message sendAndCapture(InvocationContext context) {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> consumer.accept(createFinalEvent("ok"), agentCard));
+
+    var unused = agent.runAsync(context).toList().blockingGet();
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient)
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    return messageCaptor.getValue();
+  }
+
+  /** A context whose session holds {@code events}. */
+  private InvocationContext historyContext(Event... events) {
+    Session session =
+        Session.builder("session-5")
+            .appName("demo")
+            .userId("user")
+            .events(ImmutableList.copyOf(events))
+            .build();
+    return invocationContext.toBuilder().session(session).build();
+  }
+
+  /** An event recording a response from the remote agent in {@code contextId}, if not null. */
+  private static Event remoteResponse(@Nullable String contextId, Part... parts) {
+    ImmutableList.Builder<CustomMetadata> entries = ImmutableList.builder();
+    if (contextId != null) {
+      entries.add(metadata("a2a:context_id", contextId));
+    }
+    entries.add(metadata("a2a:response", "{}"));
+    return event("remote-agent", parts).toBuilder().customMetadata(entries.build()).build();
+  }
+
+  private static Event event(String author, Part... parts) {
+    return Event.builder()
+        .author(author)
+        .content(Content.builder().parts(ImmutableList.copyOf(parts)).build())
+        .build();
+  }
+
+  /**
+   * Runs the agent on a session where the user answers {@code call}, recorded with {@code
+   * callMetadata}, with {@code answer}, and returns the message sent.
+   */
+  private Message sendAnswer(
+      Part call, ImmutableList<CustomMetadata> callMetadata, Part... answer) {
+    return sendAndCapture(answerContext(call, callMetadata, answer));
+  }
+
+  /** A context whose session holds the remote agent's {@code call}, then the user's answer. */
+  private InvocationContext answerContext(
+      Part call, ImmutableList<CustomMetadata> callMetadata, Part... answer) {
+    return historyContext(
+        event("remote-agent", call).toBuilder().customMetadata(callMetadata).build(),
+        event("user", answer));
+  }
+
+  /** A function-call part as converted from the remote's function-call part. */
+  private static Part functionCall(String name, String id) {
+    return Part.builder()
+        .functionCall(FunctionCall.builder().name(name).id(id).build())
+        .partMetadata(ImmutableMap.of("adk_type", "function_call"))
+        .build();
+  }
+
+  /** A credential request whose arguments hold an AuthConfig. */
+  private static Part credentialCall() {
+    return Part.builder()
+        .functionCall(
+            FunctionCall.builder()
+                .name("adk_request_credential")
+                .id("cred-1")
+                .args(ImmutableMap.of("authConfig", AUTH_CONFIG))
+                .build())
+        .build();
+  }
+
+  private static CustomMetadata metadata(String key, String value) {
+    return CustomMetadata.builder().key(key).stringValue(value).build();
+  }
+
+  private static Part functionResponse(String name, String id, Map<String, Object> response) {
+    return Part.builder()
+        .functionResponse(FunctionResponse.builder().name(name).id(id).response(response).build())
+        .build();
+  }
+
+  @Test
   @SuppressWarnings("unchecked") // cast for Mockito
   public void runAsync_constructsRequestWithFunctionResponse() {
     RemoteA2AAgent agent = createAgent();
@@ -904,6 +1282,73 @@ public final class RemoteA2AAgentTest {
     assertThat(events).hasSize(1);
     assertText(events.get(0), "short circuit");
     verifyNoInteractions(mockClient);
+  }
+
+  @Test
+  public void runAsync_blockingTaskWithErrorCodeOnArtifact_emitsAndStoresIt() {
+    // ADK Python writes an event's error code on the artifact, not on the task.
+    Artifact artifact =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(ImmutableList.of(new TextPart("Blocked")))
+            .metadata(ImmutableMap.of("adk_error_code", "SAFETY"))
+            .build();
+    Task task =
+        new Task.Builder()
+            .id("task-1")
+            .contextId("context-1")
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(ImmutableList.of(artifact))
+            .build();
+    mockStreamResponse(consumer -> consumer.accept(new TaskEvent(task), agentCard));
+
+    assertErrorCodeEmittedAndStored(getAgentBuilder().streaming(false).build());
+  }
+
+  @Test
+  public void runAsync_streamedStatusWithErrorCodeOnMessage_emitsAndStoresIt() {
+    // ADK Python writes an event's error code on the status message, not on the update.
+    Message message =
+        new Message.Builder()
+            .role(Message.Role.AGENT)
+            .parts(ImmutableList.of(new TextPart("Blocked")))
+            .metadata(ImmutableMap.of("adk_error_code", "SAFETY"))
+            .build();
+    TaskStatus status = new TaskStatus(TaskState.FAILED, message, null);
+    Task task = new Task.Builder().id("task-1").contextId("context-1").status(status).build();
+    TaskStatusUpdateEvent update =
+        new TaskStatusUpdateEvent("task-1", status, "context-1", true, null);
+    mockStreamResponse(consumer -> consumer.accept(new TaskUpdateEvent(task, update), agentCard));
+
+    assertErrorCodeEmittedAndStored(createAgent());
+  }
+
+  /** Runs {@code agent} once and checks that its event and the stored event carry SAFETY. */
+  private void assertErrorCodeEmittedAndStored(RemoteA2AAgent agent) {
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("Hi")))
+            .toList()
+            .blockingGet();
+
+    Session stored =
+        runner
+            .sessionService()
+            .getSession(runner.appName(), "user", session.id(), Optional.empty())
+            .blockingGet();
+    FinishReason safety = new FinishReason(FinishReason.Known.SAFETY);
+    assertThat(errorCodes(events)).contains(safety);
+    assertThat(errorCodes(stored.immutableEvents())).contains(safety);
+  }
+
+  private static ImmutableList<FinishReason> errorCodes(List<Event> events) {
+    return events.stream()
+        .filter(event -> event.author().equals("remote-agent"))
+        .flatMap(event -> event.errorCode().stream())
+        .collect(ImmutableList.toImmutableList());
   }
 
   @Test

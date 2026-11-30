@@ -29,7 +29,9 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils;
 import com.google.adk.workflow.ResumeScan.Interception;
@@ -116,6 +118,7 @@ public final class ResumeScanTest {
             TestNode.of("a"),
             "1",
             /* useAsOutput= */ false,
+            /* recovered= */ null,
             Interception.replay(
                 "out", /* route= */ null, /* branch= */ null, /* transferToAgent= */ null));
 
@@ -134,6 +137,7 @@ public final class ResumeScanTest {
             TestNode.of("a"),
             "1",
             /* useAsOutput= */ false,
+            /* recovered= */ null,
             Interception.replay("out", /* route= */ null, "recorded", /* transferToAgent= */ null));
 
     assertThat(replayed.invocationContext().branch()).hasValue("recorded");
@@ -151,6 +155,32 @@ public final class ResumeScanTest {
     RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("ask@1");
 
     assertThat(recovered.unresolved()).containsExactly("ask_1");
+  }
+
+  @Test
+  public void scan_replyInATasksScope_marksItsNodeRepliedTo() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/coordinator@1/worker@t1").isolationScope("t1").build(),
+            replyEvent("t1"));
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("coordinator@1");
+
+    assertThat(recovered.repliedTo).isTrue();
+  }
+
+  @Test
+  public void scan_eventOfTheNodeAfterAReply_clearsRepliedTo() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/coordinator@1/worker@t1").isolationScope("t1").build(),
+            replyEvent("t1"),
+            // The task got the reply and asked again.
+            nodeEvent("wf@1/coordinator@1/worker@t1").isolationScope("t1").build());
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("coordinator@1");
+
+    assertThat(recovered.repliedTo).isFalse();
   }
 
   @Test
@@ -201,6 +231,93 @@ public final class ResumeScanTest {
     assertThat(recovered.failed).isFalse();
     assertThat(interception.shouldRun()).isFalse();
     assertThat(interception.output()).isEqualTo("cut short");
+  }
+
+  @Test
+  public void scan_messageInTheOutputFieldOfAStoredEvent_isReadBackAsTheMessage() {
+    Event resent =
+        nodeEvent("wf@1/chat@1")
+            .output(modelText("hi"))
+            .nodeInfo(NodeInfo.builder().path("wf@1/chat@1").messageAsOutput(true).build())
+            .build();
+    Event stored = Event.fromJson(resent.toJson());
+
+    RecoveredNode recovered =
+        ResumeScan.scan(ImmutableList.of(stored), "wf@1", "inv").get("chat@1");
+
+    assertThat(stored.output().orElseThrow()).isInstanceOf(Map.class);
+    assertThat(recovered.output).isEqualTo(modelText("hi"));
+  }
+
+  @Test
+  public void scan_eventWithContentAndMessageInOutputField_isReadBackAsTheMessage() {
+    Event emitted =
+        nodeEvent("wf@1/chat@1")
+            .content(modelText("working"))
+            .output(modelText("hi"))
+            .nodeInfo(NodeInfo.builder().path("wf@1/chat@1").messageAsOutput(true).build())
+            .build();
+    Event stored = Event.fromJson(emitted.toJson());
+
+    RecoveredNode recovered =
+        ResumeScan.scan(ImmutableList.of(stored), "wf@1", "inv").get("chat@1");
+
+    assertThat(stored.output().orElseThrow()).isInstanceOf(Map.class);
+    assertThat(recovered.output).isEqualTo(modelText("hi"));
+  }
+
+  @Test
+  public void scan_unmarkedMessageShapedMapOutput_keepsTheMap() {
+    ImmutableMap<String, Object> map =
+        ImmutableMap.of("role", "model", "parts", ImmutableList.of(ImmutableMap.of("text", "hi")));
+    Event event =
+        nodeEvent("wf@1/chat@1")
+            .output(map)
+            .nodeInfo(NodeInfo.builder().path("wf@1/chat@1").build())
+            .build();
+
+    RecoveredNode recovered = ResumeScan.scan(ImmutableList.of(event), "wf@1", "inv").get("chat@1");
+
+    assertThat(recovered.output).isEqualTo(map);
+  }
+
+  @Test
+  public void scan_eventMarkedAsAMessageWithAPlainOutput_keepsTheOutput() {
+    Event event =
+        nodeEvent("wf@1/chat@1")
+            .output("hi")
+            .nodeInfo(NodeInfo.builder().path("wf@1/chat@1").messageAsOutput(true).build())
+            .build();
+
+    RecoveredNode recovered = ResumeScan.scan(ImmutableList.of(event), "wf@1", "inv").get("chat@1");
+
+    assertThat(recovered.output).isEqualTo("hi");
+  }
+
+  @Test
+  public void scan_eventMarkedAsAMessageWithAMapOutput_keepsTheMap() {
+    Event event =
+        nodeEvent("wf@1/chat@1")
+            .output(ImmutableMap.of("v", 1))
+            .nodeInfo(NodeInfo.builder().path("wf@1/chat@1").messageAsOutput(true).build())
+            .build();
+
+    RecoveredNode recovered = ResumeScan.scan(ImmutableList.of(event), "wf@1", "inv").get("chat@1");
+
+    assertThat(recovered.output).isEqualTo(ImmutableMap.of("v", 1));
+  }
+
+  @Test
+  public void scan_eventMarkedAsAMessageWithAMapThatIsNotAMessage_keepsTheMap() {
+    Event event =
+        nodeEvent("wf@1/chat@1")
+            .output(ImmutableMap.of("parts", "x"))
+            .nodeInfo(NodeInfo.builder().path("wf@1/chat@1").messageAsOutput(true).build())
+            .build();
+
+    RecoveredNode recovered = ResumeScan.scan(ImmutableList.of(event), "wf@1", "inv").get("chat@1");
+
+    assertThat(recovered.output).isEqualTo(ImmutableMap.of("parts", "x"));
   }
 
   @Test
@@ -262,6 +379,158 @@ public final class ResumeScanTest {
 
     assertThat(recovered.output).isNull();
     assertThat(recovered.failed).isTrue();
+  }
+
+  @Test
+  public void scan_transferToAnotherAgent_isTheNodesTransfer() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("helper").build())
+                .build());
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("root@1");
+
+    assertThat(recovered.transferToAgent).isEqualTo("helper");
+  }
+
+  @Test
+  public void scan_transferBackToTheNode_clearsTheTransfer() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("helper").build())
+                .build(),
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("root").build())
+                .build());
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("root@1");
+
+    assertThat(recovered.transferToAgent).isNull();
+  }
+
+  @Test
+  public void scan_transferBackToTheNodeBeforeAnInterrupt_rerunsTheAnsweredNode() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("helper").build())
+                .build(),
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("root").build())
+                .build(),
+            interruptEvent("wf@1/root@1", "ask_1"),
+            answerEvent("ask_1", ImmutableMap.of("v", 1)));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("root")
+            .model(TestUtils.createTestLlm(TestUtils.createTextLlmResponse("unused")))
+            .build();
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("root@1");
+    Interception interception =
+        ResumeScan.intercept(
+            agent,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    assertThat(recovered.transferToAgent).isNull();
+    assertThat(interception.shouldRun()).isTrue();
+    assertThat(interception.resumeInputs()).containsExactly("ask_1", ImmutableMap.of("v", 1));
+  }
+
+  @Test
+  public void scan_transferBackToTheNodeBeforeADescendantsInterrupt_rerunsTheAnsweredNode() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("helper").build())
+                .build(),
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("root").build())
+                .build(),
+            interruptEvent("wf@1/root@1/worker@d1", "ask_1"),
+            answerEvent("ask_1", ImmutableMap.of("v", 1)));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("root")
+            .model(TestUtils.createTestLlm(TestUtils.createTextLlmResponse("unused")))
+            .build();
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("root@1");
+    Interception interception =
+        ResumeScan.intercept(
+            agent,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    assertThat(recovered.transferToAgent).isNull();
+    assertThat(interception.shouldRun()).isTrue();
+  }
+
+  @Test
+  public void scan_interruptAfterATransfer_rerunsTheAnsweredNode() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("helper").build())
+                .build(),
+            interruptEvent("wf@1/root@1", "ask_1"),
+            answerEvent("ask_1", ImmutableMap.of("v", 1)));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("root")
+            .model(TestUtils.createTestLlm(TestUtils.createTextLlmResponse("unused")))
+            .build();
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("root@1");
+    Interception interception =
+        ResumeScan.intercept(
+            agent,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    assertThat(recovered.transferToAgent).isNull();
+    assertThat(interception.shouldRun()).isTrue();
+    assertThat(interception.resumeInputs()).containsExactly("ask_1", ImmutableMap.of("v", 1));
+  }
+
+  @Test
+  public void scan_interruptOnTheTransferEvent_keepsTheTransfer() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/root@1")
+                .content(callContent(LONG_RUNNING_CALL, "ask_1"))
+                .longRunningToolIds(ImmutableSet.of("ask_1"))
+                .actions(EventActions.builder().transferToAgent("helper").build())
+                .build());
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("root@1");
+
+    assertThat(recovered.transferToAgent).isEqualTo("helper");
+  }
+
+  @Test
+  public void scan_transferBackToTheNodeOnAnEventWithAnErrorCode_isAFailure() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/root@1").output("stale").build(),
+            nodeEvent("wf@1/root@1")
+                .actions(EventActions.builder().transferToAgent("root").build())
+                .errorCode(new FinishReason("IllegalStateException"))
+                .build());
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("root@1");
+
+    assertThat(recovered.failed).isTrue();
+    assertThat(recovered.output).isNull();
   }
 
   @Test
@@ -401,10 +670,35 @@ public final class ResumeScanTest {
 
     assertThat(rerunWithProgress.shouldRun()).isTrue();
     assertThat(rerunWithProgress.resumeInputs()).containsExactly("a", 1);
+    assertThat(rerunWithProgress.interrupts()).isEmpty();
     assertThat(rerunWithoutProgress.shouldRun()).isFalse();
     assertThat(rerunWithoutProgress.interrupts()).containsExactly("a", "b");
     assertThat(staticWithProgress.shouldRun()).isFalse();
     assertThat(staticWithProgress.interrupts()).containsExactly("b");
+  }
+
+  @Test
+  public void intercept_agentWithPartialProgress_runsAndKeepsWaitingOnTheRest() {
+    RecoveredNode partialProgress = new RecoveredNode();
+    partialProgress.interruptIds.addAll(ImmutableList.of("a", "b"));
+    partialProgress.resolvedResponses.put("a", 1);
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(TestUtils.createTestLlm(TestUtils.createTextLlmResponse("unused")))
+            .build();
+
+    Interception interception =
+        ResumeScan.intercept(
+            agent,
+            partialProgress,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    assertThat(interception.shouldRun()).isTrue();
+    assertThat(interception.resumeInputs()).containsExactly("a", 1);
+    assertThat(interception.interrupts()).containsExactly("b");
   }
 
   @Test
@@ -418,7 +712,9 @@ public final class ResumeScanTest {
 
     Object output =
         ResumeScan.processRehydratedOutput(
-            new MessageOutputNode("chat", "", schema), modelText("{\"town\": \"Paris\"}"));
+            new MessageOutputNode("chat", "", schema),
+            modelText("{\"town\": \"Paris\"}"),
+            /* delegated= */ false);
 
     assertThat(output).isEqualTo(ImmutableMap.of("town", "Paris"));
   }
@@ -432,11 +728,11 @@ public final class ResumeScanTest {
     IllegalArgumentException notJson =
         assertThrows(
             IllegalArgumentException.class,
-            () -> ResumeScan.processRehydratedOutput(node, notJsonText));
+            () -> ResumeScan.processRehydratedOutput(node, notJsonText, /* delegated= */ false));
     IllegalArgumentException bareWord =
         assertThrows(
             IllegalArgumentException.class,
-            () -> ResumeScan.processRehydratedOutput(node, bareWordText));
+            () -> ResumeScan.processRehydratedOutput(node, bareWordText, /* delegated= */ false));
 
     assertThat(notJson)
         .hasMessageThat()
@@ -450,16 +746,31 @@ public final class ResumeScanTest {
   public void processRehydratedOutput_blankText_isNoOutput() {
     Object output =
         ResumeScan.processRehydratedOutput(
-            new MessageOutputNode("chat", "", COUNT_SCHEMA), modelText("  "));
+            new MessageOutputNode("chat", "", COUNT_SCHEMA),
+            modelText("  "),
+            /* delegated= */ false);
 
     assertThat(output).isNull();
+  }
+
+  @Test
+  public void processRehydratedOutput_blankTextWithoutSchema_keepsTheMessage() {
+    Content blank = modelText("  ");
+
+    Object output =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", /* schema= */ null), blank, /* delegated= */ false);
+
+    assertThat(output).isEqualTo(blank);
   }
 
   @Test
   public void processRehydratedOutput_jsonNullForAnObjectSchema_isNoOutput() {
     Object output =
         ResumeScan.processRehydratedOutput(
-            new MessageOutputNode("chat", "", AGE_SCHEMA), modelText("null"));
+            new MessageOutputNode("chat", "", AGE_SCHEMA),
+            modelText("null"),
+            /* delegated= */ false);
 
     assertThat(output).isNull();
   }
@@ -468,7 +779,180 @@ public final class ResumeScanTest {
   public void processRehydratedOutput_stringSchema_keepsTheText() {
     Node node = new MessageOutputNode("chat", "", Schema.builder().type(Type.Known.STRING).build());
 
-    assertThat(ResumeScan.processRehydratedOutput(node, modelText("42"))).isEqualTo("42");
+    Object output =
+        ResumeScan.processRehydratedOutput(node, modelText("42"), /* delegated= */ false);
+
+    assertThat(output).isEqualTo("42");
+  }
+
+  @Test
+  public void processRehydratedOutput_enumSchemaWithQuotedNonMember_keepsRawText() {
+    // Arrange
+    Schema status = Schema.builder().type(Type.Known.STRING).enum_("OPEN", "SHIPPED").build();
+    Node node = new MessageOutputNode("chat", "", status);
+
+    // Act
+    Object unknown =
+        ResumeScan.processRehydratedOutput(node, modelText("\"FOO\""), /* delegated= */ false);
+    Object padded =
+        ResumeScan.processRehydratedOutput(node, modelText("\" SHIPPED\""), /* delegated= */ false);
+
+    // Assert
+    assertThat(unknown).isEqualTo("\"FOO\"");
+    assertThat(padded).isEqualTo("\" SHIPPED\"");
+  }
+
+  @Test
+  public void processRehydratedOutput_inheritedUntypedIntersectedAndSharedAnyOfEnums_readsValues() {
+    // Arrange
+    Schema inherited =
+        Schema.builder()
+            .type(Type.Known.STRING)
+            .anyOf(Schema.builder().enum_("OPEN", "SHIPPED").build())
+            .build();
+    Schema untypedParent =
+        Schema.builder()
+            .enum_("SHIPPED")
+            .anyOf(Schema.builder().type(Type.Known.STRING).build())
+            .build();
+    Schema intersected =
+        Schema.builder()
+            .enum_("SHIPPED")
+            .anyOf(Schema.builder().type(Type.Known.STRING).enum_("OPEN", "SHIPPED").build())
+            .build();
+    Schema sharedDag = Schema.builder().type(Type.Known.STRING).enum_("OPEN", "SHIPPED").build();
+    for (int i = 0; i < 40; i++) {
+      sharedDag = Schema.builder().anyOf(sharedDag, sharedDag).build();
+    }
+
+    // Act
+    Object fromInherited =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", inherited),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+    Object fromInheritedUnknown =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", inherited),
+            modelText("\"FOO\""),
+            /* delegated= */ false);
+    Object fromUntypedParent =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", untypedParent),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+    Object fromIntersected =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", intersected),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+    Object excludedByParent =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", intersected),
+            modelText("\"OPEN\""),
+            /* delegated= */ false);
+    Object fromSharedDag =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", sharedDag),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+
+    // Assert
+    assertThat(fromInherited).isEqualTo("SHIPPED");
+    assertThat(fromInheritedUnknown).isEqualTo("\"FOO\"");
+    assertThat(fromUntypedParent).isEqualTo("SHIPPED");
+    assertThat(fromIntersected).isEqualTo("SHIPPED");
+    assertThat(excludedByParent).isEqualTo("\"OPEN\"");
+    assertThat(fromSharedDag).isEqualTo("SHIPPED");
+  }
+
+  @Test
+  public void
+      processRehydratedOutput_anyOfWithImpliedOrUnspecifiedTypeBranches_distinguishesOpen() {
+    // Arrange
+    Schema status = Schema.builder().type(Type.Known.STRING).enum_("OPEN", "SHIPPED").build();
+    Schema enumOrEmpty = Schema.builder().anyOf(status, Schema.builder().build()).build();
+    Schema enumOrUnspecified =
+        Schema.builder()
+            .anyOf(status, Schema.builder().type(Type.Known.TYPE_UNSPECIFIED).build())
+            .build();
+    Schema enumOrImpliedObject =
+        Schema.builder()
+            .anyOf(
+                status,
+                Schema.builder()
+                    .properties(
+                        ImmutableMap.of("id", Schema.builder().type(Type.Known.STRING).build()))
+                    .build())
+            .build();
+    Schema enumOrImpliedArray =
+        Schema.builder()
+            .anyOf(
+                status,
+                Schema.builder().items(Schema.builder().type(Type.Known.STRING).build()).build())
+            .build();
+    Schema unspecifiedTypeEnum =
+        Schema.builder()
+            .type(Type.Known.TYPE_UNSPECIFIED)
+            .enum_("SHIPPED")
+            .anyOf(Schema.builder().type(Type.Known.STRING).build())
+            .build();
+
+    // Act
+    Object fromEmptyBranch =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", enumOrEmpty),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+    Object fromUnspecifiedBranch =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", enumOrUnspecified),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+    Object fromObjectBranch =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", enumOrImpliedObject),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+    Object fromArrayBranch =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", enumOrImpliedArray),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+    Object fromUnspecifiedParent =
+        ResumeScan.processRehydratedOutput(
+            new MessageOutputNode("chat", "", unspecifiedTypeEnum),
+            modelText("\"SHIPPED\""),
+            /* delegated= */ false);
+
+    // Assert
+    assertThat(fromEmptyBranch).isEqualTo("\"SHIPPED\"");
+    assertThat(fromUnspecifiedBranch).isEqualTo("\"SHIPPED\"");
+    assertThat(fromObjectBranch).isEqualTo("SHIPPED");
+    assertThat(fromArrayBranch).isEqualTo("SHIPPED");
+    assertThat(fromUnspecifiedParent).isEqualTo("SHIPPED");
+  }
+
+  @Test
+  public void validateAnswer_enumSchemaInResultEnvelope_readsNameWithOrWithoutJsonQuotes() {
+    // Arrange
+    Schema status = Schema.builder().type(Type.Known.STRING).enum_("OPEN", "SHIPPED").build();
+    ImmutableMap<String, Object> unknownResponse = ImmutableMap.of("result", "\"FOO\"");
+
+    // Act
+    Object plain = ResumeScan.validateAnswer(status, ImmutableMap.of("result", "SHIPPED"), "ask_1");
+    Object quoted =
+        ResumeScan.validateAnswer(status, ImmutableMap.of("result", "\"SHIPPED\""), "ask_1");
+    IllegalArgumentException unknown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ResumeScan.validateAnswer(status, unknownResponse, "ask_1"));
+
+    // Assert
+    assertThat(plain).isEqualTo("SHIPPED");
+    assertThat(quoted).isEqualTo("SHIPPED");
+    assertThat(unknown).hasMessageThat().contains("Validation failed for interrupt ask_1");
+    assertThat(unknown).hasMessageThat().contains("enum");
   }
 
   @Test
@@ -479,16 +963,48 @@ public final class ResumeScanTest {
   }
 
   @Test
+  public void validateAnswer_answerOmittingADefaultedProperty_isReturnedWithoutTheDefault() {
+    Schema schema =
+        Schema.builder()
+            .type(Type.Known.OBJECT)
+            .properties(
+                ImmutableMap.of(
+                    "count",
+                    Schema.builder().type(Type.Known.INTEGER).build(),
+                    "unit",
+                    Schema.builder().type(Type.Known.STRING).default_("items").build()))
+            .build();
+
+    Object answer = ResumeScan.validateAnswer(schema, ImmutableMap.of("count", 1), "ask_1");
+
+    assertThat(answer).isEqualTo(ImmutableMap.of("count", 1));
+  }
+
+  @Test
   public void validateAnswer_objectTheSchemaRejects_failsWithoutTheValue() {
+    // Act
     IllegalArgumentException error =
         assertThrows(
             IllegalArgumentException.class,
             () ->
                 ResumeScan.validateAnswer(
-                    COUNT_SCHEMA, ImmutableMap.of("result", "{\"count\": \"1\"}"), "ask_1"));
+                    COUNT_SCHEMA, ImmutableMap.of("result", "{\"count\": \"1.5\"}"), "ask_1"));
 
+    // Assert
     assertThat(error).hasMessageThat().contains("Validation failed for interrupt ask_1");
-    assertThat(error).hasMessageThat().doesNotContain("\"1\"");
+    assertThat(error).hasMessageThat().doesNotContain("1.5");
+    assertThat(error).hasCauseThat().isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  public void validateAnswer_quotedIntegerInJsonText_isReadAsAnInteger() {
+    // Act
+    Object answer =
+        ResumeScan.validateAnswer(
+            COUNT_SCHEMA, ImmutableMap.of("result", "{\"count\": \"1\"}"), "ask_1");
+
+    // Assert
+    assertThat(answer).isEqualTo(ImmutableMap.of("count", 1L));
   }
 
   @Test
@@ -519,7 +1035,7 @@ public final class ResumeScanTest {
         IllegalArgumentException.class,
         () ->
             ResumeScan.validateAnswer(
-                INTEGER_ARRAY_SCHEMA, ImmutableMap.of("result", ImmutableList.of(1, "2")), "a"));
+                INTEGER_ARRAY_SCHEMA, ImmutableMap.of("result", ImmutableList.of(1, "two")), "a"));
   }
 
   @Test
@@ -580,7 +1096,7 @@ public final class ResumeScanTest {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> ResumeScan.validateAnswer(countOrAge, ImmutableMap.of("height", 3), "a"));
+        () -> ResumeScan.validateAnswer(countOrAge, ImmutableMap.of("count", "many"), "a"));
   }
 
   /**
@@ -601,6 +1117,17 @@ public final class ResumeScanTest {
         .author("user")
         .invocationId("inv")
         .content(answer(interruptId, response))
+        .build();
+  }
+
+  /** A user's plain reply in {@code scope} as a session holds it. */
+  private static Event replyEvent(String scope) {
+    return Event.builder()
+        .id(Event.generateEventId())
+        .author("user")
+        .invocationId("inv")
+        .isolationScope(scope)
+        .content(Content.fromParts(Part.fromText("Tuesday")))
         .build();
   }
 

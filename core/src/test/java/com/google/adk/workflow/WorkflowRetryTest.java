@@ -24,12 +24,14 @@ import static com.google.adk.workflow.WorkflowResumeTesting.START;
 import static com.google.adk.workflow.WorkflowResumeTesting.answer;
 import static com.google.adk.workflow.WorkflowResumeTesting.captureInput;
 import static com.google.adk.workflow.WorkflowResumeTesting.go;
+import static com.google.adk.workflow.WorkflowResumeTesting.instantRetry;
 import static com.google.adk.workflow.WorkflowResumeTesting.longRunningAsk;
 import static com.google.adk.workflow.WorkflowResumeTesting.modelText;
 import static com.google.adk.workflow.WorkflowResumeTesting.newEvent;
 import static com.google.adk.workflow.WorkflowResumeTesting.outputEventAt;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.replyInput;
+import static com.google.adk.workflow.WorkflowResumeTesting.retrying;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
@@ -47,13 +49,16 @@ import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.genai.types.FinishReason;
 import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.context.Scope;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Scheduler;
 import io.reactivex.rxjava3.schedulers.Schedulers;
+import io.reactivex.rxjava3.subjects.CompletableSubject;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -222,21 +227,39 @@ public final class WorkflowRetryTest {
   public void aTimeout_reportsTheFailureInTheCallersTraceContext() {
     ContextKey<String> key = ContextKey.named("caller");
     List<String> seen = new CopyOnWriteArrayList<>();
-    BasePlugin recorder =
-        new BasePlugin("recorder") {
-          @Override
-          public Maybe<Event> onEventCallback(InvocationContext invocationContext, Event event) {
-            if (event.errorCode().isPresent()) {
-              seen.add(String.valueOf(io.opentelemetry.context.Context.current().get(key)));
-            }
-            return Maybe.empty();
-          }
-        };
     CountingNode slow =
         new CountingNode(
             "slow", NodeConfig.builder().timeout(SHORT_TIMEOUT).build(), (ctx, run) -> late());
     WorkflowSession session =
-        new WorkflowSession(workflow(new Edge(START, slow)), /* resumable= */ true, recorder);
+        new WorkflowSession(
+            workflow(new Edge(START, slow)), /* resumable= */ true, errorTraceRecorder(key, seen));
+
+    Throwable error;
+    try (Scope unused = io.opentelemetry.context.Context.current().with(key, "set").makeCurrent()) {
+      error = session.failingTurn(go()).error();
+    }
+
+    assertThat(error).isInstanceOf(NodeTimeoutException.class);
+    assertThat(seen).containsExactly("set");
+  }
+
+  @Test
+  public void aTimeoutThatWaitsForABody_reportsTheFailureInTheCallersTraceContext() {
+    // The body ignores the interrupt, so the failure comes once it returns, on another thread.
+    ContextKey<String> key = ContextKey.named("caller");
+    List<String> seen = new CopyOnWriteArrayList<>();
+    FunctionNode<Object, String> slow =
+        FunctionNodes.builder(Object.class, String.class)
+            .name("slow")
+            .config(NodeConfig.builder().timeout(Duration.ofMillis(200)).build())
+            .body((ctx, in) -> {
+              Uninterruptibles.sleepUninterruptibly(Duration.ofMillis(500));
+              return "late";
+            })
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, slow)), /* resumable= */ true, errorTraceRecorder(key, seen));
 
     Throwable error;
     try (Scope unused = io.opentelemetry.context.Context.current().with(key, "set").makeCurrent()) {
@@ -552,15 +575,13 @@ public final class WorkflowRetryTest {
 
   @Test
   public void aRetriedWorkflow_rerunsANodeThatTheFailureCanceledMidRun() {
-    CountingNode done = new CountingNode("done", (ctx, run) -> Flowable.just("done_out"));
-    CountingNode stalled = stalledOnItsFirstRun("stalled");
+    FlakyFork fork = forkWithAFlakyBranch("sub");
 
     ImmutableList<Event> events =
-        new WorkflowSession(workflow(new Edge(START, forkWithAFlakyBranch("sub", done, stalled))))
-            .turn(go());
+        new WorkflowSession(workflow(new Edge(START, fork.workflow()))).turn(go());
 
-    assertThat(done.runs()).isEqualTo(1);
-    assertThat(stalled.runs()).isEqualTo(2);
+    assertThat(fork.done().runs()).isEqualTo(1);
+    assertThat(fork.stalled().runs()).isEqualTo(2);
     assertThat(outputEventAt(events, "wf@1/sub@1/join@1").output())
         .hasValue(
             ImmutableMap.of("done", "done_out", "stalled", "stalled_out", "flaky", "recovered"));
@@ -568,14 +589,12 @@ public final class WorkflowRetryTest {
 
   @Test
   public void aRetriedRootWorkflow_rerunsANodeThatTheFailureCanceledMidRun() {
-    CountingNode done = new CountingNode("done", (ctx, run) -> Flowable.just("done_out"));
-    CountingNode stalled = stalledOnItsFirstRun("stalled");
+    FlakyFork fork = forkWithAFlakyBranch("wf");
 
-    ImmutableList<Event> events =
-        new WorkflowSession(forkWithAFlakyBranch("wf", done, stalled)).turn(go());
+    ImmutableList<Event> events = new WorkflowSession(fork.workflow()).turn(go());
 
-    assertThat(done.runs()).isEqualTo(1);
-    assertThat(stalled.runs()).isEqualTo(2);
+    assertThat(fork.done().runs()).isEqualTo(1);
+    assertThat(fork.stalled().runs()).isEqualTo(2);
     assertThat(outputEventAt(events, "wf@1/join@1").output())
         .hasValue(
             ImmutableMap.of("done", "done_out", "stalled", "stalled_out", "flaky", "recovered"));
@@ -789,24 +808,45 @@ public final class WorkflowRetryTest {
   }
 
   /**
-   * Returns a workflow with a retry policy that forks to {@code done}, {@code stalled} and a node
-   * that fails its first run, and joins the three; the failure cancels {@code stalled}.
+   * A workflow built by {@link #forkWithAFlakyBranch} along with the nodes whose runs a test
+   * counts.
    */
-  private static Workflow forkWithAFlakyBranch(String name, Node done, Node stalled) {
+  private record FlakyFork(Workflow workflow, CountingNode done, CountingNode stalled) {}
+
+  /**
+   * Returns a {@link FlakyFork} whose workflow uses a retry policy, forks into {@code done}, {@code
+   * stalled}, and a node that fails on its first run, and then joins all three. On its first run,
+   * the failing node waits until {@code done} finishes and {@code stalled} reports progress, so the
+   * failure cancels {@code stalled} mid-run.
+   */
+  private static FlakyFork forkWithAFlakyBranch(String name) {
+    CompletableSubject doneFinished = CompletableSubject.create();
+    CompletableSubject stalledStarted = CompletableSubject.create();
+    CountingNode done =
+        new CountingNode(
+            "done", (ctx, run) -> Flowable.just("done_out").doOnComplete(doneFinished::onComplete));
+    CountingNode stalled = stalledOnItsFirstRun("stalled", stalledStarted);
     Node flaky =
-        new CountingNode("flaky", (ctx, run) -> run == 1 ? fail() : Flowable.just("recovered"));
+        new CountingNode(
+            "flaky",
+            (ctx, run) ->
+                run == 1
+                    ? doneFinished.mergeWith(stalledStarted).andThen(fail())
+                    : Flowable.just("recovered"));
     Node join = JoinNode.builder().name("join").build();
-    return Workflow.builder()
-        .name(name)
-        .edges(
-            new Edge(START, done),
-            new Edge(START, stalled),
-            new Edge(START, flaky),
-            new Edge(done, join),
-            new Edge(stalled, join),
-            new Edge(flaky, join))
-        .config(retrying(2))
-        .build();
+    Workflow workflow =
+        Workflow.builder()
+            .name(name)
+            .edges(
+                new Edge(START, done),
+                new Edge(START, stalled),
+                new Edge(START, flaky),
+                new Edge(done, join),
+                new Edge(stalled, join),
+                new Edge(flaky, join))
+            .config(retrying(2))
+            .build();
+    return new FlakyFork(workflow, done, stalled);
   }
 
   /**
@@ -814,11 +854,21 @@ public final class WorkflowRetryTest {
    * it started, and on later runs outputs its name followed by {@code _out}.
    */
   private static CountingNode stalledOnItsFirstRun(String name) {
+    return stalledOnItsFirstRun(name, CompletableSubject.create());
+  }
+
+  /**
+   * Returns a node like {@link #stalledOnItsFirstRun(String)} that also completes {@code started}
+   * once its first run reports progress.
+   */
+  private static CountingNode stalledOnItsFirstRun(String name, CompletableSubject started) {
     return new CountingNode(
         name,
         (ctx, run) ->
             run == 1
-                ? Flowable.<Object>just(progress()).concatWith(Flowable.never())
+                ? Flowable.<Object>just(progress())
+                    .concatWith(Completable.fromAction(started::onComplete))
+                    .concatWith(Flowable.never())
                 : Flowable.just(name + "_out"));
   }
 
@@ -839,17 +889,20 @@ public final class WorkflowRetryTest {
     return runner.runAsync("user", sessionId, go()).timeout(30, SECONDS);
   }
 
-  /** Returns a retry policy of {@code maxAttempts} attempts that never waits between them. */
-  private static RetryConfig instantRetry(int maxAttempts) {
-    return RetryConfig.builder()
-        .maxAttempts(maxAttempts)
-        .initialDelay(Duration.ZERO)
-        .jitter(0)
-        .build();
-  }
-
-  private static NodeConfig retrying(int maxAttempts) {
-    return NodeConfig.builder().retryConfig(instantRetry(maxAttempts)).build();
+  /**
+   * Returns a plugin that adds to {@code seen} the value of {@code key} as each error event
+   * arrives.
+   */
+  private static BasePlugin errorTraceRecorder(ContextKey<String> key, List<String> seen) {
+    return new BasePlugin("recorder") {
+      @Override
+      public Maybe<Event> onEventCallback(InvocationContext invocationContext, Event event) {
+        if (event.errorCode().isPresent()) {
+          seen.add(String.valueOf(io.opentelemetry.context.Context.current().get(key)));
+        }
+        return Maybe.empty();
+      }
+    };
   }
 
   private static Flowable<Object> fail() {

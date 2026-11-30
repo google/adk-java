@@ -26,12 +26,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.agents.Role;
 import com.google.adk.events.Event;
 import com.google.adk.events.ToolConfirmation;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.telemetry.Tracing;
 import com.google.adk.tools.BaseTool;
+import com.google.adk.workflow.NodeRunner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -48,6 +50,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -69,7 +72,8 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
       return Single.just(RequestProcessingResult.create(llmRequest, ImmutableList.of()));
     }
 
-    Optional<ConfirmationResult> confirmationResult = findMostRecentConfirmations(events);
+    Optional<ConfirmationResult> confirmationResult =
+        findMostRecentConfirmations(events, invocationContext.branch().orElse(null));
     if (confirmationResult.isEmpty()) {
       logger.trace("No request confirmation function responses found.");
       return Single.just(RequestProcessingResult.create(llmRequest, ImmutableList.of()));
@@ -112,7 +116,8 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
       }
 
       Map<String, ToolConfirmation> toolsToResumeWithConfirmation = new HashMap<>();
-      Map<String, FunctionCall> toolsToResumeWithArgs = new HashMap<>();
+      // In the order of the confirmation request, as Python runs them.
+      Map<String, FunctionCall> toolsToResumeWithArgs = new LinkedHashMap<>();
 
       event.functionCalls().stream()
           .filter(
@@ -146,26 +151,37 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
               invocationContext,
               toolsToResumeWithArgs.values(),
               ImmutableMap.copyOf(toolsToResumeWithConfirmation))
-          .map(
-              assembledEvent ->
-                  RequestProcessingResult.create(llmRequest, ImmutableList.of(assembledEvent)))
-          .toSingle()
-          .onErrorReturn(
-              e -> {
-                logger.error("Error processing request confirmation", e);
-                return RequestProcessingResult.create(llmRequest, ImmutableList.of());
-              });
+          .map(assembledEvent ->
+              RequestProcessingResult.create(llmRequest, ImmutableList.of(assembledEvent)))
+          .defaultIfEmpty(RequestProcessingResult.create(llmRequest, ImmutableList.of()))
+          .onErrorResumeNext(e -> {
+            // A confirmed call whose child node waits makes the agent wait too; the flow saves the
+            // finished calls' responses first, so they do not run again on resume.
+            Throwable wait =
+                e instanceof Functions.WaitWithFinishedResponses kept ? kept.getCause() : e;
+            if (NodeRunner.isWaitSignal(wait)) {
+              return Single.error(e);
+            }
+            // Python fails every agent; limit to workflow nodes to keep other agents unchanged.
+            if (invocationContext.nodePath().isPresent()) {
+              // Drops other confirmed calls' responses; a retry reruns them (like Python, Kotlin).
+              return Single.error(e);
+            }
+            logger.error("Error processing request confirmation", e);
+            return Single.just(RequestProcessingResult.create(llmRequest, ImmutableList.of()));
+          });
     }
 
     return Single.just(RequestProcessingResult.create(llmRequest, ImmutableList.of()));
   }
 
   private static Optional<ConfirmationResult> findMostRecentConfirmations(
-      ImmutableList<Event> events) {
-    // As in ADK Python, only the most recent user event can answer a pending confirmation.
+      ImmutableList<Event> events, @Nullable String agentBranch) {
+    // As in ADK Python, only the most recent user event can answer a pending confirmation. An
+    // answer on the branch a confirmed tool call opened belongs to that call, so it is skipped.
     for (int i = events.size() - 1; i >= 0; i--) {
       Event event = events.get(i);
-      if (!Objects.equals(event.author(), Role.USER)) {
+      if (!Objects.equals(event.author(), Role.USER) || answersToolSubBranch(event, agentBranch)) {
         continue;
       }
 
@@ -185,6 +201,11 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
           : Optional.of(new ConfirmationResult(confirmationsInEvent, i));
     }
     return Optional.empty();
+  }
+
+  private static boolean answersToolSubBranch(Event event, @Nullable String agentBranch) {
+    return BranchSegments.below(event.branch().orElse(null), agentBranch).stream()
+        .anyMatch(segment -> BranchSegments.runId(segment).isPresent());
   }
 
   /**
@@ -333,10 +354,8 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
     if (invocationContext.agent() instanceof LlmAgent llmAgent) {
       toolsMapSingle =
           llmAgent
-              .tools()
-              .map(
-                  toolList ->
-                      toolList.stream().collect(toImmutableMap(BaseTool::name, tool -> tool)));
+              .canonicalTools(new ReadonlyContext(invocationContext))
+              .collect(toImmutableMap(BaseTool::name, tool -> tool));
     } else {
       toolsMapSingle = Single.just(ImmutableMap.of());
     }

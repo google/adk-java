@@ -23,8 +23,11 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.apps.App;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.runner.Runner;
+import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestBaseAgent;
 import com.google.adk.testing.TestCallback;
 import com.google.adk.testing.TestNode;
@@ -39,11 +42,14 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.observers.TestObserver;
+import io.reactivex.rxjava3.schedulers.Schedulers;
 import io.reactivex.rxjava3.subjects.CompletableSubject;
 import io.reactivex.rxjava3.subjects.SingleSubject;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jspecify.annotations.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -360,6 +366,46 @@ public final class NodeRunnerTest {
     assertThat(sentEvents).hasSize(2);
     assertThat(sentEvents.get(0).actions().stateDelta()).isEmpty();
     assertThat(sentEvents.get(1).actions().stateDelta()).containsExactly("key", "value");
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // setStateDelta is the only way to install the hook map.
+  public void run_stateWrittenWhileDeltasMove_reachesTheStoredSession() {
+    Node writer =
+        new TestNode(
+            "writer",
+            (ctx, input) -> {
+              // Changes count to 2 in the first remove(key, value) or clear() the move calls.
+              ctx.eventActions()
+                  .setStateDelta(
+                      new ConcurrentHashMap<String, Object>() {
+                        @Override
+                        public boolean remove(Object key, Object value) {
+                          replace("count", 1, 2);
+                          return super.remove(key, value);
+                        }
+
+                        @Override
+                        public void clear() {
+                          replace("count", 1, 2);
+                          super.clear();
+                        }
+                      });
+              ctx.eventActions().stateDelta().put("count", 1);
+              return Flowable.<Object>just(newEvent().content(MESSAGE).build(), "done");
+            });
+    Runner runner =
+        Runner.builder().app(App.builder().name("app").rootNode(writer).build()).build();
+    Session session = runner.sessionService().createSession("app", "user").blockingGet();
+
+    runner.runAsync("user", session.id(), MESSAGE).ignoreElements().blockingAwait();
+
+    Session stored =
+        runner
+            .sessionService()
+            .getSession("app", "user", session.id(), Optional.empty())
+            .blockingGet();
+    assertThat(stored.state()).containsEntry("count", 2);
   }
 
   @Test
@@ -795,8 +841,7 @@ public final class NodeRunnerTest {
             .build();
 
     TestSubscriber<Event> subscriber =
-        NodeRunner.runRoot(workflow, invocationContext(/* branch= */ null), this::holdProcessing)
-            .test();
+        NodeRunner.runRoot(workflow, inlineInvocationContext(), this::holdProcessing).test();
     processings.get(0).onError(processingFailure);
 
     subscriber.assertError(processingFailure);
@@ -820,8 +865,7 @@ public final class NodeRunnerTest {
             .build();
 
     TestSubscriber<Event> subscriber =
-        NodeRunner.runRoot(workflow, invocationContext(/* branch= */ null), this::holdProcessing)
-            .test();
+        NodeRunner.runRoot(workflow, inlineInvocationContext(), this::holdProcessing).test();
     Event inProcessing = getOnlyElement(eventsInProcessing);
     processings.get(0).onError(processingFailure);
 
@@ -941,6 +985,16 @@ public final class NodeRunnerTest {
   private static InvocationContext invocationContext(@Nullable String branch) {
     return TestUtils.createInvocationContext(TestUtils.createRootAgent()).toBuilder()
         .branch(branch)
+        .build();
+  }
+
+  /**
+   * Returns an invocation context that uses the trampoline scheduler, so a workflow starts each
+   * node on the thread that starts or wakes its loop.
+   */
+  private static InvocationContext inlineInvocationContext() {
+    return TestUtils.createInvocationContext(TestUtils.createRootAgent()).toBuilder()
+        .scheduler(Schedulers.trampoline())
         .build();
   }
 

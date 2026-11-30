@@ -17,15 +17,18 @@
 package com.google.adk.tools;
 
 import com.google.adk.SchemaUtils;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Schema;
+import com.google.genai.types.Type;
 import io.reactivex.rxjava3.core.Single;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Internal tool used for output schema workaround.
@@ -40,7 +43,11 @@ public class SetModelResponseTool extends BaseTool {
   // Marker after which SchemaUtils appends the schema dump; stripped from feedback best-effort.
   private static final String OUTPUT_SCHEMA_DUMP_MARKER = " does not match agent output schema: ";
 
-  private final Schema outputSchema;
+  // Function parameters must be an object, so a non-object output schema goes into this field.
+  private static final String RESPONSE_PARAMETER = "response";
+
+  private final boolean wrapsOutputSchema;
+  private final Schema parameters;
 
   public SetModelResponseTool(Schema outputSchema) {
     super(
@@ -48,7 +55,31 @@ public class SetModelResponseTool extends BaseTool {
         "Set your final response using the required output schema. "
             + "After using any other tools needed to complete the task, always call"
             + " set_model_response with your final answer in the specified schema format.");
-    this.outputSchema = outputSchema;
+    this.wrapsOutputSchema = !SchemaUtils.describesObject(outputSchema);
+    if (wrapsOutputSchema) {
+      // Vertex AI rejects an untyped parameter; a wrapped untyped schema has only items.
+      this.parameters =
+          Schema.builder()
+              .type(Type.Known.OBJECT)
+              .properties(
+                  ImmutableMap.of(
+                      RESPONSE_PARAMETER, withDefaultType(outputSchema, Type.Known.ARRAY)))
+              .required(ImmutableList.of(RESPONSE_PARAMETER))
+              .build();
+    } else {
+      this.parameters = withDefaultType(outputSchema, Type.Known.OBJECT);
+    }
+  }
+
+  /** Returns {@code schema}, typed {@code type} if it has no known type. */
+  private static Schema withDefaultType(Schema schema, Type.Known type) {
+    boolean typed =
+        schema
+            .type()
+            .map(Type::knownEnum)
+            .filter(known -> known != Type.Known.TYPE_UNSPECIFIED)
+            .isPresent();
+    return typed ? schema : schema.toBuilder().type(type).build();
   }
 
   @Override
@@ -57,7 +88,7 @@ public class SetModelResponseTool extends BaseTool {
         FunctionDeclaration.builder()
             .name(name())
             .description(description())
-            .parameters(outputSchema)
+            .parameters(parameters)
             .build());
   }
 
@@ -65,46 +96,74 @@ public class SetModelResponseTool extends BaseTool {
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
     // Record validated responses on the event actions; return validation feedback so the model can
     // retry.
-    return Single.fromCallable(
-        () -> {
-          try {
-            SchemaUtils.validateMapOnSchema(args, outputSchema, /* isInput= */ false);
-          } catch (IllegalArgumentException e) {
-            return ImmutableMap.of(
-                "error",
-                "Validation Error found:\n"
-                    + sanitizeValidationMessage(e.getMessage())
-                    + "\nRecall the set_model_response function correctly, fix the errors, and"
-                    + " call it again with all required fields using the correct types.");
-          }
-          // Match Python's model_dump(exclude_none=True) for Java's map-shaped response.
-          Map<String, Object> validatedResponse = excludeNullFields(args);
-          toolContext.actions().setSetModelResponse(validatedResponse);
-          return validatedResponse;
-        });
+    return Single.fromCallable(() -> {
+      try {
+        SchemaUtils.validateMapOnSchema(args, parameters, /* isInput= */ false);
+      } catch (IllegalArgumentException e) {
+        return validationFeedback(sanitizeValidationMessage(e.getMessage()));
+      }
+      // Fill defaults before dropping nulls so an explicit null is not replaced with a default.
+      Map<String, Object> validatedResponse =
+          excludeNullFields(SchemaUtils.withDefaults(args, parameters), parameters);
+      if (wrapsOutputSchema) {
+        Object response = validatedResponse.get(RESPONSE_PARAMETER);
+        if (response == null) {
+          // A null answer cannot end the run, so the model has to give a value.
+          return validationFeedback("Output arg: " + RESPONSE_PARAMETER + " must not be null");
+        }
+        toolContext.actions().setSetModelResponse(response);
+        // Like a function tool's non-map result.
+        return ImmutableMap.of("result", response);
+      }
+      toolContext.actions().setSetModelResponse(validatedResponse);
+      return validatedResponse;
+    });
   }
 
-  private static Map<String, Object> excludeNullFields(Map<String, Object> values) {
+  private static ImmutableMap<String, Object> validationFeedback(String message) {
+    return ImmutableMap.of(
+        "error",
+        "Validation Error found:\n"
+            + message
+            + "\nRecall the set_model_response function correctly, fix the errors, and"
+            + " call it again with all required fields using the correct types.");
+  }
+
+  /**
+   * Drops nulls like Python's {@code model_dump(exclude_none=True)}, but keeps the null of a
+   * property that {@code schema} marks required, which validation already accepted. A value without
+   * a schema loses all its nulls.
+   */
+  private static Map<String, Object> excludeNullFields(
+      Map<String, Object> values, @Nullable Schema schema) {
+    Map<String, Schema> properties =
+        schema == null ? ImmutableMap.of() : schema.properties().orElse(ImmutableMap.of());
+    List<String> required =
+        schema == null ? ImmutableList.of() : schema.required().orElse(ImmutableList.of());
     Map<String, Object> result = new LinkedHashMap<>();
     for (Map.Entry<String, Object> entry : values.entrySet()) {
+      Schema property = properties.get(entry.getKey());
       Object value = entry.getValue();
       if (value != null) {
-        result.put(entry.getKey(), excludeNullsFromValue(value));
+        result.put(entry.getKey(), excludeNullsFromValue(value, property));
+      } else if (required.contains(entry.getKey())) {
+        result.put(entry.getKey(), null);
       }
     }
     return result;
   }
 
-  private static Object excludeNullsFromValue(Object value) {
+  private static Object excludeNullsFromValue(Object value, @Nullable Schema schema) {
     if (value instanceof Map<?, ?>) {
       @SuppressWarnings("unchecked") // Function-call args always have String keys.
       Map<String, Object> map = (Map<String, Object>) value;
-      return excludeNullFields(map);
+      return excludeNullFields(map, schema);
     }
-    if (value instanceof List<?>) {
+    if (value instanceof List<?> list) {
+      Schema items = schema == null ? null : schema.items().orElse(null);
       List<Object> result = new ArrayList<>();
-      for (Object item : (List<?>) value) {
-        result.add(excludeNullsFromValue(item));
+      for (Object item : list) {
+        result.add(excludeNullsFromValue(item, items));
       }
       return result;
     }

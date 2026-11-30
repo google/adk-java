@@ -27,6 +27,7 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
+import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
@@ -38,6 +39,8 @@ import com.google.adk.telemetry.Tracing;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
+import com.google.adk.tools.computeruse.ComputerUseTool;
+import com.google.adk.workflow.NodeRunner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -45,6 +48,7 @@ import com.google.common.collect.Iterables;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
+import com.google.genai.types.FunctionResponsePart;
 import com.google.genai.types.Part;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
@@ -53,16 +57,22 @@ import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Observable;
 import io.reactivex.rxjava3.core.Scheduler;
 import io.reactivex.rxjava3.core.Single;
-import io.reactivex.rxjava3.disposables.Disposable;
+import io.reactivex.rxjava3.disposables.SerialDisposable;
 import io.reactivex.rxjava3.functions.Function;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -136,10 +146,9 @@ public final class Functions {
       String role =
           originalContent
               .role()
-              .orElseThrow(
-                  () ->
-                      new IllegalStateException(
-                          "Content role is missing in event: " + modelResponseEvent.id()));
+              .orElseThrow(() ->
+                  new IllegalStateException(
+                      "Content role is missing in event: " + modelResponseEvent.id()));
       Content newContent = Content.builder().role(role).parts(newParts).build();
       modelResponseEvent.setContent(newContent);
     }
@@ -172,35 +181,52 @@ public final class Functions {
     Function<FunctionCall, Maybe<Event>> functionCallMapper =
         getFunctionCallMapper(invocationContext, tools, toolConfirmations, false, parentContext);
 
+    // When a call's child node waits, the calls that already finished keep their responses, in
+    // call order, as in Python. Other failures keep nothing, as before.
+    Map<Integer, Event> finished = new ConcurrentSkipListMap<>();
+    Map<FunctionCall, Integer> callIndex = new IdentityHashMap<>();
+    for (int i = 0; i < validFunctionCalls.size(); i++) {
+      callIndex.put(validFunctionCalls.get(i), i);
+    }
     Observable<Event> functionResponseEventsObservable =
-        buildToolExecutionObservable(invocationContext, validFunctionCalls, functionCallMapper);
+        buildToolExecutionObservable(
+            invocationContext,
+            validFunctionCalls,
+            call ->
+                functionCallMapper
+                    .apply(call)
+                    .doOnSuccess(event -> finished.put(callIndex.get(call), event)));
     return functionResponseEventsObservable
         .toList()
         .toMaybe()
+        .onErrorResumeNext(error ->
+            NodeRunner.isWaitSignal(error)
+                ? Maybe.error(
+                    new WaitWithFinishedResponses(
+                        error, keptResponses(invocationContext, finished.values())))
+                : Maybe.error(error))
         .compose(Tracing.withContext(parentContext))
-        .flatMap(
-            events -> {
-              if (events.isEmpty()) {
-                return Maybe.empty();
-              }
-              Optional<Event> maybeMergedEvent =
-                  Functions.mergeParallelFunctionResponseEvents(invocationContext, events);
-              if (maybeMergedEvent.isEmpty()) {
-                return Maybe.empty();
-              }
-              var mergedEvent = maybeMergedEvent.get();
+        .flatMap(events -> {
+          if (events.isEmpty()) {
+            return Maybe.empty();
+          }
+          Optional<Event> maybeMergedEvent =
+              Functions.mergeParallelFunctionResponseEvents(invocationContext, events);
+          if (maybeMergedEvent.isEmpty()) {
+            return Maybe.empty();
+          }
+          var mergedEvent = maybeMergedEvent.get();
 
-              if (events.size() > 1) {
-                return Maybe.just(mergedEvent)
-                    .compose(
-                        Tracing.<Event>trace("execute_tool (merged)")
-                            .setParent(parentContext)
-                            .onSuccess(
-                                (span, event) ->
-                                    Tracing.traceMergedToolCalls(span, event.id(), event)));
-              }
-              return Maybe.just(mergedEvent);
-            });
+          if (events.size() > 1) {
+            return Maybe.just(mergedEvent)
+                .compose(
+                    Tracing.<Event>trace("execute_tool (merged)")
+                        .setParent(parentContext)
+                        .onSuccess((span, event) ->
+                            Tracing.traceMergedToolCalls(span, event.id(), event)));
+          }
+          return Maybe.just(mergedEvent);
+        });
   }
 
   /**
@@ -243,14 +269,13 @@ public final class Functions {
         .toList()
         .toMaybe()
         .compose(Tracing.withContext(parentContext))
-        .flatMap(
-            events -> {
-              if (events.isEmpty()) {
-                return Maybe.empty();
-              }
-              return Maybe.fromOptional(
-                  Functions.mergeParallelFunctionResponseEvents(invocationContext, events));
-            });
+        .flatMap(events -> {
+          if (events.isEmpty()) {
+            return Maybe.empty();
+          }
+          return Maybe.fromOptional(
+              Functions.mergeParallelFunctionResponseEvents(invocationContext, events));
+        });
   }
 
   /**
@@ -373,12 +398,20 @@ public final class Functions {
     // Case 2: Handle a streaming-capable tool (FunctionTool with Flowable return type)
     if (tool instanceof FunctionTool functionTool) {
       if (functionTool.isStreaming()) {
+        SerialDisposable task = new SerialDisposable();
         try {
           Flowable<Map<String, Object>> toolOutputStream =
               functionTool.callLive(args, toolContext, invocationContext);
 
+          // Set before subscribing so the send loop copies requests sent while the tool is
+          // starting.
+          invocationContext
+              .activeStreamingTools()
+              .computeIfAbsent(tool.name(), unused -> new ActiveStreamingTool())
+              .task(task);
+
           // Subscribe to the tool's output to process results in the background.
-          Disposable subscription =
+          task.set(
               toolOutputStream.subscribe(
                   result -> {
                     String resultText = "Function " + tool.name() + " returned: " + result;
@@ -386,24 +419,26 @@ public final class Functions {
                         Content.builder().role(Role.USER).parts(Part.fromText(resultText)).build();
                     invocationContext.liveRequestQueue().get().content(updateContent);
                   },
-                  error -> logger.error("Error in streaming tool " + tool.name(), error.getCause()),
+                  error -> {
+                    logger.error("Error in streaming tool " + tool.name(), error);
+                    // Marks the call as stopped so the send loop no longer copies requests into
+                    // its input stream. A SerialDisposable reports isDisposed() as true only once
+                    // it is disposed itself, not when the subscription it holds ends.
+                    task.dispose();
+                  },
                   () -> {
                     logger.info("Streaming tool {} completed.", tool.name());
                     invocationContext.activeStreamingTools().remove(tool.name());
-                  });
-
-          ActiveStreamingTool activeTool =
-              invocationContext
-                  .activeStreamingTools()
-                  .computeIfAbsent(tool.name(), unused -> new ActiveStreamingTool(subscription));
-          activeTool.task(subscription);
-          invocationContext.activeStreamingTools().put(tool.name(), activeTool);
+                  }));
 
           return Maybe.just(
               ImmutableMap.of(
                   "status", "The function is running asynchronously and the results are pending."));
 
         } catch (Exception e) {
+          // Marks the call as stopped so the send loop does not copy requests into the tool's input
+          // stream after startup fails.
+          task.dispose();
           logger.error("Failed to start streaming tool: " + tool.name(), e);
           return Maybe.error(e);
         }
@@ -506,22 +541,19 @@ public final class Functions {
         toolExecution -> {
           Context toolOtelContext = toolExecution.context().otelContext();
           Maybe<Map<String, Object>> maybeFunctionResult =
-              Maybe.defer(
-                      () ->
-                          maybeInvokeBeforeToolCall(
-                              invocationContext, tool, functionArgs, toolContext))
+              Maybe.defer(() ->
+                      maybeInvokeBeforeToolCall(invocationContext, tool, functionArgs, toolContext))
                   .compose(Tracing.withContext(toolOtelContext))
                   .switchIfEmpty(
-                      Maybe.defer(
-                              () ->
-                                  isLive
-                                      ? processFunctionLive(
-                                          invocationContext,
-                                          tool,
-                                          toolContext,
-                                          functionCall,
-                                          functionArgs)
-                                      : callTool(tool, functionArgs, toolContext))
+                      Maybe.defer(() ->
+                              isLive
+                                  ? processFunctionLive(
+                                      invocationContext,
+                                      tool,
+                                      toolContext,
+                                      functionCall,
+                                      functionArgs)
+                                  : callTool(tool, functionArgs, toolContext))
                           .compose(Tracing.withContext(toolOtelContext)));
           return processFunctionResult(
                   maybeFunctionResult,
@@ -549,59 +581,131 @@ public final class Functions {
     return maybeFunctionResult
         .map(Optional::of)
         .defaultIfEmpty(Optional.empty())
-        .onErrorResumeNext(
-            t -> {
-              Maybe<Map<String, Object>> errorCallbackResult =
-                  Maybe.defer(
-                          () ->
-                              handleOnToolErrorCallback(
-                                  invocationContext, tool, functionArgs, toolContext, t))
-                      .compose(Tracing.withContext(toolOtelContext));
-              Maybe<Optional<Map<String, Object>>> mappedResult;
-              if (isLive) {
-                // In live mode, handle null results from the error callback gracefully.
-                mappedResult = errorCallbackResult.map(Optional::ofNullable);
-              } else {
-                // In non-live mode, a null result from the error callback will cause an NPE
-                // when wrapped with Optional.of(), potentially matching prior behavior.
-                mappedResult = errorCallbackResult.map(Optional::of);
-              }
-              return mappedResult.switchIfEmpty(Single.error(t));
-            })
-        .flatMapMaybe(
-            optionalInitialResult -> {
-              Map<String, Object> initialFunctionResult = optionalInitialResult.orElse(null);
+        .onErrorResumeNext(t -> {
+          // A waiting child node must end the agent's run, so error callbacks cannot handle it.
+          if (NodeRunner.isWaitSignal(t)) {
+            return Single.error(t);
+          }
+          Maybe<Map<String, Object>> errorCallbackResult =
+              Maybe.defer(() ->
+                      handleOnToolErrorCallback(
+                          invocationContext, tool, functionArgs, toolContext, t))
+                  .compose(Tracing.withContext(toolOtelContext));
+          Maybe<Optional<Map<String, Object>>> mappedResult;
+          if (isLive) {
+            // In live mode, handle null results from the error callback gracefully.
+            mappedResult = errorCallbackResult.map(Optional::ofNullable);
+          } else {
+            // In non-live mode, a null result from the error callback will cause an NPE
+            // when wrapped with Optional.of(), potentially matching prior behavior.
+            mappedResult = errorCallbackResult.map(Optional::of);
+          }
+          return mappedResult.switchIfEmpty(Single.error(t));
+        })
+        .flatMapMaybe(optionalInitialResult -> {
+          Map<String, Object> initialFunctionResult = optionalInitialResult.orElse(null);
+          // A task delegation answers when its task ends, so no callback may answer it now.
+          if (LlmAgent.delegatesTask(tool)
+              && (initialFunctionResult == null || initialFunctionResult.isEmpty())) {
+            return Maybe.empty();
+          }
 
-              return Maybe.defer(
-                      () ->
-                          maybeInvokeAfterToolCall(
-                              invocationContext,
-                              tool,
-                              functionArgs,
-                              toolContext,
-                              initialFunctionResult))
-                  .compose(Tracing.withContext(toolOtelContext))
-                  .map(Optional::of)
-                  .defaultIfEmpty(Optional.ofNullable(initialFunctionResult))
-                  .flatMapMaybe(
-                      finalOptionalResult -> {
-                        Map<String, Object> finalFunctionResult = finalOptionalResult.orElse(null);
-                        boolean hasNoResult =
-                            finalFunctionResult == null || finalFunctionResult.isEmpty();
-                        if (tool.longRunning() && hasNoResult) {
-                          // A long-running tool with no result yet defers its response, so skip the
-                          // function-response event to avoid re-invoking the model with a
-                          // placeholder. The empty-map case is included because FunctionTool
-                          // coerces
-                          // an absent return into an empty map.
-                          return Maybe.empty();
-                        }
-                        Event event =
-                            buildResponseEvent(
-                                tool, finalFunctionResult, toolContext, invocationContext);
-                        return Maybe.just(event);
-                      });
-            });
+          return Maybe.defer(() ->
+                  maybeInvokeAfterToolCall(
+                      invocationContext, tool, functionArgs, toolContext, initialFunctionResult))
+              .compose(Tracing.withContext(toolOtelContext))
+              .map(Optional::of)
+              .defaultIfEmpty(Optional.ofNullable(initialFunctionResult))
+              .flatMapMaybe(finalOptionalResult -> {
+                Map<String, Object> finalFunctionResult = finalOptionalResult.orElse(null);
+                boolean hasNoResult = finalFunctionResult == null || finalFunctionResult.isEmpty();
+                // A long-running tool with no result yet defers its response, so skip the
+                // function-response event to avoid re-invoking the model with a
+                // placeholder. The empty-map case is included because FunctionTool
+                // coerces an absent return into an empty map.
+                if (tool.longRunning() && hasNoResult) {
+                  return Maybe.empty();
+                }
+                Event event =
+                    buildResponseEvent(tool, finalFunctionResult, toolContext, invocationContext);
+                return Maybe.just(event);
+              });
+        });
+  }
+
+  /**
+   * Returns whether the agent's latest step in this invocation and branch called a task delegation
+   * that nothing answered since.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public static boolean leftADelegationUnanswered(
+      InvocationContext context, Map<String, BaseTool> tools) {
+    // Only an agent that can delegate scans its events, so other agents cost what they did.
+    if (tools.values().stream().noneMatch(LlmAgent::delegatesTask)) {
+      return false;
+    }
+    ImmutableList<Event> events =
+        context.events(/* currentInvocation= */ true, /* currentBranch= */ true);
+    Set<String> answered = new HashSet<>();
+    for (int i = events.size() - 1; i >= 0; i--) {
+      Event event = events.get(i);
+      event.functionResponses().forEach(response -> response.id().ifPresent(answered::add));
+      if (!context.agent().name().equals(event.author()) || event.functionCalls().isEmpty()) {
+        continue;
+      }
+      return event.functionCalls().stream()
+          .anyMatch(call ->
+              call.id().filter(id -> !id.isEmpty() && !answered.contains(id)).isPresent()
+                  && call.name().map(tools::get).filter(LlmAgent::delegatesTask).isPresent());
+    }
+    return false;
+  }
+
+  // A finish_task response ends a task, so it is never kept from a step that did not end.
+  private static final String FINISH_TASK = "finish_task";
+
+  /**
+   * The wait of a call's child node, carrying the merged responses of the calls in the same step
+   * that already finished, so the agent records them before it waits and a resume does not run them
+   * again.
+   */
+  static final class WaitWithFinishedResponses extends RuntimeException {
+    private final transient @Nullable Event finishedResponses;
+
+    private WaitWithFinishedResponses(Throwable wait, @Nullable Event finishedResponses) {
+      super(
+          wait.getMessage(), wait, /* enableSuppression= */ false, /* writableStackTrace= */ false);
+      this.finishedResponses = finishedResponses;
+    }
+
+    Optional<Event> finishedResponses() {
+      return Optional.ofNullable(finishedResponses);
+    }
+  }
+
+  /**
+   * Returns the merged responses in {@code finished} that only carry a tool's result: one with a
+   * control-flow action, or a {@code finish_task} response, belongs to a step that never ended.
+   */
+  private static @Nullable Event keptResponses(
+      InvocationContext invocationContext, Collection<Event> finished) {
+    ImmutableList<Event> plain =
+        finished.stream().filter(Functions::isPlainResult).collect(toImmutableList());
+    return mergeParallelFunctionResponseEvents(invocationContext, plain).orElse(null);
+  }
+
+  private static boolean isPlainResult(Event event) {
+    EventActions actions =
+        event.actions().toBuilder()
+            .stateDelta(new ConcurrentHashMap<>())
+            .artifactDelta(new ConcurrentHashMap<>())
+            .skipSummarization(null)
+            .build();
+    return actions.equals(new EventActions())
+        && event.functionResponses().stream()
+            .noneMatch(response -> response.name().filter(FINISH_TASK::equals).isPresent());
   }
 
   private static Optional<Event> mergeParallelFunctionResponseEvents(
@@ -656,13 +760,11 @@ public final class Functions {
       }
 
       Maybe<Map<String, Object>> callbackResult =
-          Maybe.defer(
-              () ->
-                  Flowable.fromIterable(callbacks)
-                      .concatMapMaybe(
-                          callback ->
-                              callback.call(invocationContext, tool, functionArgs, toolContext))
-                      .firstElement());
+          Maybe.defer(() ->
+              Flowable.fromIterable(callbacks)
+                  .concatMapMaybe(
+                      callback -> callback.call(invocationContext, tool, functionArgs, toolContext))
+                  .firstElement());
 
       return pluginResult.switchIfEmpty(callbackResult);
     }
@@ -697,13 +799,11 @@ public final class Functions {
       }
 
       Maybe<Map<String, Object>> callbackResult =
-          Maybe.defer(
-              () ->
-                  Flowable.fromIterable(callbacks)
-                      .concatMapMaybe(
-                          callback ->
-                              callback.call(invocationContext, tool, functionArgs, toolContext, ex))
-                      .firstElement());
+          Maybe.defer(() ->
+              Flowable.fromIterable(callbacks)
+                  .concatMapMaybe(callback ->
+                      callback.call(invocationContext, tool, functionArgs, toolContext, ex))
+                  .firstElement());
 
       return pluginResult.switchIfEmpty(callbackResult);
     }
@@ -730,18 +830,12 @@ public final class Functions {
       }
 
       Maybe<Map<String, Object>> callbackResult =
-          Maybe.defer(
-              () ->
-                  Flowable.fromIterable(callbacks)
-                      .concatMapMaybe(
-                          callback ->
-                              callback.call(
-                                  invocationContext,
-                                  tool,
-                                  functionArgs,
-                                  toolContext,
-                                  functionResult))
-                      .firstElement());
+          Maybe.defer(() ->
+              Flowable.fromIterable(callbacks)
+                  .concatMapMaybe(callback ->
+                      callback.call(
+                          invocationContext, tool, functionArgs, toolContext, functionResult))
+                  .firstElement());
 
       return pluginResult.switchIfEmpty(callbackResult);
     }
@@ -753,12 +847,12 @@ public final class Functions {
     return tool.runAsync(args, toolContext)
         .toMaybe()
         .doOnError(t -> Span.current().recordException(t))
-        .onErrorResumeNext(
-            e ->
-                Maybe.error(
-                    e instanceof RuntimeException runtimeException
-                        ? runtimeException
-                        : new RuntimeException("Failed to call tool: " + tool.name(), e)));
+        .onErrorResumeNext(e ->
+            Maybe.error(
+                // A child node's wait signal is an Error that must reach the flow unwrapped.
+                e instanceof RuntimeException || NodeRunner.isWaitSignal(e)
+                    ? e
+                    : new RuntimeException("Failed to call tool: " + tool.name(), e)));
   }
 
   private static Event buildResponseEvent(
@@ -769,15 +863,17 @@ public final class Functions {
     // use an empty placeholder response if tool response is null.
     Map<String, Object> finalResponse = response != null ? response : new HashMap<>();
 
+    FunctionResponse.Builder functionResponse =
+        FunctionResponse.builder().id(toolContext.functionCallId().orElse("")).name(tool.name());
+    Optional<FunctionResponsePart> screenshot = decodeComputerUseImage(tool, finalResponse);
+    if (screenshot.isPresent()) {
+      Map<String, Object> withoutImage = new HashMap<>(finalResponse);
+      withoutImage.remove("image");
+      finalResponse = withoutImage;
+      functionResponse.parts(ImmutableList.of(screenshot.get()));
+    }
     Part partFunctionResponse =
-        Part.builder()
-            .functionResponse(
-                FunctionResponse.builder()
-                    .id(toolContext.functionCallId().orElse(""))
-                    .name(tool.name())
-                    .response(finalResponse)
-                    .build())
-            .build();
+        Part.builder().functionResponse(functionResponse.response(finalResponse).build()).build();
 
     return Event.builder()
         .id(invocationContext.newUuid())
@@ -788,6 +884,28 @@ public final class Functions {
         .content(Content.builder().role(Role.USER).parts(partFunctionResponse).build())
         .actions(toolContext.eventActions())
         .build();
+  }
+
+  /** Decodes a computer use screenshot so the model receives it as an image, not as text. */
+  private static Optional<FunctionResponsePart> decodeComputerUseImage(
+      BaseTool tool, Map<String, Object> response) {
+    if (!(tool instanceof ComputerUseTool)
+        || !(response.get("image") instanceof Map<?, ?> image)
+        || !(image.get("data") instanceof String data)
+        || !(image.get("mimetype") instanceof String mimeType)
+        || mimeType.isEmpty()) {
+      return Optional.empty();
+    }
+    try {
+      byte[] bytes = Base64.getDecoder().decode(data);
+      // Gemini rejects an empty image as malformed.
+      return bytes.length == 0
+          ? Optional.empty()
+          : Optional.of(FunctionResponsePart.fromBytes(bytes, mimeType));
+    } catch (IllegalArgumentException e) {
+      logger.warn("Failed to decode image from computer use tool {}", tool.name());
+      return Optional.empty();
+    }
   }
 
   /**

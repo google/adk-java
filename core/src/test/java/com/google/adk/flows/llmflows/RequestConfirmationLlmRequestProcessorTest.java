@@ -21,10 +21,13 @@ import static com.google.adk.testing.TestUtils.createLlmResponse;
 import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
@@ -35,13 +38,21 @@ import com.google.adk.sessions.Session;
 import com.google.adk.summarizer.LlmEventSummarizer;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestUtils.EchoTool;
+import com.google.adk.tools.BaseTool;
+import com.google.adk.tools.BaseToolset;
+import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
+import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.core.Single;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -156,6 +167,111 @@ public class RequestConfirmationLlmRequestProcessorTest {
     assertThat(fr.id()).hasValue(ORIGINAL_FUNCTION_CALL_ID);
     assertThat(fr.name()).hasValue(ECHO_TOOL_NAME);
     assertThat(fr.response()).hasValue(ImmutableMap.of("result", ORIGINAL_FUNCTION_CALL_ARGS));
+  }
+
+  @Test
+  public void runAsync_severalConfirmations_runsTheCallsInTheOrderTheyWereConfirmed() {
+    LlmAgent agent = createAgentWithEchoTool();
+    ImmutableList<String> callIds = ImmutableList.of("fc_a", "fc_b", "fc_c");
+    Event callEvent =
+        Event.builder()
+            .author(AGENT_NAME)
+            .content(
+                Content.fromParts(
+                    callIds.stream()
+                        .map(id ->
+                            Part.builder()
+                                .functionCall(
+                                    FunctionCall.builder()
+                                        .id(id)
+                                        .name(ECHO_TOOL_NAME)
+                                        .args(ORIGINAL_FUNCTION_CALL_ARGS)
+                                        .build())
+                                .build())
+                        .toArray(Part[]::new)))
+            .build();
+    Event requestedEvent =
+        Event.builder()
+            .author(AGENT_NAME)
+            .content(
+                Content.fromParts(
+                    callIds.stream()
+                        .map(id ->
+                            Part.builder()
+                                .functionResponse(
+                                    FunctionResponse.builder()
+                                        .id(id)
+                                        .name(ECHO_TOOL_NAME)
+                                        .response(ImmutableMap.of("error", "requires confirmation"))
+                                        .build())
+                                .build())
+                        .toArray(Part[]::new)))
+            .actions(
+                EventActions.builder()
+                    .requestedToolConfirmations(
+                        callIds.stream()
+                            .collect(
+                                toImmutableMap(
+                                    id -> id,
+                                    id -> ToolConfirmation.builder().hint("confirm").build())))
+                    .build())
+            .build();
+    // The confirmations are asked for in another order than the calls were made.
+    ImmutableList<String> confirmationOrder = ImmutableList.of("fc_c", "fc_a", "fc_b");
+    Event confirmationCalls =
+        Event.builder()
+            .author(AGENT_NAME)
+            .content(
+                Content.fromParts(
+                    confirmationOrder.stream()
+                        .map(id ->
+                            Part.builder()
+                                .functionCall(
+                                    FunctionCall.builder()
+                                        .id("confirm_" + id)
+                                        .name(REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
+                                        .args(
+                                            ImmutableMap.of(
+                                                "originalFunctionCall",
+                                                ImmutableMap.of(
+                                                    "id",
+                                                    Optional.of(id),
+                                                    "name",
+                                                    Optional.of(ECHO_TOOL_NAME),
+                                                    "args",
+                                                    Optional.of(ORIGINAL_FUNCTION_CALL_ARGS))))
+                                        .build())
+                                .build())
+                        .toArray(Part[]::new)))
+            .build();
+    Event approvals =
+        Event.builder()
+            .author("user")
+            .content(
+                Content.fromParts(
+                    callIds.stream()
+                        .map(id ->
+                            Part.builder()
+                                .functionResponse(
+                                    FunctionResponse.builder()
+                                        .id("confirm_" + id)
+                                        .name(REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
+                                        .response(ImmutableMap.of("confirmed", true))
+                                        .build())
+                                .build())
+                        .toArray(Part[]::new)))
+            .build();
+    Session session =
+        Session.builder("session_id")
+            .events(ImmutableList.of(callEvent, requestedEvent, confirmationCalls, approvals))
+            .build();
+
+    Event resumed = getOnlyElement(resumedEvents(agent, session));
+
+    // As in Python, the calls run in the order of the confirmation request.
+    assertThat(resumed.functionResponses().stream().map(fr -> fr.id().orElseThrow()))
+        .containsExactlyElementsIn(confirmationOrder)
+        .inOrder();
   }
 
   @Test
@@ -518,6 +634,53 @@ public class RequestConfirmationLlmRequestProcessorTest {
     assertThat(response.name()).hasValue(ECHO_TOOL_NAME);
   }
 
+  @Test
+  public void runAsync_withConfirmationAndContextFilteredToolset_passesReadonlyContextToToolset() {
+    LlmAgent agent =
+        createAgentWithContextFilteredEchoToolset(/* returnToolsOnNullContext= */ false);
+    Session session =
+        Session.builder("session_id")
+            .state(ImmutableMap.of("tool_enabled", true))
+            .events(CONFIRMED_CALL_EVENTS)
+            .build();
+
+    ImmutableList<Event> resumed = resumedEvents(agent, session);
+
+    assertThat(resumed).hasSize(1);
+    FunctionResponse response = resumed.get(0).functionResponses().get(0);
+    assertThat(response.id()).hasValue(ORIGINAL_FUNCTION_CALL_ID);
+    assertThat(response.name()).hasValue(ECHO_TOOL_NAME);
+    assertThat(response.response())
+        .hasValue(ImmutableMap.of("result", ORIGINAL_FUNCTION_CALL_ARGS));
+  }
+
+  @Test
+  public void
+      runAsync_withConfirmationAndContextFilteredToolsetDisabled_doesNotCallOriginalFunction() {
+    LlmAgent agent =
+        createAgentWithContextFilteredEchoToolset(/* returnToolsOnNullContext= */ true);
+    Session session =
+        Session.builder("session_id")
+            .state(ImmutableMap.of("tool_enabled", false))
+            .events(CONFIRMED_CALL_EVENTS)
+            .build();
+
+    assertThat(resumedEvents(agent, session)).isEmpty();
+  }
+
+  @Test
+  public void runAsync_confirmedToolFailsOutsideAWorkflow_resumesWithNoEvents() {
+    LlmAgent agent =
+        createTestAgentBuilder(TestLlm.create(ImmutableList.of()))
+            .tools(new FailingTool(ECHO_TOOL_NAME))
+            .build();
+    Session session = Session.builder("session_id").events(CONFIRMED_CALL_EVENTS).build();
+
+    ImmutableList<Event> resumed = resumedEvents(agent, session);
+
+    assertThat(resumed).isEmpty();
+  }
+
   private static ImmutableList<Event> resumedEvents(LlmAgent agent, Session session) {
     return ImmutableList.copyOf(
         processor
@@ -590,6 +753,18 @@ public class RequestConfirmationLlmRequestProcessorTest {
             .events());
   }
 
+  /** A tool that fails every call. */
+  private static final class FailingTool extends BaseTool {
+    FailingTool(String name) {
+      super(name, "Fails every call.");
+    }
+
+    @Override
+    public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
+      return Single.error(new IllegalStateException("failed after approval"));
+    }
+  }
+
   private static LlmAgent createAgentWithEchoTool() {
     Content contentWithFunctionCall =
         Content.fromParts(
@@ -600,5 +775,28 @@ public class RequestConfirmationLlmRequestProcessorTest {
         createTestLlm(
             createLlmResponse(contentWithFunctionCall), createLlmResponse(unreachableContent));
     return createTestAgentBuilder(testLlm).tools(new EchoTool()).maxSteps(2).build();
+  }
+
+  private static LlmAgent createAgentWithContextFilteredEchoToolset(
+      boolean returnToolsOnNullContext) {
+    BaseToolset contextFilteredToolset =
+        new BaseToolset() {
+          @Override
+          public Flowable<BaseTool> getTools(@Nullable ReadonlyContext readonlyContext) {
+            if (readonlyContext == null) {
+              return returnToolsOnNullContext ? Flowable.just(new EchoTool()) : Flowable.empty();
+            }
+            if (Objects.equals(readonlyContext.state().get("tool_enabled"), true)) {
+              return Flowable.just(new EchoTool());
+            }
+            return Flowable.empty();
+          }
+
+          @Override
+          public void close() {}
+        };
+    TestLlm testLlm =
+        createTestLlm(createLlmResponse(Content.fromParts(Part.fromText("unreachable"))));
+    return createTestAgentBuilder(testLlm).tools(contextFilteredToolset).maxSteps(2).build();
   }
 }

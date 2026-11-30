@@ -1,5 +1,6 @@
 # .github/workflows/pr-commit-check.yml
-# This GitHub Action workflow checks if a pull request has more than one commit.
+# This workflow checks for more than one commit on the PR branch first-parent history.
+# Imported upstream history belongs to the merge commit, not to separate PR edits.
 # If it does, it fails the check and instructs the user to squash their commits.
 
 name: 'PR Commit Check'
@@ -42,7 +43,7 @@ jobs:
       # This step runs a script to get the number of commits in the PR.
       - name: Count Commits
         id: count_commits
-        # We use `git rev-list --count` to count the commits.
+        # We use `git rev-list --first-parent --count` to count commits on the PR branch.
         # BASE_SHA is the commit SHA of the base branch.
         # HEAD_SHA is the commit SHA of the head branch (the PR branch).
         # The '..' syntax gives us the list of commits in the head branch that are not in the base branch.
@@ -51,7 +52,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          count=$(git rev-list --count "${BASE_SHA}..${HEAD_SHA}")
+          count=$(git rev-list --first-parent --count "${BASE_SHA}..${HEAD_SHA}")
           echo "commit_count=$count" >> $GITHUB_OUTPUT
 
       # Step 3: Check if the commit count is greater than 1

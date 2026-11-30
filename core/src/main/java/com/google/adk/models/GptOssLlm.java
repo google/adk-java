@@ -355,7 +355,8 @@ public class GptOssLlm extends BaseLlm {
     logger.debug("Connecting to model {}", effectiveModelName);
     logger.trace("Connection Config: {}", liveConnectConfig);
 
-    return new GeminiLlmConnection(connectLiveTransport(effectiveModelName, liveConnectConfig));
+    return new GeminiLlmConnection(
+        effectiveModelName, connectLiveTransport(effectiveModelName, liveConnectConfig));
   }
 
   protected CompletableFuture<GeminiLiveTransport> connectLiveTransport(

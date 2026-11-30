@@ -15,32 +15,63 @@
  */
 package com.google.adk.models;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.google.adk.agents.LiveRequestQueue;
+import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.RunConfig;
+import com.google.adk.events.Event;
+import com.google.adk.runner.InMemoryRunner;
+import com.google.adk.sessions.Session;
+import com.google.adk.tools.BaseTool;
+import com.google.adk.tools.FunctionTool;
+import com.google.adk.tools.GoogleSearchTool;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.genai.types.Blob;
+import com.google.genai.types.BlockedReason;
 import com.google.genai.types.Candidate;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
+import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;
+import com.google.genai.types.GenerateContentResponsePromptFeedback;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
+import com.google.genai.types.GoogleSearch;
+import com.google.genai.types.HarmBlockThreshold;
+import com.google.genai.types.HarmCategory;
+import com.google.genai.types.LiveConnectConfig;
 import com.google.genai.types.Part;
 import com.google.genai.types.PartialArg;
+import com.google.genai.types.SafetySetting;
+import com.google.genai.types.Schema;
+import com.google.genai.types.ThinkingConfig;
+import com.google.genai.types.Tool;
 import com.google.genai.types.ToolCall;
 import com.google.genai.types.ToolResponse;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.functions.Predicate;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
+import java.util.Arrays;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -329,7 +360,574 @@ public final class GeminiTest {
         finalResponse.content().get().parts().get().get(0).functionCall().get();
     assertThat(finalCall.name()).hasValue("book");
     assertThat(finalCall.args().get())
-        .containsExactly("location", ImmutableMap.of("city", "Paris"), "guests", 2.0);
+        .containsExactly("location", ImmutableMap.of("city", "Paris"), "guests", 2);
+  }
+
+  @Test
+  public void processRawResponses_streamedArrayPaths_buildLists() {
+    ImmutableList<PartialArg> partialArgs =
+        ImmutableList.of(
+            PartialArg.builder().jsonPath("$.tags[0]").stringValue("red").build(),
+            PartialArg.builder().jsonPath("$.tags[1]").stringValue("bl").build(),
+            PartialArg.builder().jsonPath("$.tags[1]").stringValue("ue").build(),
+            PartialArg.builder().jsonPath("$.items[0].name").stringValue("pen").build(),
+            PartialArg.builder().jsonPath("$.items[0].count").numberValue(2.0).build(),
+            PartialArg.builder().jsonPath("$.matrix[0][1]").numberValue(7.0).build());
+
+    Map<String, Object> args = streamedArgs(partialArgs);
+
+    assertThat(args)
+        .containsExactly(
+            "tags",
+            ImmutableList.of("red", "blue"),
+            "items",
+            ImmutableList.of(ImmutableMap.of("name", "pen", "count", 2)),
+            "matrix",
+            ImmutableList.of(Arrays.asList(null, 7)));
+  }
+
+  @Test
+  public void processRawResponses_streamedQuotedKeys_parseLikeAdkPython() {
+    ImmutableList<PartialArg> partialArgs =
+        ImmutableList.of(
+            PartialArg.builder().jsonPath("$['a.b']").stringValue("dotted").build(),
+            PartialArg.builder().jsonPath("$[\"x\"]").stringValue("double").build(),
+            PartialArg.builder().jsonPath("$['it\\'s']").stringValue("escaped").build(),
+            PartialArg.builder().jsonPath("$.foo['bar.baz']").stringValue("nested").build());
+
+    Map<String, Object> args = streamedArgs(partialArgs);
+
+    assertThat(args)
+        .containsExactly(
+            "a.b", "dotted",
+            "x", "double",
+            "it's", "escaped",
+            "foo", ImmutableMap.of("bar.baz", "nested"));
+  }
+
+  @Test
+  public void processRawResponses_streamedKeyEscapes_resolveLikeAdkPython() {
+    ImmutableList<PartialArg> partialArgs =
+        ImmutableList.of(
+            PartialArg.builder().jsonPath("$['a\\tb\\u00e9']").stringValue("tab").build(),
+            PartialArg.builder()
+                .jsonPath("$['a\\\\b\\$c\\u0024\\n\\r\\b\\f']")
+                .stringValue("special")
+                .build(),
+            PartialArg.builder().jsonPath("$.d\\\re").stringValue("raw").build());
+
+    Map<String, Object> args = streamedArgs(partialArgs);
+
+    assertThat(args)
+        .containsExactly("a\tb\u00e9", "tab", "a\\b$c$\n\r\b\f", "special", "d\re", "raw");
+  }
+
+  @Test
+  public void processRawResponses_streamedIndexLimit_isInclusive() {
+    ImmutableList<PartialArg> partialArgs =
+        ImmutableList.of(
+            PartialArg.builder().jsonPath("$.x[10000]").stringValue("last").build(),
+            PartialArg.builder().jsonPath("$.y[10001]").stringValue("ignored").build());
+
+    Map<String, Object> args = streamedArgs(partialArgs);
+
+    assertThat((List<?>) args.get("x")).hasSize(10_001);
+    assertThat(Iterables.getLast((List<?>) args.get("x"))).isEqualTo("last");
+    assertThat((List<?>) args.get("y")).isEmpty();
+  }
+
+  @Test
+  public void processRawResponses_streamedLongKeys_parseWithoutOverflowingTheStack() {
+    String plainKey = "k".repeat(100_000);
+    String quotedKey = "q.".repeat(50_000);
+    ImmutableList<PartialArg> partialArgs =
+        ImmutableList.of(
+            PartialArg.builder().jsonPath("$." + plainKey).stringValue("plain").build(),
+            PartialArg.builder().jsonPath("$['" + quotedKey + "']").stringValue("quoted").build());
+
+    Map<String, Object> args = streamedArgs(partialArgs);
+
+    assertThat(args).containsExactly(plainKey, "plain", quotedKey, "quoted");
+  }
+
+  @Test
+  public void processRawResponses_streamedIndicesWithSpacesOrZeros_parseLikeAdkPython() {
+    ImmutableList<PartialArg> partialArgs =
+        ImmutableList.of(
+            PartialArg.builder().jsonPath("$.tags[ 0 ]").stringValue("a").build(),
+            PartialArg.builder().jsonPath("$.tags[000001]").stringValue("b").build());
+
+    Map<String, Object> args = streamedArgs(partialArgs);
+
+    assertThat(args).containsExactly("tags", ImmutableList.of("a", "b"));
+  }
+
+  @Test
+  public void processRawResponses_streamedArrayPathsOutOfOrder_padWithNullsLikeAdkPython() {
+    ImmutableList<PartialArg> partialArgs =
+        ImmutableList.of(
+            PartialArg.builder().jsonPath("$.tags[2]").stringValue("c").build(),
+            PartialArg.builder().jsonPath("$.tags[0]").stringValue("a").build(),
+            PartialArg.builder().jsonPath("$.tags[20000]").stringValue("ignored").build(),
+            PartialArg.builder().jsonPath("$.tags[99999999999]").stringValue("ignored").build(),
+            PartialArg.builder().jsonPath("$.tags.key").stringValue("ignored").build());
+
+    Map<String, Object> args = streamedArgs(partialArgs);
+
+    assertThat(args).containsExactly("tags", Arrays.asList("a", null, "c"));
+  }
+
+  @Test
+  public void processRawResponses_streamedNumbers_storesExactWholeNumbersAsIntegers() {
+    ImmutableMap<String, Object> args =
+        streamedArgs(
+            ImmutableMap.of(
+                "fraction",
+                2.5,
+                "beyondInt",
+                3_000_000_000d,
+                "largestExact",
+                9007199254740991d,
+                "beyondExact",
+                9007199254740992d));
+
+    assertThat(args.get("fraction")).isEqualTo(2.5);
+    assertThat(args.get("beyondInt")).isEqualTo(3_000_000_000L);
+    assertThat(args.get("largestExact")).isEqualTo(9007199254740991L);
+    assertThat(args.get("beyondExact")).isEqualTo(9007199254740992d);
+  }
+
+  // A streamed whole number must validate against an INTEGER field of the output schema.
+  @Test
+  public void runner_streamedSetModelResponseWithAWholeNumber_finishesWithTheAnswer() {
+    BaseLlm streamingGemini2 =
+        new BaseLlm("gemini-2.5-flash") {
+          @Override
+          public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
+            return Gemini.processRawResponses(
+                streamedCall(
+                    "set_model_response",
+                    ImmutableList.of(
+                        PartialArg.builder().jsonPath("$.guests").numberValue(2.0).build())));
+          }
+
+          @Override
+          public BaseLlmConnection connect(LlmRequest llmRequest) {
+            throw new UnsupportedOperationException();
+          }
+        };
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(streamingGemini2)
+            .tools(FunctionTool.create(GeminiTest.class, "lookup"))
+            .outputSchema(
+                Schema.builder()
+                    .type("OBJECT")
+                    .properties(ImmutableMap.of("guests", Schema.builder().type("INTEGER").build()))
+                    .build())
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+
+    ImmutableList<Event> events =
+        ImmutableList.copyOf(
+            runner
+                .runAsync(
+                    "user",
+                    session.id(),
+                    Content.fromParts(Part.fromText("hello")),
+                    // A rejected answer would make the model retry; stop instead of looping.
+                    RunConfig.builder()
+                        .streamingMode(RunConfig.StreamingMode.SSE)
+                        .maxLlmCalls(2)
+                        .build())
+                .blockingIterable());
+
+    assertThat(Iterables.getLast(events).content().get().text()).isEqualTo("{\"guests\":2}");
+  }
+
+  @Test
+  public void runner_sseTurnWithOnlyStreamTerminator_emitsOneEventWithUsage() {
+    GenerateContentResponseUsageMetadata usage = createUsageMetadata(120, 5, 125);
+
+    ImmutableList<Event> events =
+        runSseTurn(
+            toResponseWithText("", FinishReason.Known.STOP).toBuilder()
+                .usageMetadata(usage)
+                .build());
+
+    assertThat(events).hasSize(1);
+    assertThat(events.get(0).usageMetadata()).hasValue(usage);
+    assertThat(events.get(0).finishReason().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.STOP);
+    assertThat(events.get(0).errorCode()).isEmpty();
+  }
+
+  @Test
+  public void runner_sseTurnWithStreamTerminatorThenUsageOnlyChunk_emitsOneEventWithUsage() {
+    GenerateContentResponseUsageMetadata usage = createUsageMetadata(120, 5, 125);
+
+    ImmutableList<Event> events =
+        runSseTurn(
+            toResponseWithText("", FinishReason.Known.STOP),
+            GenerateContentResponse.builder().usageMetadata(usage).build());
+
+    assertThat(events).hasSize(1);
+    assertThat(events.get(0).usageMetadata()).hasValue(usage);
+    assertThat(events.get(0).finishReason().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.STOP);
+    assertThat(events.get(0).errorCode()).isEmpty();
+  }
+
+  @Test
+  public void runner_sseTurnWithStreamTerminatorThenStopWithoutParts_emitsOneEventWithUsage() {
+    GenerateContentResponseUsageMetadata usage = createUsageMetadata(120, 5, 125);
+    GenerateContentResponse terminator =
+        toResponse(
+            Candidate.builder()
+                .content(Content.builder().role("model").parts(Part.fromText("")).build())
+                .build());
+    GenerateContentResponse stopWithoutParts =
+        toResponse(
+                Candidate.builder().finishReason(new FinishReason(FinishReason.Known.STOP)).build())
+            .toBuilder()
+            .usageMetadata(usage)
+            .build();
+
+    ImmutableList<Event> events = runSseTurn(terminator, stopWithoutParts);
+
+    assertThat(events).hasSize(1);
+    assertThat(events.get(0).usageMetadata()).hasValue(usage);
+    assertThat(events.get(0).finishReason().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.STOP);
+    assertThat(events.get(0).errorCode()).isEmpty();
+  }
+
+  @Test
+  public void runner_sseTurnWithNamelessStreamedCallThenMalformedCall_endsWithTheError() {
+    Part namelessCallPart =
+        functionCallPart(
+            FunctionCall.builder()
+                .partialArgs(PartialArg.builder().jsonPath("$.x").stringValue("1").build())
+                .build());
+    GenerateContentResponse namelessCall =
+        toResponse(
+            Candidate.builder()
+                .content(Content.builder().role("model").parts(namelessCallPart).build())
+                .build());
+    GenerateContentResponse malformedCall =
+        toResponse(
+            Candidate.builder()
+                .finishReason(new FinishReason(FinishReason.Known.MALFORMED_FUNCTION_CALL))
+                .finishMessage("Malformed call.")
+                .build());
+
+    Event last = Iterables.getLast(runSseTurn(namelessCall, malformedCall));
+
+    assertThat(last.functionCalls()).isEmpty();
+    assertThat(last.errorCode().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.MALFORMED_FUNCTION_CALL);
+    assertThat(last.errorMessage()).hasValue("Malformed call.");
+  }
+
+  @Test
+  public void runner_sseTurnWithSafetyWithoutParts_emitsOneErrorEvent() {
+    GenerateContentResponse blocked =
+        toResponse(
+            Candidate.builder()
+                .finishReason(new FinishReason(FinishReason.Known.SAFETY))
+                .finishMessage("Response blocked.")
+                .build());
+
+    ImmutableList<Event> events = runSseTurn(blocked);
+
+    assertThat(events).hasSize(1);
+    assertThat(events.get(0).errorCode().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.SAFETY);
+    assertThat(events.get(0).errorMessage()).hasValue("Response blocked.");
+  }
+
+  @Test
+  public void runner_sseTurnWithTextThenUsageOnlyChunk_endsWithStopAndUsage() {
+    GenerateContentResponseUsageMetadata usage = createUsageMetadata(5, 2, 7);
+
+    Event last =
+        Iterables.getLast(
+            runSseTurn(
+                toResponseWithText("Done.", FinishReason.Known.STOP),
+                GenerateContentResponse.builder().usageMetadata(usage).build()));
+
+    assertThat(last.partial().orElse(false)).isFalse();
+    assertThat(last.content().get().text()).isEqualTo("Done.");
+    assertThat(last.finishReason().map(FinishReason::knownEnum)).hasValue(FinishReason.Known.STOP);
+    assertThat(last.errorCode()).isEmpty();
+    assertThat(last.usageMetadata()).hasValue(usage);
+  }
+
+  /** Streams one call whose arguments are {@code numbers}, one partial arg each. */
+  private ImmutableMap<String, Object> streamedArgs(ImmutableMap<String, Double> numbers) {
+    ImmutableList.Builder<PartialArg> partialArgs = ImmutableList.builder();
+    for (Map.Entry<String, Double> number : numbers.entrySet()) {
+      partialArgs.add(
+          PartialArg.builder()
+              .jsonPath("$." + number.getKey())
+              .numberValue(number.getValue())
+              .build());
+    }
+    return ImmutableMap.copyOf(streamedArgs(partialArgs.build()));
+  }
+
+  /** Streams one call through {@code partialArgs} and returns the arguments it ends with. */
+  private Map<String, Object> streamedArgs(ImmutableList<PartialArg> partialArgs) {
+    LlmResponse last =
+        Iterables.getLast(
+            Gemini.processRawResponses(streamedCall("f", partialArgs)).blockingIterable());
+    return last.content().get().parts().get().get(0).functionCall().get().args().get();
+  }
+
+  /** Returns the raw chunks of one call to {@code name} streamed through {@code partialArgs}. */
+  private Flowable<GenerateContentResponse> streamedCall(
+      String name, ImmutableList<PartialArg> partialArgs) {
+    GenerateContentResponse first =
+        toResponse(
+            functionCallPart(
+                FunctionCall.builder()
+                    .name(name)
+                    .partialArgs(partialArgs)
+                    .willContinue(true)
+                    .build()));
+    GenerateContentResponse last =
+        toResponse(
+            Candidate.builder()
+                .content(
+                    Content.builder()
+                        .parts(functionCallPart(FunctionCall.builder().willContinue(false).build()))
+                        .build())
+                .finishReason(new FinishReason(FinishReason.Known.STOP))
+                .build());
+    return Flowable.just(first, last);
+  }
+
+  /** A tool for the runner tests; never called, since the fake model answers without it. */
+  public static ImmutableMap<String, Object> lookup() {
+    return ImmutableMap.of();
+  }
+
+  @Test
+  public void runner_sseTurnWithTwoStreamedCalls_runsEachToolWithItsOwnArgs() {
+    ToolTurn turn =
+        runToolTurn(
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .name("getWeather")
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.city").stringValue("Paris").build())
+                        .willContinue(true)
+                        .build())),
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .name("getTime")
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.zone").stringValue("CET").build())
+                        .willContinue(true)
+                        .build())),
+            toResponse(functionCallPart(FunctionCall.builder().willContinue(false).build())));
+
+    assertThat(turn.toolCalls()).containsExactly("getWeather(Paris)", "getTime(CET)").inOrder();
+  }
+
+  @Test
+  public void runner_sseTurnWithACallRepeatingAModelId_runsTheToolOnce() {
+    GenerateContentResponse call =
+        toResponse(
+            functionCallPart(
+                FunctionCall.builder()
+                    .id("call-1")
+                    .name("getWeather")
+                    .args(ImmutableMap.of("city", "Paris"))
+                    .build()));
+    GenerateContentResponse repeat =
+        toResponse(
+            functionCallPart(
+                FunctionCall.builder()
+                    .id("call-1")
+                    .name("getWeather")
+                    .args(ImmutableMap.of("city", "London"))
+                    .build()));
+
+    ToolTurn turn = runToolTurn(call, repeat);
+
+    assertThat(turn.toolCalls()).containsExactly("getWeather(Paris)");
+  }
+
+  @Test
+  public void runner_sseTurnWithIdenticalCallsWithoutModelIds_runsBoth() {
+    GenerateContentResponse call =
+        toResponse(
+            functionCallPart(
+                FunctionCall.builder()
+                    .name("getWeather")
+                    .args(ImmutableMap.of("city", "Paris"))
+                    .build()));
+
+    ToolTurn turn = runToolTurn(call, call);
+
+    assertThat(turn.toolCalls()).containsExactly("getWeather(Paris)", "getWeather(Paris)");
+  }
+
+  @Test
+  public void runner_sseTurnWithTextAroundStreamedCall_sendsThePartsInModelOrder() {
+    ToolTurn turn =
+        runToolTurn(
+            toResponseWithText("Checking the weather."),
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .name("getWeather")
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.city").stringValue("Paris").build())
+                        .willContinue(true)
+                        .build())),
+            toResponseWithText(" One moment."),
+            toResponse(functionCallPart(FunctionCall.builder().willContinue(false).build())));
+
+    Content modelTurn =
+        turn.laterRequests().get(0).contents().stream()
+            .filter(content -> content.role().orElse("").equals("model"))
+            .findFirst()
+            .get();
+    List<Part> parts = modelTurn.parts().get();
+    assertThat(parts).hasSize(3);
+    assertThat(parts.get(0).text()).hasValue("Checking the weather.");
+    assertThat(parts.get(1).functionCall().get().name()).hasValue("getWeather");
+    assertThat(parts.get(2).text()).hasValue(" One moment.");
+  }
+
+  @Test
+  public void runner_sseTurnWithEndMarkerWithoutRole_runsTheToolOnce() {
+    GenerateContentResponse call =
+        toResponse(
+            functionCallPart(
+                FunctionCall.builder()
+                    .name("getWeather")
+                    .partialArgs(
+                        PartialArg.builder().jsonPath("$.city").stringValue("Paris").build())
+                    .willContinue(false)
+                    .build()));
+    GenerateContentResponse endMarkerWithoutRole =
+        toResponse(functionCallPart(FunctionCall.builder().build()));
+
+    ToolTurn turn = runToolTurn(call, endMarkerWithoutRole);
+
+    assertThat(turn.toolCalls()).containsExactly("getWeather(Paris)");
+  }
+
+  @Test
+  public void runner_sseTurnWithStreamedCall_partialsAndFinalShareTheCallId() {
+    ToolTurn turn =
+        runToolTurn(
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .name("getWeather")
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.city").stringValue("Par").build())
+                        .willContinue(true)
+                        .build())),
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.city").stringValue("is").build())
+                        .willContinue(true)
+                        .build())),
+            toResponse(functionCallPart(FunctionCall.builder().willContinue(false).build())));
+
+    ImmutableList<String> callIds =
+        turn.events().stream()
+            .flatMap(event -> event.functionCalls().stream())
+            .map(call -> call.id().orElse(""))
+            .collect(toImmutableList());
+    String id = callIds.get(0);
+    assertThat(id).isNotEmpty();
+    assertThat(callIds).containsExactly(id, id, id, id);
+    assertThat(turn.toolCalls()).containsExactly("getWeather(Paris)");
+  }
+
+  @Test
+  public void runner_sseTurnWithNamelessChunkBeforeStreamedCall_runsTheToolWithOnlyItsArgs() {
+    ToolTurn turn =
+        runToolTurn(
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.stale").stringValue("x").build())
+                        .willContinue(false)
+                        .build())),
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .name("getWeather")
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.city").stringValue("Paris").build())
+                        .willContinue(true)
+                        .build())),
+            toResponse(functionCallPart(FunctionCall.builder().build())));
+
+    assertThat(turn.toolCalls()).containsExactly("getWeather(Paris)");
+    FunctionCall finalCall = turn.finalCall();
+    assertThat(finalCall.args()).hasValue(ImmutableMap.of("city", "Paris"));
+  }
+
+  @Test
+  public void runner_sseTurnWithCompleteCallWithoutNameWhileACallIsOpen_runsTheOpenCallAsItWas() {
+    ToolTurn turn =
+        runToolTurn(
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .name("getWeather")
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.city").stringValue("Par").build())
+                        .willContinue(true)
+                        .build())),
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder().args(ImmutableMap.of("city", "x")).build())),
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.city").stringValue("is").build())
+                        .willContinue(false)
+                        .build())));
+
+    assertThat(turn.toolCalls()).containsExactly("getWeather(Par)");
+  }
+
+  @Test
+  public void runner_sseTurnWithSameNameAndAnotherIdWithoutArgs_closesTheOpenCall() {
+    ToolTurn turn =
+        runToolTurn(
+            toResponse(
+                functionCallPart(
+                    FunctionCall.builder()
+                        .id("call-1")
+                        .name("getWeather")
+                        .partialArgs(
+                            PartialArg.builder().jsonPath("$.city").stringValue("Paris").build())
+                        .willContinue(true)
+                        .build())),
+            toResponse(
+                functionCallPart(FunctionCall.builder().id("call-2").name("getWeather").build())));
+
+    FunctionCall finalCall = turn.finalCall();
+    assertThat(finalCall.id()).hasValue("call-1");
+    assertThat(turn.toolCalls()).containsExactly("getWeather(Paris)");
   }
 
   // Two streamed function calls back-to-back must not bleed arguments into each other: a completed
@@ -378,10 +976,7 @@ public final class GeminiTest {
     assertThat(second.args().get()).containsExactly("b", "2");
   }
 
-  // The last partialArgs chunk keeps willContinue=true; completion arrives on a separate empty
-  // willContinue=false marker, then trailing text follows. The marker must flush the call so it
-  // precedes the text. Without handling the marker, close() flushes the call after the text,
-  // reversing their order (a single call alone would be masked by that end-of-stream flush).
+  // Gemini can end a streamed call with an empty willContinue=false part after its last args.
   @Test
   public void processRawResponses_streamedCallEndedByEmptyMarker_flushesCallBeforeTrailingText() {
     GenerateContentResponse name =
@@ -551,10 +1146,7 @@ public final class GeminiTest {
     assertThat(second.args().get()).containsExactly("b", "2");
   }
 
-  // A stray nameless willContinue=false marker with no call in progress must be a safe no-op (the
-  // currentFcName != null half of the guard): it must not add a function call nor split the
-  // surrounding text. Without that half it would be treated as a streamed part and prematurely
-  // flush the text buffer, splitting "Hello world" into two parts.
+  // processFunctionCallPart's currentFcId != null checks keep a stray marker from splitting text.
   @Test
   public void processRawResponses_strayNamelessMarker_isNoOpAndDoesNotSplitText() {
     GenerateContentResponse hello = toResponseWithText("Hello ");
@@ -728,6 +1320,126 @@ public final class GeminiTest {
   }
 
   @Test
+  public void processRawResponses_finishReasonNotStopWithoutContent_emitsOneFinal() {
+    GenerateContentResponse blocked =
+        GenerateContentResponse.builder()
+            .candidates(
+                Candidate.builder()
+                    .finishReason(new FinishReason(FinishReason.Known.SAFETY))
+                    .build())
+            .build();
+
+    Flowable<LlmResponse> llmResponses = Gemini.processRawResponses(Flowable.just(blocked));
+
+    assertLlmResponses(
+        llmResponses, isFinalResponseWithoutContentWithErrorCode(FinishReason.Known.SAFETY));
+  }
+
+  @Test
+  public void processRawResponses_emptyChunkBeforeText_emitsNothingForIt() {
+    GenerateContentResponse empty =
+        GenerateContentResponse.builder()
+            .candidates(
+                Candidate.builder()
+                    .content(Content.builder().parts(ImmutableList.of()).build())
+                    .build())
+            .build();
+
+    Flowable<LlmResponse> llmResponses =
+        Gemini.processRawResponses(
+            Flowable.just(empty, toResponseWithText("Hi", FinishReason.Known.STOP)));
+
+    assertLlmResponses(llmResponses, isPartialTextResponse("Hi"), isFinalTextResponse("Hi"));
+  }
+
+  @Test
+  public void processRawResponses_maxTokensThenChunkWithoutCandidates_finalHasOnlyTheErrorCode() {
+    GenerateContentResponseUsageMetadata usage = createUsageMetadata(5, 7, 12);
+
+    LlmResponse aggregated =
+        aggregateFinalResponse(
+            toResponseWithText("Cut sho", FinishReason.Known.MAX_TOKENS),
+            GenerateContentResponse.builder().usageMetadata(usage).build());
+
+    assertThat(aggregated.errorCode().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.MAX_TOKENS);
+    assertThat(aggregated.errorMessage()).isEmpty();
+    assertThat(aggregated.usageMetadata()).hasValue(usage);
+  }
+
+  @Test
+  public void processRawResponses_safetyThenChunkWithoutCandidates_keepsTheFinishMessage() {
+    GenerateContentResponseUsageMetadata usage = createUsageMetadata(30, 10, 40);
+
+    LlmResponse aggregated =
+        aggregateFinalResponse(
+            toResponse(
+                Candidate.builder()
+                    .finishReason(new FinishReason(FinishReason.Known.SAFETY))
+                    .finishMessage("Response blocked.")
+                    .build()),
+            GenerateContentResponse.builder().usageMetadata(usage).build());
+
+    assertThat(aggregated.errorCode().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.SAFETY);
+    assertThat(aggregated.errorMessage()).hasValue("Response blocked.");
+    assertThat(aggregated.usageMetadata()).hasValue(usage);
+  }
+
+  @Test
+  public void processRawResponses_maxTokensWithMessageThenChunkWithoutCandidates_keepsIt() {
+    LlmResponse aggregated =
+        aggregateFinalResponse(
+            toResponse(
+                Candidate.builder()
+                    .content(Content.builder().parts(Part.fromText("Cut sho")).build())
+                    .finishReason(new FinishReason(FinishReason.Known.MAX_TOKENS))
+                    .finishMessage("Output limit reached.")
+                    .build()),
+            GenerateContentResponse.builder().usageMetadata(createUsageMetadata(5, 7, 12)).build());
+
+    assertThat(aggregated.errorMessage()).hasValue("Output limit reached.");
+  }
+
+  @Test
+  public void processRawResponses_maxTokensWithMessageThenCandidateWithoutReason_keepsIt() {
+    LlmResponse aggregated =
+        aggregateFinalResponse(
+            toResponse(
+                Candidate.builder()
+                    .content(Content.builder().parts(Part.fromText("Cut sho")).build())
+                    .finishReason(new FinishReason(FinishReason.Known.MAX_TOKENS))
+                    .finishMessage("Output limit reached.")
+                    .build()),
+            toResponse(Part.fromText("")),
+            GenerateContentResponse.builder().usageMetadata(createUsageMetadata(5, 7, 12)).build());
+
+    assertThat(aggregated.errorMessage()).hasValue("Output limit reached.");
+  }
+
+  @Test
+  public void processRawResponses_promptBlocked_finalHasBlockReason() {
+    GenerateContentResponseUsageMetadata usage = createUsageMetadata(60, 0, 60);
+    GenerateContentResponse blocked =
+        GenerateContentResponse.builder()
+            .promptFeedback(
+                GenerateContentResponsePromptFeedback.builder()
+                    .blockReason(new BlockedReason(BlockedReason.Known.SAFETY))
+                    .blockReasonMessage("Prompt blocked.")
+                    .build())
+            .usageMetadata(usage)
+            .build();
+
+    LlmResponse aggregated = aggregateFinalResponse(blocked);
+
+    assertThat(aggregated.content()).isEmpty();
+    assertThat(aggregated.errorCode().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.SAFETY);
+    assertThat(aggregated.errorMessage()).hasValue("Prompt blocked.");
+    assertThat(aggregated.usageMetadata()).hasValue(usage);
+  }
+
+  @Test
   public void processRawResponses_finishReasonNotStop_emitsFinalWithErrorCode() {
     Flowable<GenerateContentResponse> rawResponses =
         Flowable.just(
@@ -769,6 +1481,23 @@ public final class GeminiTest {
         isPartialTextResponse(" world"),
         isFinalTextResponseWithErrorCodeAndMessage(
             "Hello world", FinishReason.Known.MAX_TOKENS, "Output truncated due to token limit."));
+  }
+
+  @Test
+  public void processRawResponses_stopWithFinishMessage_finalHasNoErrorMessage() {
+    GenerateContentResponse stopped =
+        toResponse(
+            Candidate.builder()
+                .content(Content.builder().parts(Part.fromText("Done.")).build())
+                .finishReason(new FinishReason(FinishReason.Known.STOP))
+                .finishMessage("Model finished.")
+                .build());
+
+    LlmResponse aggregated = aggregateFinalResponse(stopped);
+
+    assertThat(aggregated.finishReason().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.STOP);
+    assertThat(aggregated.errorMessage()).isEmpty();
   }
 
   @Test
@@ -1088,7 +1817,6 @@ public final class GeminiTest {
 
     assertLlmResponses(
         llmResponses,
-        isEmptyResponse(),
         isPartialSignatureResponse("sig"),
         isFinalThoughtResponseWithUsageMetadataAndSignature("", metadata, "sig"));
   }
@@ -1233,10 +1961,10 @@ public final class GeminiTest {
 
     ImmutableList<Part> parts = ImmutableList.copyOf(finalResponse.content().get().parts().get());
     assertThat(parts).hasSize(2);
-    assertThat(parts.get(0).text()).hasValue("Working on it.");
-    assertThat(parts.get(0).thoughtSignature()).hasValue("text-sig".getBytes(UTF_8));
-    assertThat(parts.get(1).functionCall().get().name()).hasValue("search");
-    assertThat(parts.get(1).thoughtSignature()).hasValue("fc-sig".getBytes(UTF_8));
+    assertThat(parts.get(0).functionCall().get().name()).hasValue("search");
+    assertThat(parts.get(0).thoughtSignature()).hasValue("fc-sig".getBytes(UTF_8));
+    assertThat(parts.get(1).text()).hasValue("Working on it.");
+    assertThat(parts.get(1).thoughtSignature()).hasValue("text-sig".getBytes(UTF_8));
   }
 
   // A signature-only part with no text run open must not be dropped, and the streamed call that
@@ -1900,6 +2628,16 @@ public final class GeminiTest {
     };
   }
 
+  private static Predicate<LlmResponse> isFinalResponseWithoutContentWithErrorCode(
+      FinishReason.Known expectedErrorCode) {
+    return response -> {
+      assertThat(response.partial().orElse(false)).isFalse();
+      assertThat(response.content()).isEmpty();
+      assertThat(response.errorCode().map(FinishReason::knownEnum)).hasValue(expectedErrorCode);
+      return true;
+    };
+  }
+
   private static Predicate<LlmResponse> isPartialTextResponseWithUsageMetadata(
       String expectedText, GenerateContentResponseUsageMetadata expectedMetadata) {
     return response -> {
@@ -2072,29 +2810,105 @@ public final class GeminiTest {
     };
   }
 
-  private static Predicate<LlmResponse>
-      isFinalThoughtAndFunctionCallResponseWithUsageMetadataAndSignature(
-          String expectedThought,
-          GenerateContentResponseUsageMetadata expectedMetadata,
-          String expectedSignature,
-          String... expectedToolNames) {
-    return response -> {
-      assertThat(response.partial().orElse(false)).isFalse();
-      assertThat(response.content().get().parts().get()).hasSize(expectedToolNames.length + 1);
-      assertThat(response.content().get().parts().get().get(0).text()).hasValue(expectedThought);
-      assertThat(response.content().get().parts().get().get(0).thought()).hasValue(true);
-      for (int i = 0; i < expectedToolNames.length; i++) {
-        Part part = response.content().get().parts().get().get(i + 1);
-        assertThat(part.functionCall().get().name()).hasValue(expectedToolNames[i]);
-        assertThat(part.thoughtSignature().orElse(new byte[0]))
-            .isEqualTo(expectedSignature.getBytes(UTF_8));
-      }
-      assertThat(response.usageMetadata()).hasValue(expectedMetadata);
-      return true;
-    };
+  // Helper methods to create responses for testing
+  /** Runs one SSE turn of an agent whose Gemini model streams {@code chunks}. */
+  private ImmutableList<Event> runSseTurn(GenerateContentResponse... chunks) {
+    return runTurn(ImmutableList.copyOf(chunks), ImmutableList.of()).events();
   }
 
-  // Helper methods to create responses for testing
+  /**
+   * The events of one turn run by {@link #runTurn} and the requests its model got after the first.
+   */
+  private record Turn(ImmutableList<Event> events, ImmutableList<LlmRequest> laterRequests) {}
+
+  /**
+   * Runs one SSE turn of an agent with {@code tools}: its Gemini model streams {@code firstTurn},
+   * then answers "done" to every later request.
+   */
+  private Turn runTurn(
+      ImmutableList<GenerateContentResponse> firstTurn, ImmutableList<FunctionTool> tools) {
+    List<LlmRequest> laterRequests = new CopyOnWriteArrayList<>();
+    AtomicInteger llmCalls = new AtomicInteger();
+    BaseLlm streamingGemini =
+        new BaseLlm("gemini-2.5-flash") {
+          @Override
+          public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
+            if (llmCalls.getAndIncrement() == 0) {
+              return Gemini.processRawResponses(Flowable.fromIterable(firstTurn));
+            }
+            laterRequests.add(llmRequest);
+            return Gemini.processRawResponses(
+                Flowable.just(toResponseWithText("done", FinishReason.Known.STOP)));
+          }
+
+          @Override
+          public BaseLlmConnection connect(LlmRequest llmRequest) {
+            throw new UnsupportedOperationException();
+          }
+        };
+    InMemoryRunner runner =
+        new InMemoryRunner(
+            LlmAgent.builder().name("agent").model(streamingGemini).tools(tools).build(),
+            "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+    ImmutableList<Event> events =
+        ImmutableList.copyOf(
+            runner
+                .runAsync(
+                    "user",
+                    session.id(),
+                    Content.fromParts(Part.fromText("hello")),
+                    RunConfig.builder()
+                        .streamingMode(RunConfig.StreamingMode.SSE)
+                        .maxLlmCalls(3)
+                        .build())
+                .blockingIterable());
+    return new Turn(events, ImmutableList.copyOf(laterRequests));
+  }
+
+  /** The tools of one runner test turn; records each call. */
+  public static final class RecordingTools {
+    private final List<String> calls = new CopyOnWriteArrayList<>();
+
+    public ImmutableMap<String, Object> getWeather(String city) {
+      calls.add("getWeather(" + city + ")");
+      return ImmutableMap.of("weather", "sunny");
+    }
+
+    public ImmutableMap<String, Object> getTime(String zone) {
+      calls.add("getTime(" + zone + ")");
+      return ImmutableMap.of("time", "12:00");
+    }
+  }
+
+  /** The events and tool calls of one turn run by {@link #runToolTurn}. */
+  private record ToolTurn(
+      ImmutableList<Event> events,
+      ImmutableList<String> toolCalls,
+      ImmutableList<LlmRequest> laterRequests) {
+    /** Returns the only function call of the turn's non-partial events. */
+    FunctionCall finalCall() {
+      return events.stream()
+          .filter(event -> !event.partial().orElse(false))
+          .flatMap(event -> event.functionCalls().stream())
+          .collect(onlyElement());
+    }
+  }
+
+  /**
+   * Runs one SSE turn of an agent with the {@code getWeather} and {@code getTime} tools, whose
+   * Gemini model streams {@code firstTurn} and then answers "done".
+   */
+  private ToolTurn runToolTurn(GenerateContentResponse... firstTurn) {
+    RecordingTools tools = new RecordingTools();
+    Turn turn =
+        runTurn(
+            ImmutableList.copyOf(firstTurn),
+            ImmutableList.of(
+                FunctionTool.create(tools, "getWeather"), FunctionTool.create(tools, "getTime")));
+    return new ToolTurn(turn.events(), ImmutableList.copyOf(tools.calls), turn.laterRequests());
+  }
+
   private GenerateContentResponse toResponseWithText(String text) {
     return toResponse(Part.fromText(text));
   }
@@ -2198,6 +3012,185 @@ public final class GeminiTest {
         .candidatesTokenCount(candidateTokens)
         .totalTokenCount(totalTokens)
         .build();
+  }
+
+  @Test
+  public void runner_listedModelOnVertexAi_putsOutputSchemaInSetModelResponse() {
+    FakeGeminiApi api = new FakeGeminiApi();
+    Gemini gemini = new Gemini("gemini-3.8-flash", api.vertexClient());
+
+    JsonNode body = firstGenerateBody(gemini, api);
+
+    assertThat(functionNames(body)).containsExactly("lookup", "set_model_response");
+    assertThat(functionDeclaration(body, "set_model_response").at("/parameters/properties"))
+        .isEqualTo(answerPropertiesJson());
+    assertThat(body.path("generationConfig").has("responseSchema")).isFalse();
+  }
+
+  @Test
+  public void runner_unlistedModelOnVertexAi_sendsResponseSchemaWithTools() {
+    FakeGeminiApi api = new FakeGeminiApi();
+    Gemini gemini = new Gemini("gemini-4-argon", api.vertexClient());
+
+    JsonNode body = firstGenerateBody(gemini, api);
+
+    assertThat(functionNames(body)).containsExactly("lookup");
+    assertThat(body.at("/generationConfig/responseSchema/properties"))
+        .isEqualTo(answerPropertiesJson());
+  }
+
+  @Test
+  public void runner_unlistedModelOnGeminiApi_putsOutputSchemaInSetModelResponse() {
+    FakeGeminiApi api = new FakeGeminiApi();
+    Gemini gemini = new Gemini("gemini-4-argon", api.client());
+
+    JsonNode body = firstGenerateBody(gemini, api);
+
+    assertThat(functionNames(body)).containsExactly("lookup", "set_model_response");
+    assertThat(functionDeclaration(body, "set_model_response").at("/parameters/properties"))
+        .isEqualTo(answerPropertiesJson());
+    assertThat(body.path("generationConfig").has("responseSchema")).isFalse();
+  }
+
+  @Test
+  public void runner_geminiReportingOutputSchemaAndTools_sendsResponseSchemaWithTools() {
+    FakeGeminiApi api = new FakeGeminiApi();
+    Gemini gemini =
+        new Gemini("gemini-3.8-flash", api.vertexClient()) {
+          @Override
+          public LlmCapabilities capabilities() {
+            return LlmCapabilities.builder().outputSchemaAndTools(true).build();
+          }
+        };
+
+    JsonNode body = firstGenerateBody(gemini, api);
+
+    assertThat(functionNames(body)).containsExactly("lookup");
+    assertThat(body.at("/generationConfig/responseSchema/properties"))
+        .isEqualTo(answerPropertiesJson());
+    assertThat(body.at("/generationConfig/responseMimeType").asText())
+        .isEqualTo("application/json");
+  }
+
+  @Test
+  public void capabilitiesOnGeminiApi_anyModel_isFalse() {
+    assertThat(outputSchemaAndToolsOnGeminiApi("gemini-4-argon")).isFalse();
+    assertThat(outputSchemaAndToolsOnGeminiApi("gemma-4-31b-it")).isFalse();
+    assertThat(outputSchemaAndToolsOnGeminiApi("my-tuned-model")).isFalse();
+  }
+
+  @Test
+  public void capabilitiesOnVertexAi_gemini2_isFalse() {
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-2.5-pro")).isFalse();
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-2.0-flash-001")).isFalse();
+    assertThat(outputSchemaAndToolsOnVertexAi("models/gemini-2.5-flash")).isFalse();
+  }
+
+  @Test
+  public void capabilitiesOnVertexAi_listedModel_isFalse() {
+    for (String model :
+        ImmutableList.of(
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-pro-preview",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.7-flash",
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen")) {
+      assertWithMessage(model).that(outputSchemaAndToolsOnVertexAi(model)).isFalse();
+    }
+  }
+
+  @Test
+  public void capabilitiesOnVertexAi_listedModelUnderAnotherForm_isFalse() {
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-3.8-flash-001")).isFalse();
+    assertThat(outputSchemaAndToolsOnVertexAi("models/gemini-3.5-flash")).isFalse();
+    assertThat(outputSchemaAndToolsOnVertexAi("apigee/vertex_ai/v1/gemini-3.7-flash")).isFalse();
+    assertThat(
+            outputSchemaAndToolsOnVertexAi(
+                "projects/p/locations/global/publishers/google/models/gemini-3.6-flash"))
+        .isFalse();
+  }
+
+  @Test
+  public void capabilitiesOnVertexAi_otherModelSharingAListedPrefix_isTrue() {
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-3.1-flash-lite-image")).isTrue();
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-3.1-flash-lite-preview")).isTrue();
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-3.1-pro-preview-customtools")).isTrue();
+  }
+
+  @Test
+  public void capabilitiesOnVertexAi_unlistedModel_isTrue() {
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-4-argon")).isTrue();
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-4-carbon")).isTrue();
+    assertThat(outputSchemaAndToolsOnVertexAi("gemini-pro-latest")).isTrue();
+    assertThat(outputSchemaAndToolsOnVertexAi("my-tuned-model")).isTrue();
+    assertThat(outputSchemaAndToolsOnVertexAi(null)).isTrue();
+  }
+
+  /** Returns what a Gemini on a Gemini API client named {@code modelName} reports. */
+  private static boolean outputSchemaAndToolsOnGeminiApi(String modelName) {
+    return new Gemini(modelName, new FakeGeminiApi().client())
+        .capabilities()
+        .outputSchemaAndTools();
+  }
+
+  /** Returns what a Gemini on a Vertex AI client named {@code modelName} reports. */
+  private static boolean outputSchemaAndToolsOnVertexAi(String modelName) {
+    return new Gemini(modelName, new FakeGeminiApi().vertexClient())
+        .capabilities()
+        .outputSchemaAndTools();
+  }
+
+  /** Runs an agent with a tool and an output schema, and returns its first request body. */
+  private static JsonNode firstGenerateBody(Gemini gemini, FakeGeminiApi api) {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(gemini)
+            .tools(FunctionTool.create(GeminiTest.class, "lookup"))
+            .outputSchema(
+                Schema.builder()
+                    .type("OBJECT")
+                    .properties(ImmutableMap.of("answer", Schema.builder().type("STRING").build()))
+                    .build())
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+    runner
+        .runAsync("user", session.id(), Content.fromParts(Part.fromText("hello")))
+        .blockingSubscribe();
+    return api.bodies(FakeGeminiApi.Kind.GENERATE).get(0);
+  }
+
+  /** The JSON of the {@code answer} property in the output schema of the agents above. */
+  private static JsonNode answerPropertiesJson() {
+    return JsonNodeFactory.instance
+        .objectNode()
+        .set("answer", JsonNodeFactory.instance.objectNode().put("type", "STRING"));
+  }
+
+  private static ImmutableList<JsonNode> functionDeclarations(JsonNode body) {
+    ImmutableList.Builder<JsonNode> declarations = ImmutableList.builder();
+    for (JsonNode tool : body.path("tools")) {
+      tool.path("functionDeclarations").forEach(declarations::add);
+    }
+    return declarations.build();
+  }
+
+  private static ImmutableList<String> functionNames(JsonNode body) {
+    return functionDeclarations(body).stream()
+        .map(declaration -> declaration.path("name").asText())
+        .collect(toImmutableList());
+  }
+
+  private static JsonNode functionDeclaration(JsonNode body, String name) {
+    return functionDeclarations(body).stream()
+        .filter(declaration -> declaration.path("name").asText().equals(name))
+        .findFirst()
+        .orElseThrow();
   }
 
   @Test
@@ -2307,5 +3300,135 @@ public final class GeminiTest {
         }
       };
     }
+  }
+
+  @Test
+  public void connect_sendsToolsAndSafetySettingsButNotThinkingConfigOfTheRequestConfig() {
+    AtomicReference<LiveConnectConfig> sent = new AtomicReference<>();
+    Tool search = Tool.builder().googleSearch(GoogleSearch.builder().build()).build();
+    ThinkingConfig thinking = ThinkingConfig.builder().thinkingBudget(128).build();
+    SafetySetting safety =
+        SafetySetting.builder()
+            .category(HarmCategory.Known.HARM_CATEGORY_HARASSMENT)
+            .threshold(HarmBlockThreshold.Known.BLOCK_ONLY_HIGH)
+            .build();
+    LlmRequest request =
+        LlmRequest.builder()
+            .model("gemini-live-test")
+            .config(
+                GenerateContentConfig.builder()
+                    .tools(ImmutableList.of(search))
+                    .thinkingConfig(thinking)
+                    .safetySettings(ImmutableList.of(safety))
+                    .build())
+            .build();
+
+    BaseLlmConnection unused = liveConfigRecordingGemini(sent).connect(request);
+
+    assertThat(sent.get().tools()).hasValue(ImmutableList.of(search));
+    assertThat(sent.get().safetySettings()).hasValue(ImmutableList.of(safety));
+    // Gemini 2.5 Live models reject a thinking config; the Java genai SDK then hangs, not fails.
+    assertThat(sent.get().thinkingConfig()).isEmpty();
+  }
+
+  @Test
+  public void connect_safetySettingsOfTheLiveConfig_takePrecedence() {
+    AtomicReference<LiveConnectConfig> sent = new AtomicReference<>();
+    SafetySetting live =
+        SafetySetting.builder()
+            .category(HarmCategory.Known.HARM_CATEGORY_HARASSMENT)
+            .threshold(HarmBlockThreshold.Known.BLOCK_NONE)
+            .build();
+    SafetySetting config =
+        live.toBuilder().threshold(HarmBlockThreshold.Known.BLOCK_ONLY_HIGH).build();
+    LlmRequest request =
+        LlmRequest.builder()
+            .model("gemini-live-test")
+            .config(
+                GenerateContentConfig.builder().safetySettings(ImmutableList.of(config)).build())
+            .liveConnectConfig(
+                LiveConnectConfig.builder().safetySettings(ImmutableList.of(live)).build())
+            .build();
+
+    BaseLlmConnection unused = liveConfigRecordingGemini(sent).connect(request);
+
+    assertThat(sent.get().safetySettings()).hasValue(ImmutableList.of(live));
+  }
+
+  @Test
+  public void runLive_googleSearchAsOnlyTool_reachesTheLiveConfig() throws Exception {
+    LiveConfig tools = liveConfigOfAgentWith(GoogleSearchTool.INSTANCE);
+
+    assertThat(tools.googleSearchTools).isEqualTo(1);
+  }
+
+  @Test
+  public void runLive_googleSearchAfterFunctionTool_sendsEachToolOnce() throws Exception {
+    LiveConfig tools =
+        liveConfigOfAgentWith(
+            FunctionTool.create(GeminiTest.class, "lookup"), GoogleSearchTool.INSTANCE);
+
+    assertThat(tools.googleSearchTools).isEqualTo(1);
+    assertThat(tools.functionNames).containsExactly("lookup");
+  }
+
+  /** The tools a live connection opened with. */
+  private static final class LiveConfig {
+    final long googleSearchTools;
+    final ImmutableList<String> functionNames;
+
+    LiveConfig(LiveConnectConfig config) {
+      List<Tool> tools = config.tools().orElse(ImmutableList.of());
+      this.googleSearchTools =
+          tools.stream().filter(tool -> tool.googleSearch().isPresent()).count();
+      this.functionNames =
+          tools.stream()
+              .flatMap(tool -> tool.functionDeclarations().orElse(ImmutableList.of()).stream())
+              .map(declaration -> declaration.name().orElse(""))
+              .collect(toImmutableList());
+    }
+  }
+
+  /** Starts a live run of an agent with {@code tools} and returns the config it connects with. */
+  private static LiveConfig liveConfigOfAgentWith(BaseTool... tools) throws Exception {
+    AtomicReference<LiveConnectConfig> sent = new AtomicReference<>();
+    CountDownLatch connected = new CountDownLatch(1);
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(liveConfigRecordingGemini(sent, connected))
+            .tools(ImmutableList.copyOf(tools))
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    TestSubscriber<Event> run =
+        runner.runLive(session, new LiveRequestQueue(), RunConfig.builder().build()).test();
+    try {
+      run.assertNoErrors();
+      assertThat(connected.await(5, SECONDS)).isTrue();
+      run.assertNoErrors();
+    } finally {
+      run.cancel();
+    }
+    return new LiveConfig(sent.get());
+  }
+
+  /** Returns a Gemini that records the live config it connects with and never opens a session. */
+  private static Gemini liveConfigRecordingGemini(AtomicReference<LiveConnectConfig> sent) {
+    return liveConfigRecordingGemini(sent, new CountDownLatch(1));
+  }
+
+  private static Gemini liveConfigRecordingGemini(
+      AtomicReference<LiveConnectConfig> sent, CountDownLatch connected) {
+    return new Gemini("gemini-live-test", new FakeGeminiApi().vertexClient()) {
+      @Override
+      protected CompletableFuture<GeminiLiveTransport> connectLiveTransport(
+          String modelName, LiveConnectConfig config) {
+        sent.set(config);
+        connected.countDown();
+        return new CompletableFuture<>();
+      }
+    };
   }
 }

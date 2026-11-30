@@ -33,11 +33,13 @@ import com.google.adk.kt.agents.BaseAgent as KtBaseAgent
 import com.google.adk.kt.agents.CallbackContext as KtCallbackContext
 import com.google.adk.kt.agents.Context as KtContext
 import com.google.adk.kt.agents.InvocationContext as KtInvocationContext
+import com.google.adk.kt.agents.LiveRequestQueue as KtLiveRequestQueue
 import com.google.adk.kt.agents.LiveRunConfig as KtLiveRunConfig
 import com.google.adk.kt.agents.LlmAgent as KtLlmAgent
 import com.google.adk.kt.agents.ResumabilityConfig as KtResumabilityConfig
 import com.google.adk.kt.agents.RunConfig as KtRunConfig
 import com.google.adk.kt.agents.StreamingMode as KtStreamingMode
+import com.google.adk.kt.agents.ToolExecutionMode as KtToolExecutionMode
 import com.google.adk.kt.agents.TypedData
 import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.ExperimentalWorkflowApi
@@ -64,16 +66,25 @@ import com.google.adk.kt.sessions.SessionService as KtSessionService
 import com.google.adk.kt.sessions.State as KtState
 import com.google.adk.kt.tools.BaseTool as KtBaseTool
 import com.google.adk.kt.tools.ToolContext as KtToolContext
+import com.google.adk.kt.types.ActivityHandling as KtActivityHandling
 import com.google.adk.kt.types.AudioTranscriptionConfig as KtAudioTranscriptionConfig
 import com.google.adk.kt.types.AudioTranscriptionConfigMode as KtAudioTranscriptionConfigMode
+import com.google.adk.kt.types.AutomaticActivityDetection as KtAutomaticActivityDetection
+import com.google.adk.kt.types.AvatarConfig as KtAvatarConfig
+import com.google.adk.kt.types.Behavior as KtBehavior
 import com.google.adk.kt.types.Blob as KtBlob
 import com.google.adk.kt.types.Citation as KtCitation
 import com.google.adk.kt.types.CitationMetadata as KtCitationMetadata
 import com.google.adk.kt.types.Content as KtContent
+import com.google.adk.kt.types.ContextWindowCompressionConfig as KtContextWindowCompressionConfig
+import com.google.adk.kt.types.CustomizedAvatar as KtCustomizedAvatar
+import com.google.adk.kt.types.EndSensitivity as KtEndSensitivity
 import com.google.adk.kt.types.FileData as KtFileData
 import com.google.adk.kt.types.FinishReason as KtFinishReason
+import com.google.adk.kt.types.FunctionCall as KtFunctionCall
 import com.google.adk.kt.types.FunctionCallingConfig as KtFunctionCallingConfig
 import com.google.adk.kt.types.FunctionCallingConfigMode as KtFunctionCallingConfigMode
+import com.google.adk.kt.types.FunctionDeclaration as KtFunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse as KtFunctionResponse
 import com.google.adk.kt.types.GenerateContentConfig as KtConfig
 import com.google.adk.kt.types.GenerationConfigRoutingConfig as KtRoutingConfig
@@ -85,6 +96,7 @@ import com.google.adk.kt.types.HarmBlockMethod as KtHarmBlockMethod
 import com.google.adk.kt.types.HarmBlockThreshold as KtHarmBlockThreshold
 import com.google.adk.kt.types.HarmCategory as KtHarmCategory
 import com.google.adk.kt.types.InteractionStatus as KtInteractionStatus
+import com.google.adk.kt.types.LiveConnectConfig as KtLiveConnectConfig
 import com.google.adk.kt.types.LiveServerGoAway as KtLiveServerGoAway
 import com.google.adk.kt.types.LiveServerSessionResumptionUpdate as KtLiveServerSessionResumptionUpdate
 import com.google.adk.kt.types.LogprobsResult as KtLogprobsResult
@@ -94,19 +106,26 @@ import com.google.adk.kt.types.MultiSpeakerVoiceConfig as KtMultiSpeakerVoiceCon
 import com.google.adk.kt.types.Part as KtPart
 import com.google.adk.kt.types.PartialArgValue as KtPartialArgValue
 import com.google.adk.kt.types.PrebuiltVoiceConfig as KtPrebuiltVoiceConfig
+import com.google.adk.kt.types.ProactivityConfig as KtProactivityConfig
+import com.google.adk.kt.types.RealtimeInputConfig as KtRealtimeInputConfig
 import com.google.adk.kt.types.ReplicatedVoiceConfig as KtReplicatedVoiceConfig
 import com.google.adk.kt.types.Retrieval as KtRetrieval
 import com.google.adk.kt.types.SafetySetting as KtSafetySetting
 import com.google.adk.kt.types.Schema as KtSchema
 import com.google.adk.kt.types.ServiceTier as KtServiceTier
+import com.google.adk.kt.types.SessionResumptionConfig as KtSessionResumptionConfig
+import com.google.adk.kt.types.SlidingWindow as KtSlidingWindow
 import com.google.adk.kt.types.SpeakerVoiceConfig as KtSpeakerVoiceConfig
 import com.google.adk.kt.types.SpeechConfig as KtSpeechConfig
+import com.google.adk.kt.types.StartSensitivity as KtStartSensitivity
 import com.google.adk.kt.types.ThinkingConfig as KtThinkingConfig
 import com.google.adk.kt.types.ThinkingLevel as KtThinkingLevel
 import com.google.adk.kt.types.Tool as KtTool
 import com.google.adk.kt.types.ToolConfig as KtToolConfig
 import com.google.adk.kt.types.Transcription as KtTranscription
+import com.google.adk.kt.types.TranslationConfig as KtTranslationConfig
 import com.google.adk.kt.types.TurnCompleteReason as KtTurnCompleteReason
+import com.google.adk.kt.types.TurnCoverage as KtTurnCoverage
 import com.google.adk.kt.types.Type as KtType
 import com.google.adk.kt.types.UrlContext as KtUrlContext
 import com.google.adk.kt.types.UsageMetadata as KtUsageMetadata
@@ -149,6 +168,8 @@ import com.google.adk.tokt.codecs.GenerateContentConfigCodec
 import com.google.adk.tokt.codecs.GroundingMetadataCodec
 import com.google.adk.tokt.codecs.KtBackedEventsMutableView
 import com.google.adk.tokt.codecs.KtEventActionsToJavaView
+import com.google.adk.tokt.codecs.LiveConnectConfigCodec
+import com.google.adk.tokt.codecs.LlmRequestCodec
 import com.google.adk.tokt.codecs.LlmResponseCodec
 import com.google.adk.tokt.codecs.PartCodec
 import com.google.adk.tokt.codecs.RunConfigCodec
@@ -164,20 +185,28 @@ import com.google.adk.tokt.codecs.toGenai
 import com.google.adk.tokt.codecs.toKt
 import com.google.adk.tokt.codecs.typedDataFromJava
 import com.google.adk.tokt.codecs.unsupportedFields
+import com.google.adk.tools.Annotations.Schema
 import com.google.adk.tools.BaseTool as JavaBaseTool
 import com.google.adk.tools.BaseToolset as JavaBaseToolset
+import com.google.adk.tools.FunctionTool as JavaFunctionTool
 import com.google.adk.tools.ToolContext as JavaToolContext
 import com.google.adk.workflow.NodeInfo as JavaNodeInfo
 import com.google.adk.workflow.Route as JavaRoute
 import com.google.common.truth.Truth.assertThat
 import com.google.errorprone.annotations.CanIgnoreReturnValue
+import com.google.genai.types.ActivityHandling as GenaiActivityHandling
 import com.google.genai.types.AudioTranscriptionConfig as GenaiAudioTranscriptionConfig
 import com.google.genai.types.AudioTranscriptionConfigMode as GenaiAudioTranscriptionConfigMode
+import com.google.genai.types.AutomaticActivityDetection as GenaiAutomaticActivityDetection
 import com.google.genai.types.AvatarConfig as GenaiAvatarConfig
+import com.google.genai.types.Behavior as GenaiBehavior
 import com.google.genai.types.Blob as GenaiBlob
 import com.google.genai.types.CodeExecutionResult as GenaiCodeExecutionResult
 import com.google.genai.types.Content as GenaiContent
+import com.google.genai.types.ContextWindowCompressionConfig as GenaiContextWindowCompressionConfig
 import com.google.genai.types.CustomMetadata as GenaiCustomMetadata
+import com.google.genai.types.CustomizedAvatar as GenaiCustomizedAvatar
+import com.google.genai.types.EndSensitivity as GenaiEndSensitivity
 import com.google.genai.types.ExecutableCode as GenaiExecutableCode
 import com.google.genai.types.FinishReason as GenaiFinishReason
 import com.google.genai.types.FunctionCall as GenaiFunctionCall
@@ -192,9 +221,13 @@ import com.google.genai.types.GroundingChunkRetrievedContext as GenaiGroundingCh
 import com.google.genai.types.GroundingChunkWeb as GenaiGroundingChunkWeb
 import com.google.genai.types.GroundingMetadata as GenaiGroundingMetadata
 import com.google.genai.types.GroundingSupport as GenaiGroundingSupport
+import com.google.genai.types.HarmBlockThreshold as GenaiHarmBlockThreshold
+import com.google.genai.types.HarmCategory as GenaiHarmCategory
 import com.google.genai.types.LanguageAuto as GenaiLanguageAuto
 import com.google.genai.types.LanguageHints as GenaiLanguageHints
+import com.google.genai.types.LiveConnectConfig as GenaiLiveConnectConfig
 import com.google.genai.types.MediaModality as GenaiMediaModality
+import com.google.genai.types.MediaResolution as GenaiMediaResolution
 import com.google.genai.types.Modality as GenaiModality
 import com.google.genai.types.ModalityTokenCount as GenaiModalityTokenCount
 import com.google.genai.types.MultiSpeakerVoiceConfig as GenaiMultiSpeakerVoiceConfig
@@ -202,18 +235,28 @@ import com.google.genai.types.Part as GenaiPart
 import com.google.genai.types.PartMediaResolution as GenaiPartMediaResolution
 import com.google.genai.types.PartialArg as GenaiPartialArg
 import com.google.genai.types.PrebuiltVoiceConfig as GenaiPrebuiltVoiceConfig
+import com.google.genai.types.ProactivityConfig as GenaiProactivityConfig
+import com.google.genai.types.RealtimeInputConfig as GenaiRealtimeInputConfig
 import com.google.genai.types.ReplicatedVoiceConfig as GenaiReplicatedVoiceConfig
 import com.google.genai.types.RetrievalMetadata as GenaiRetrievalMetadata
+import com.google.genai.types.SafetySetting as GenaiSafetySetting
 import com.google.genai.types.Schema as GenaiSchema
 import com.google.genai.types.SearchEntryPoint as GenaiSearchEntryPoint
 import com.google.genai.types.Segment as GenaiSegment
+import com.google.genai.types.SessionResumptionConfig as GenaiSessionResumptionConfig
+import com.google.genai.types.SlidingWindow as GenaiSlidingWindow
 import com.google.genai.types.SpeakerVoiceConfig as GenaiSpeakerVoiceConfig
 import com.google.genai.types.SpeechConfig as GenaiSpeechConfig
+import com.google.genai.types.StartSensitivity as GenaiStartSensitivity
+import com.google.genai.types.ThinkingConfig as GenaiThinkingConfig
+import com.google.genai.types.Tool as GenaiTool
 import com.google.genai.types.ToolCall as GenaiToolCall
 import com.google.genai.types.ToolConfig as GenaiToolConfig
 import com.google.genai.types.ToolResponse as GenaiToolResponse
 import com.google.genai.types.TrafficType as GenaiTrafficType
 import com.google.genai.types.Transcription as GenaiTranscription
+import com.google.genai.types.TranslationConfig as GenaiTranslationConfig
+import com.google.genai.types.TurnCoverage as GenaiTurnCoverage
 import com.google.genai.types.VideoMetadata as GenaiVideoMetadata
 import com.google.genai.types.VoiceConfig as GenaiVoiceConfig
 import com.google.genai.types.VoiceConsentSignature as GenaiVoiceConsentSignature
@@ -248,6 +291,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -2032,6 +2076,7 @@ class KtRunnerInteropTest {
           JavaRunConfig.builder()
             .streamingMode(JavaRunConfig.StreamingMode.SSE)
             .maxLlmCalls(7)
+            .toolExecutionMode(JavaRunConfig.ToolExecutionMode.SEQUENTIAL)
             .autoCreateSession(true)
             .build(),
         )
@@ -2042,6 +2087,11 @@ class KtRunnerInteropTest {
     val seen = assertNotNull(plugin.seen, "the plugin should have been handed the run config")
     assertEquals(JavaRunConfig.StreamingMode.SSE, seen.streamingMode(), "streamingMode should map")
     assertEquals(7, seen.maxLlmCalls(), "maxLlmCalls should map")
+    assertEquals(
+      JavaRunConfig.ToolExecutionMode.SEQUENTIAL,
+      seen.toolExecutionMode(),
+      "toolExecutionMode should map",
+    )
   }
 
   @Test
@@ -2080,12 +2130,41 @@ class KtRunnerInteropTest {
   }
 
   @Test
-  fun asJavaRunner_runLive_blob_isDroppedAndTheRunGoesOn() {
+  fun asJavaRunner_runLive_mapsEachBlobByItsMimeType() {
     val model = EchoLiveModel()
     val queue = LiveRequestQueue()
     val events = liveJavaRunner(model).runLive("u", "s", queue, autoCreateSessionConfig()).test()
 
-    queue.realtime(blob("audio/pcm"))
+    queue.realtime(blob("audio/pcm;rate=16000"))
+    queue.realtime(blob("image/jpeg").toBuilder().displayName("frame").build())
+    // A request carrying both content and a blob sends only the content.
+    queue.send(JavaLiveRequest.builder().content(userText("both")).blob(blob("audio/pcm")).build())
+    try {
+      awaitTrue("the echo should arrive") { events.values().size >= 2 }
+    } finally {
+      queue.close()
+    }
+
+    events.awaitDone(10, TimeUnit.SECONDS).assertComplete().assertNoErrors()
+    assertThat(model.connections.single().sent)
+      .containsExactly(
+        KtRealtimeInput.Audio(blobKt("audio/pcm;rate=16000")),
+        KtRealtimeInput.Video(blobKt("image/jpeg").copy(displayName = "frame")),
+        ContentCodec.fromJava(userText("both")),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun asJavaRunner_runLive_blobOfAnotherMimeType_isDroppedAndTheRunGoesOn() {
+    // Only `audio/` and `image/` blobs are sent; `video/`, `text/` and untyped blobs are dropped.
+    val model = EchoLiveModel()
+    val queue = LiveRequestQueue()
+    val events = liveJavaRunner(model).runLive("u", "s", queue, autoCreateSessionConfig()).test()
+
+    queue.realtime(blob("video/mp4"))
+    queue.realtime(blob("text/plain"))
+    queue.realtime(GenaiBlob.builder().data(byteArrayOf(1)).build())
     queue.content(userText("hi"))
     try {
       awaitTrue("the echo should arrive") { events.values().size >= 2 }
@@ -2096,6 +2175,57 @@ class KtRunnerInteropTest {
     events.awaitDone(10, TimeUnit.SECONDS).assertComplete().assertNoErrors()
     assertThat(model.connections.single().sent)
       .containsExactly(ContentCodec.fromJava(userText("hi")))
+  }
+
+  @Test
+  fun asJavaRunner_runLive_partialContent_reachesTheModelAsPartial() {
+    val model = EchoLiveModel()
+    val queue = LiveRequestQueue()
+    val events = liveJavaRunner(model).runLive("u", "s", queue, autoCreateSessionConfig()).test()
+
+    queue.content(userText("hel"), /* partial= */ true)
+    queue.content(userText("lo"))
+    try {
+      awaitTrue("both sends should arrive") {
+        model.connections.singleOrNull()?.partials?.size == 2
+      }
+    } finally {
+      queue.close()
+    }
+
+    events.awaitDone(10, TimeUnit.SECONDS).assertComplete().assertNoErrors()
+    assertThat(model.connections.single().partials).containsExactly(true, false).inOrder()
+  }
+
+  @Test
+  fun asJavaRunner_runLive_partialFunctionResponse_reachesTheModelAsComplete() {
+    // A function response has no partial form, so the flag is dropped instead of failing the run.
+    val model = EchoLiveModel()
+    val queue = LiveRequestQueue()
+    val events = liveJavaRunner(model).runLive("u", "s", queue, autoCreateSessionConfig()).test()
+    val response =
+      GenaiContent.builder()
+        .role("user")
+        .parts(
+          GenaiPart.builder()
+            .functionResponse(
+              GenaiFunctionResponse.builder().name("lookup").response(mapOf("ok" to true)).build()
+            )
+            .build()
+        )
+        .build()
+
+    queue.content(response, /* partial= */ true)
+    try {
+      awaitTrue("the response should arrive") {
+        model.connections.singleOrNull()?.partials?.size == 1
+      }
+    } finally {
+      queue.close()
+    }
+
+    events.awaitDone(10, TimeUnit.SECONDS).assertComplete().assertNoErrors()
+    assertThat(model.connections.single().partials).containsExactly(false)
   }
 
   @Test
@@ -2268,10 +2398,7 @@ class KtRunnerInteropTest {
     val model = EchoLiveModel()
     val queue = LiveRequestQueue()
     val config =
-      JavaRunConfig.builder()
-        .autoCreateSession(true)
-        .toolExecutionMode(JavaRunConfig.ToolExecutionMode.SEQUENTIAL)
-        .build()
+      JavaRunConfig.builder().autoCreateSession(true).dollarEscapedPlaceholders(true).build()
 
     val unused = liveJavaRunner(model).runLive("u", "s", queue, config)
 
@@ -2282,17 +2409,14 @@ class KtRunnerInteropTest {
   @Test
   fun asJavaRunner_runLive_unsupportedRunConfig_failsTheStreamNamingTheSetting() {
     val config =
-      JavaRunConfig.builder()
-        .autoCreateSession(true)
-        .toolExecutionMode(JavaRunConfig.ToolExecutionMode.SEQUENTIAL)
-        .build()
+      JavaRunConfig.builder().autoCreateSession(true).dollarEscapedPlaceholders(true).build()
 
     val events =
       liveJavaRunner(EchoLiveModel()).runLive("u", "s", LiveRequestQueue(), config).test()
 
     events.awaitDone(10, TimeUnit.SECONDS)
     events.assertError {
-      it is IllegalArgumentException && "toolExecutionMode" in it.message.orEmpty()
+      it is IllegalArgumentException && "dollarEscapedPlaceholders" in it.message.orEmpty()
     }
   }
 
@@ -2339,20 +2463,41 @@ class KtRunnerInteropTest {
   }
 
   @Test
-  fun asJavaRunner_runLiveOnASession_isUnsupported() {
+  fun asJavaRunner_runLiveOnASessionTheKotlinServiceLacks_failsEvenWithAutoCreate() {
     val javaRunner = liveJavaRunner(EchoLiveModel())
-    val session =
-      javaRunner.sessionService().createSession(JavaSessionKey("app", "u", "s")).blockingGet()
+    val stranger =
+      JavaInMemorySessionService().createSession(JavaSessionKey("app", "u", "s")).blockingGet()
 
-    val events =
-      javaRunner.runLive(session, LiveRequestQueue(), JavaRunConfig.builder().build()).test()
+    val events = javaRunner.runLive(stranger, LiveRequestQueue(), autoCreateSessionConfig()).test()
 
     events.awaitDone(10, TimeUnit.SECONDS)
     events.assertError {
-      it is UnsupportedOperationException &&
+      it is IllegalArgumentException &&
         it.message ==
-          "runLive(Session) is not supported on the Kotlin engine; " +
-            "use runLive(userId, sessionId, ...)"
+          "Session not found under this runner's app in the Kotlin runner's session service"
+    }
+  }
+
+  @Test
+  fun asJavaRunner_runLiveOnAnotherAppsSession_failsTheStream() {
+    // The Kotlin service holds (u, s) under "app", which must not stand in for "other"'s session.
+    val javaRunner = liveJavaRunner(EchoLiveModel())
+    javaRunner
+      .sessionService()
+      .createSession(JavaSessionKey("app", "u", "s"))
+      .ignoreElement()
+      .blockingAwait()
+    val otherApp =
+      JavaInMemorySessionService().createSession(JavaSessionKey("other", "u", "s")).blockingGet()
+
+    val events =
+      javaRunner.runLive(otherApp, LiveRequestQueue(), JavaRunConfig.builder().build()).test()
+
+    events.awaitDone(10, TimeUnit.SECONDS)
+    events.assertError {
+      it is IllegalArgumentException &&
+        it.message ==
+          "Session not found under this runner's app in the Kotlin runner's session service"
     }
   }
 
@@ -2375,6 +2520,32 @@ class KtRunnerInteropTest {
     events.awaitDone(10, TimeUnit.SECONDS).assertComplete().assertNoErrors()
     assertThat(model.connections.single().sent)
       .containsExactly(ContentCodec.fromJava(userText("hi")))
+  }
+
+  @Test
+  fun asJavaRunner_runLiveOnAHeldSession_runs() {
+    val model = EchoLiveModel()
+    val javaRunner = liveJavaRunner(model)
+    val session =
+      javaRunner.sessionService().createSession(JavaSessionKey("app", "u", "s")).blockingGet()
+    val queue = LiveRequestQueue()
+
+    val events = javaRunner.runLive(session, queue, JavaRunConfig.builder().build()).test()
+    try {
+      queue.content(userText("hi"))
+      awaitTrue("the echo should arrive") { events.values().size >= 2 }
+    } finally {
+      queue.close()
+    }
+
+    events.awaitDone(10, TimeUnit.SECONDS).assertComplete().assertNoErrors()
+    assertThat(model.connections.single().sent)
+      .containsExactly(ContentCodec.fromJava(userText("hi")))
+    // The turn lands on the stored copy, not on the caller's object.
+    val stored =
+      javaRunner.sessionService().getSession("app", "u", "s", Optional.empty()).blockingGet()
+    assertThat(assertNotNull(stored).immutableEvents()).isNotEmpty()
+    assertThat(session.immutableEvents()).isEmpty()
   }
 
   @Test
@@ -2517,7 +2688,6 @@ class KtRunnerInteropTest {
   fun runConfigFromJavaLive_settingsTheEngineCannotHonor_failNamingThem() {
     val java =
       JavaRunConfig.builder()
-        .toolExecutionMode(JavaRunConfig.ToolExecutionMode.SEQUENTIAL)
         .avatarConfig(GenaiAvatarConfig.builder().avatarName("a").build())
         .groupFunctionResponsesInHistoryOverride(Optional.of(true))
         .dollarEscapedPlaceholders(true)
@@ -2537,8 +2707,8 @@ class KtRunnerInteropTest {
     val failure = assertFailsWith<IllegalArgumentException> { RunConfigCodec.fromJavaLive(java) }
 
     assertEquals(
-      "RunConfig settings not supported by the ADK Kotlin engine: [toolExecutionMode, " +
-        "avatarConfig, groupFunctionResponsesInHistoryOverride, dollarEscapedPlaceholders, " +
+      "RunConfig settings not supported by the ADK Kotlin engine: " +
+        "[avatarConfig, groupFunctionResponsesInHistoryOverride, dollarEscapedPlaceholders, " +
         "outputAudioTranscription.languageAuto, outputAudioTranscription.languageHints, " +
         "outputAudioTranscription.adaptationPhrases, outputAudioTranscription.mode, " +
         "inputAudioTranscription.adaptationPhrases]",
@@ -2574,6 +2744,31 @@ class KtRunnerInteropTest {
 
     assertEquals(7, kt.maxLlmCalls)
     assertEquals<Map<String, Any?>?>(mapOf("k" to "v"), kt.customMetadata)
+  }
+
+  @Test
+  fun runConfigFromJavaLive_toolExecutionMode_maps() {
+    fun fromJavaLive(mode: JavaRunConfig.ToolExecutionMode) =
+      RunConfigCodec.fromJavaLive(JavaRunConfig.builder().toolExecutionMode(mode).build())
+        .toolExecutionMode
+
+    assertEquals(
+      KtToolExecutionMode.PARALLEL,
+      fromJavaLive(JavaRunConfig.ToolExecutionMode.NONE),
+      "NONE should default to PARALLEL",
+    )
+    assertEquals(
+      KtToolExecutionMode.PARALLEL,
+      fromJavaLive(JavaRunConfig.ToolExecutionMode.PARALLEL),
+    )
+    assertEquals(
+      KtToolExecutionMode.PARALLEL,
+      fromJavaLive(JavaRunConfig.ToolExecutionMode.PARALLEL_SUBSCRIBE),
+    )
+    assertEquals(
+      KtToolExecutionMode.SEQUENTIAL,
+      fromJavaLive(JavaRunConfig.ToolExecutionMode.SEQUENTIAL),
+    )
   }
 
   @Test
@@ -2743,6 +2938,144 @@ class KtRunnerInteropTest {
   @Test
   fun audioTranscriptionConfigToKt_everyFieldSet_convertsEveryField() {
     assertThat(genaiTranscriptionConfig().toKt()).isEqualTo(ktTranscriptionConfig())
+  }
+
+  @Test
+  fun asKtTool_streamingJavaTool_returnsItsItemsAsAFlow(): Unit = runBlocking {
+    // Returned in any mode: the engine owns the Flow, and a live run streams it to the model.
+    val tool =
+      JavaAdkToKt.asKtTool(JavaFunctionTool.create(StreamingJavaTools::class.java, "countUp"))
+
+    val result = tool.run(KtToolContext(ktInvocationContext()), emptyMap())
+
+    assertEquals(listOf("1", "2"), assertIs<Flow<*>>(result).toList())
+  }
+
+  @Test
+  fun asKtTool_nonStreamingJavaTool_runsInALiveRun(): Unit = runBlocking {
+    // Only a Flowable return streams; a queue parameter alone doesn't.
+    val tool =
+      JavaAdkToKt.asKtTool(JavaFunctionTool.create(StreamingJavaTools::class.java, "listen"))
+    val live = ktInvocationContext(KtRunConfig(streamingMode = KtStreamingMode.BIDI))
+
+    val result = tool.run(KtToolContext(live), emptyMap())
+
+    assertEquals(mapOf("result" to "heard"), result)
+  }
+
+  @Test
+  fun asKtTool_streamingJavaTool_carriesTheActionsItsBodySets(): Unit = runBlocking {
+    val tool =
+      JavaAdkToKt.asKtTool(
+        JavaFunctionTool.create(StreamingJavaTools::class.java, "countUpQuietly")
+      )
+    val context = KtToolContext(ktInvocationContext())
+
+    val result = tool.run(context, emptyMap())
+
+    assertEquals(listOf("1"), assertIs<Flow<*>>(result).toList())
+    assertTrue(context.actions.skipSummarization)
+  }
+
+  @Test
+  fun asKtTool_streamingJavaToolWithAQueueParameter_getsNoQueue(): Unit = runBlocking {
+    val tool =
+      JavaAdkToKt.asKtTool(JavaFunctionTool.create(StreamingJavaTools::class.java, "countHeard"))
+
+    val result = tool.run(KtToolContext(ktInvocationContext()), emptyMap())
+
+    assertEquals(listOf("no queue"), assertIs<Flow<*>>(result).toList())
+  }
+
+  @Test
+  fun asKtTool_streamingJavaToolThatThrows_failsWithItsOwnException(): Unit = runBlocking {
+    val tool =
+      JavaAdkToKt.asKtTool(JavaFunctionTool.create(StreamingJavaTools::class.java, "failToStart"))
+
+    assertFailsWith<IllegalStateException> {
+      tool.run(KtToolContext(ktInvocationContext()), emptyMap())
+    }
+  }
+
+  @Test
+  fun asKtTool_streamingJavaTool_runsAndEmitsOnTheDispatcher(): Unit = runBlocking {
+    val executor = Executors.newSingleThreadExecutor { Thread(it, "tool-dispatcher") }
+    try {
+      val tool =
+        JavaAdkToKt.asKtTool(
+          JavaFunctionTool.create(StreamingJavaTools::class.java, "threadNames"),
+          executor.asCoroutineDispatcher(),
+        )
+
+      val result = tool.run(KtToolContext(ktInvocationContext()), emptyMap())
+
+      // Coroutine debug mode adds " @coroutine#n" to thread names.
+      val threads = assertIs<Flow<*>>(result).toList().map { "$it".substringBefore(" @") }
+      assertEquals(listOf("tool-dispatcher", "tool-dispatcher"), threads)
+    } finally {
+      executor.shutdown()
+    }
+  }
+
+  @Test
+  fun asJavaRunner_runLive_streamingJavaTool_streamsItsItemsToTheModel() {
+    val model = ToolCallLiveModel("countUp")
+    val countUp =
+      JavaAdkToKt.asKtTool(JavaFunctionTool.create(StreamingJavaTools::class.java, "countUp"))
+    val queue = LiveRequestQueue()
+    val events =
+      KotlinAdkToJava.asJavaRunner(
+          KtInMemoryRunner(
+            agent = KtLlmAgent(name = "a", model = model, tools = listOf(countUp)),
+            appName = "app",
+          )
+        )
+        .runLive("u", "s", queue, autoCreateSessionConfig())
+        .test()
+
+    try {
+      awaitTrue("both items should reach the model") {
+        model.results().containsAll(listOf("1", "2"))
+      }
+    } finally {
+      queue.close()
+    }
+
+    events.awaitDone(10, TimeUnit.SECONDS).assertComplete().assertNoErrors()
+  }
+
+  @Test
+  fun ktRunner_runLive_streamingJavaToolInStreamingModeNone_streamsItsItems() {
+    // A native live run keeps the caller's RunConfig, NONE by default; the engine still streams.
+    val model = ToolCallLiveModel("countUp")
+    val countUp =
+      JavaAdkToKt.asKtTool(JavaFunctionTool.create(StreamingJavaTools::class.java, "countUp"))
+    val runner =
+      KtInMemoryRunner(
+        agent = KtLlmAgent(name = "a", model = model, tools = listOf(countUp)),
+        appName = "app",
+      )
+    val queue = KtLiveRequestQueue()
+    val failure = AtomicReference<Throwable?>()
+    val run = thread {
+      try {
+        runBlocking { runner.runLive("u", "s", queue, KtRunConfig()).toList() }
+      } catch (e: Throwable) {
+        failure.set(e)
+      }
+    }
+
+    try {
+      awaitTrue("both items should reach the model") {
+        model.results().containsAll(listOf("1", "2"))
+      }
+    } finally {
+      queue.close()
+    }
+
+    run.join(TimeUnit.SECONDS.toMillis(10))
+    assertFalse(run.isAlive, "the run should end once its queue closes")
+    assertNull(failure.get())
   }
 
   @Test
@@ -6621,7 +6954,6 @@ class KtRunnerInteropTest {
   fun runConfigFromJava_settingsNoRunCanHonor_failNamingThem() {
     val java =
       JavaRunConfig.builder()
-        .toolExecutionMode(JavaRunConfig.ToolExecutionMode.SEQUENTIAL)
         .avatarConfig(GenaiAvatarConfig.builder().avatarName("a").build())
         .groupFunctionResponsesInHistoryOverride(Optional.of(true))
         .dollarEscapedPlaceholders(true)
@@ -6630,8 +6962,8 @@ class KtRunnerInteropTest {
     val failure = assertFailsWith<IllegalArgumentException> { RunConfigCodec.fromJava(java) }
 
     assertEquals(
-      "RunConfig settings not supported by the ADK Kotlin engine: [toolExecutionMode, " +
-        "avatarConfig, groupFunctionResponsesInHistoryOverride, dollarEscapedPlaceholders]",
+      "RunConfig settings not supported by the ADK Kotlin engine: " +
+        "[avatarConfig, groupFunctionResponsesInHistoryOverride, dollarEscapedPlaceholders]",
       failure.message,
     )
   }
@@ -6688,6 +7020,313 @@ class KtRunnerInteropTest {
     assertEquals<Map<String, Any?>?>(mapOf("k" to "v"), kt.customMetadata)
   }
 
+  @Test
+  fun runConfigFromJava_toolExecutionMode_maps() {
+    fun fromJava(mode: JavaRunConfig.ToolExecutionMode) =
+      RunConfigCodec.fromJava(JavaRunConfig.builder().toolExecutionMode(mode).build())
+        .toolExecutionMode
+
+    assertEquals(
+      KtToolExecutionMode.PARALLEL,
+      fromJava(JavaRunConfig.ToolExecutionMode.NONE),
+      "NONE should default to PARALLEL",
+    )
+    assertEquals(KtToolExecutionMode.PARALLEL, fromJava(JavaRunConfig.ToolExecutionMode.PARALLEL))
+    assertEquals(
+      KtToolExecutionMode.PARALLEL,
+      fromJava(JavaRunConfig.ToolExecutionMode.PARALLEL_SUBSCRIBE),
+    )
+    assertEquals(
+      KtToolExecutionMode.SEQUENTIAL,
+      fromJava(JavaRunConfig.ToolExecutionMode.SEQUENTIAL),
+    )
+  }
+
+  @Test
+  fun runConfigToJava_toolExecutionMode_maps() {
+    fun toJava(mode: KtToolExecutionMode) =
+      RunConfigCodec.toJava(KtRunConfig(toolExecutionMode = mode)).toolExecutionMode()
+
+    assertEquals(JavaRunConfig.ToolExecutionMode.PARALLEL, toJava(KtToolExecutionMode.PARALLEL))
+    assertEquals(JavaRunConfig.ToolExecutionMode.SEQUENTIAL, toJava(KtToolExecutionMode.SEQUENTIAL))
+  }
+
+  @Test
+  fun toJavaLive_foldsTheAgentConfigIntoTheLiveConfig() {
+    // A Java model reads only the live config, so the agent's settings are folded into it.
+    val both =
+      LlmRequestCodec.toJavaLive(
+          KtLlmRequest(config = foldAgentConfig(), liveConnectConfig = foldLiveConfig())
+        )
+        .liveConnectConfig()
+    val agentOnly =
+      LlmRequestCodec.toJavaLive(KtLlmRequest(config = foldAgentConfig())).liveConnectConfig()
+
+    assertEquals(
+      mapOf(
+        "instruction" to "agent",
+        "tool" to "agent",
+        "thinkingBudget" to 16,
+        "safety" to GenaiHarmCategory.Known.HARM_CATEGORY_HATE_SPEECH,
+      ),
+      both.foldedFields(),
+    )
+    assertEquals(
+      mapOf(
+        "instruction" to "agent",
+        "tool" to "agent",
+        "thinkingBudget" to 16,
+        "safety" to GenaiHarmCategory.Known.HARM_CATEGORY_HARASSMENT,
+      ),
+      agentOnly.foldedFields(),
+    )
+    assertEquals(Optional.of("system"), agentOnly.systemInstruction().get().role())
+    // A live-only setting passes through untouched.
+    assertEquals(
+      listOf(GenaiModality.Known.TEXT),
+      both.responseModalities().get().map { it.knownEnum() },
+    )
+  }
+
+  @Test
+  fun functionDeclarationCodec_toJava_carriesBehavior() {
+    // A live run declares a streaming tool non-blocking; the Java model must not see it as
+    // blocking.
+    val java =
+      FunctionDeclarationCodec.toJava(
+        KtFunctionDeclaration("f", "d", behavior = KtBehavior.NON_BLOCKING)
+      )
+
+    assertEquals(GenaiBehavior.Known.NON_BLOCKING, java.behavior().getOrNull()?.knownEnum())
+  }
+
+  @Test
+  fun toJavaLive_withoutAModality_asksTheJavaModelForAudio() {
+    // Kotlin's live config means audio when it sets no modality; Java's would open as text.
+    fun sentModalities(config: KtLiveConnectConfig) =
+      LlmRequestCodec.toJavaLive(KtLlmRequest(liveConnectConfig = config))
+        .liveConnectConfig()
+        .responseModalities()
+        .getOrNull()
+        .orEmpty()
+        .map { it.knownEnum() }
+
+    assertEquals(listOf(GenaiModality.Known.AUDIO), sentModalities(KtLiveConnectConfig()))
+    assertEquals(
+      listOf(GenaiModality.Known.AUDIO),
+      sentModalities(KtLiveConnectConfig(responseModalities = emptyList())),
+    )
+    assertEquals(
+      listOf(GenaiModality.Known.TEXT),
+      sentModalities(KtLiveConnectConfig(responseModalities = listOf(KtModality.TEXT))),
+    )
+  }
+
+  @Test
+  fun toJavaLive_withoutAgentInstructionOrTools_dropsTheLiveConfigsOwn() {
+    // The agent's instruction and tools replace the live config's, even when unset.
+    val liveInstruction = KtContent(role = "system", parts = listOf(KtPart(text = "from live")))
+    val liveTools = listOf(KtTool(functionDeclarations = listOf(KtFunctionDeclaration("f", "d"))))
+
+    val config =
+      LlmRequestCodec.toJavaLive(
+          KtLlmRequest(
+            liveConnectConfig =
+              KtLiveConnectConfig(
+                systemInstruction = liveInstruction,
+                tools = liveTools,
+                thinkingConfig = KtThinkingConfig(thinkingBudget = 26),
+              )
+          )
+        )
+        .liveConnectConfig()
+
+    assertFalse(config.systemInstruction().isPresent, "no instruction should be sent")
+    assertTrue(config.tools().getOrNull().isNullOrEmpty(), "the live config's tools stay out")
+    // Thinking is not replaced: the live config's own stays when the agent sets none.
+    assertEquals(26, config.thinkingConfig().get().thinkingBudget().get())
+  }
+
+  @Test
+  fun liveConnectConfigCodec_carriesEveryKotlinField() {
+    val avatarImage = "png".encodeToByteArray()
+    val tools = listOf(KtTool(functionDeclarations = listOf(KtFunctionDeclaration("f", "d"))))
+    val thinking = KtThinkingConfig(includeThoughts = true, thinkingBudget = 64)
+    val safety =
+      listOf(
+        KtSafetySetting(
+          category = KtHarmCategory.HARM_CATEGORY_HARASSMENT,
+          threshold = KtHarmBlockThreshold.BLOCK_ONLY_HIGH,
+        )
+      )
+    val kt =
+      KtLiveConnectConfig(
+        responseModalities = listOf(KtModality.TEXT),
+        temperature = 0.3f,
+        topP = 0.9f,
+        topK = 7,
+        maxOutputTokens = 256,
+        mediaResolution = KtMediaResolution.MEDIA_RESOLUTION_LOW,
+        seed = 11,
+        speechConfig = ktSpeechConfig(),
+        thinkingConfig = thinking,
+        enableAffectiveDialog = true,
+        systemInstruction = KtContent(role = "system", parts = listOf(KtPart(text = "be brief"))),
+        tools = tools,
+        sessionResumption = KtSessionResumptionConfig(handle = "h", transparent = true),
+        inputAudioTranscription = ktTranscriptionConfig(),
+        outputAudioTranscription = KtAudioTranscriptionConfig(languageCodes = listOf("en-US")),
+        realtimeInputConfig =
+          KtRealtimeInputConfig(
+            automaticActivityDetection =
+              KtAutomaticActivityDetection(
+                disabled = true,
+                startOfSpeechSensitivity = KtStartSensitivity.START_SENSITIVITY_LOW,
+                endOfSpeechSensitivity = KtEndSensitivity.END_SENSITIVITY_HIGH,
+                prefixPaddingMs = 20,
+                silenceDurationMs = 500,
+              ),
+            activityHandling = KtActivityHandling.NO_INTERRUPTION,
+            turnCoverage = KtTurnCoverage.TURN_INCLUDES_ALL_INPUT,
+          ),
+        contextWindowCompression =
+          KtContextWindowCompressionConfig(
+            triggerTokens = 1000L,
+            slidingWindow = KtSlidingWindow(targetTokens = 500L),
+          ),
+        proactivity = KtProactivityConfig(proactiveAudio = true),
+        safetySettings = safety,
+        explicitVadSignal = true,
+        translationConfig =
+          KtTranslationConfig(targetLanguageCode = "es", echoTargetLanguage = true),
+        avatarConfig =
+          KtAvatarConfig(
+            avatarName = "a",
+            customizedAvatar =
+              KtCustomizedAvatar(imageMimeType = "image/png", imageData = avatarImage),
+            audioBitrateBps = 16000,
+            videoBitrateBps = 500000,
+          ),
+      )
+    // Every Kotlin field is set, and each must reach the Java config under its own name.
+    assertEquals(
+      emptyList(),
+      unsetFieldsOf(kt),
+      "set every Kotlin field so the codec is held to carrying it",
+    )
+    val java = LiveConnectConfigCodec.toJava(kt)
+    val json = java.toJson()
+    val names =
+      KtLiveConnectConfig::class
+        .java
+        .declaredFields
+        .filterNot { Modifier.isStatic(it.modifiers) }
+        .map { it.name }
+    assertEquals(emptyList(), names.filterNot { "\"$it\"" in json }, "dropped")
+    val expected =
+      GenaiLiveConnectConfig.builder()
+        .responseModalities(listOf(GenaiModality(GenaiModality.Known.TEXT)))
+        .temperature(0.3f)
+        .topP(0.9f)
+        .topK(7f)
+        .maxOutputTokens(256)
+        .mediaResolution(GenaiMediaResolution(GenaiMediaResolution.Known.MEDIA_RESOLUTION_LOW))
+        .seed(11)
+        .speechConfig(genaiSpeechConfig())
+        .thinkingConfig(
+          GenaiThinkingConfig.builder().includeThoughts(true).thinkingBudget(64).build()
+        )
+        .enableAffectiveDialog(true)
+        .systemInstruction(
+          GenaiContent.builder().role("system").parts(GenaiPart.fromText("be brief")).build()
+        )
+        .tools(
+          listOf(
+            GenaiTool.builder()
+              .functionDeclarations(
+                listOf(GenaiFunctionDeclaration.builder().name("f").description("d").build())
+              )
+              .build()
+          )
+        )
+        .sessionResumption(
+          GenaiSessionResumptionConfig.builder().handle("h").transparent(true).build()
+        )
+        .inputAudioTranscription(genaiTranscriptionConfig())
+        .outputAudioTranscription(
+          GenaiAudioTranscriptionConfig.builder().languageCodes(listOf("en-US")).build()
+        )
+        .realtimeInputConfig(
+          GenaiRealtimeInputConfig.builder()
+            .automaticActivityDetection(
+              GenaiAutomaticActivityDetection.builder()
+                .disabled(true)
+                .startOfSpeechSensitivity(
+                  GenaiStartSensitivity(GenaiStartSensitivity.Known.START_SENSITIVITY_LOW)
+                )
+                .endOfSpeechSensitivity(
+                  GenaiEndSensitivity(GenaiEndSensitivity.Known.END_SENSITIVITY_HIGH)
+                )
+                .prefixPaddingMs(20)
+                .silenceDurationMs(500)
+                .build()
+            )
+            .activityHandling(GenaiActivityHandling(GenaiActivityHandling.Known.NO_INTERRUPTION))
+            .turnCoverage(GenaiTurnCoverage(GenaiTurnCoverage.Known.TURN_INCLUDES_ALL_INPUT))
+            .build()
+        )
+        .contextWindowCompression(
+          GenaiContextWindowCompressionConfig.builder()
+            .triggerTokens(1000L)
+            .slidingWindow(GenaiSlidingWindow.builder().targetTokens(500L).build())
+            .build()
+        )
+        .proactivity(GenaiProactivityConfig.builder().proactiveAudio(true).build())
+        .safetySettings(
+          listOf(
+            GenaiSafetySetting.builder()
+              .category(GenaiHarmCategory(GenaiHarmCategory.Known.HARM_CATEGORY_HARASSMENT))
+              .threshold(GenaiHarmBlockThreshold(GenaiHarmBlockThreshold.Known.BLOCK_ONLY_HIGH))
+              .build()
+          )
+        )
+        .explicitVadSignal(true)
+        .translationConfig(
+          GenaiTranslationConfig.builder().targetLanguageCode("es").echoTargetLanguage(true).build()
+        )
+        .avatarConfig(
+          GenaiAvatarConfig.builder()
+            .avatarName("a")
+            .customizedAvatar(
+              GenaiCustomizedAvatar.builder()
+                .imageMimeType("image/png")
+                .imageData(avatarImage)
+                .build()
+            )
+            .audioBitrateBps(16000)
+            .videoBitrateBps(500000)
+            .build()
+        )
+        .build()
+
+    assertEquals(expected.toJson(), java.toJson())
+  }
+
+  @Test
+  fun liveConnectConfigCodec_sendsAnEmptyTranscriptionAndOmitsANullOne() {
+    val java =
+      LiveConnectConfigCodec.toJava(
+        KtLiveConnectConfig(
+          inputAudioTranscription = KtAudioTranscriptionConfig(),
+          outputAudioTranscription = null,
+        )
+      )
+
+    // An empty config turns transcription on; a null one leaves it off.
+    assertTrue(java.inputAudioTranscription().isPresent, "an empty config should be sent")
+    assertFalse(java.outputAudioTranscription().isPresent, "a null config should be omitted")
+  }
+
   /**
    * A local live model: each user content gets an echoed reply with its output transcription, then
    * a turnComplete. It records its connect requests, what each connection was sent, from which
@@ -6717,6 +7356,7 @@ class KtRunnerInteropTest {
     private val receiveFailure: Throwable?,
   ) : KtLiveConnection {
     val sent = CopyOnWriteArrayList<Any>()
+    val partials = CopyOnWriteArrayList<Boolean>()
     val sendThreads = CopyOnWriteArrayList<String>()
     @Volatile
     var closed = false
@@ -6728,6 +7368,7 @@ class KtRunnerInteropTest {
 
     override suspend fun sendContent(content: KtContent, partial: Boolean) {
       sent += content
+      partials += partial
       sendThreads += Thread.currentThread().name
       val text = "echo: " + content.parts.mapNotNull { it.text }.joinToString("")
       replies.send(
@@ -6757,6 +7398,80 @@ class KtRunnerInteropTest {
       closed = true
       replies.close()
     }
+  }
+
+  /** Static methods FunctionTool can wrap: those returning a Flowable stream; [listen] doesn't. */
+  object StreamingJavaTools {
+    @JvmStatic fun countUp(): Flowable<String> = Flowable.just("1", "2")
+
+    @JvmStatic
+    fun countUpQuietly(
+      @Schema(name = "toolContext") toolContext: JavaToolContext
+    ): Flowable<String> {
+      toolContext.actions().setSkipSummarization(true)
+      return Flowable.just("1")
+    }
+
+    @JvmStatic
+    fun countHeard(@Schema(name = "inputStream") inputStream: LiveRequestQueue?): Flowable<String> =
+      Flowable.just(if (inputStream == null) "no queue" else "queue")
+
+    @JvmStatic fun failToStart(): Flowable<String> = throw IllegalStateException("cannot start")
+
+    /** Emits the thread that called it, then the thread that emits. */
+    @JvmStatic
+    fun threadNames(): Flowable<String> {
+      val caller = Thread.currentThread().name
+      return Flowable.fromCallable { Thread.currentThread().name }.startWithItem(caller)
+    }
+
+    @JvmStatic
+    fun listen(@Schema(name = "inputStream") inputStream: LiveRequestQueue?): String = "heard"
+  }
+
+  /** A live model that calls [toolName] once, then records every function response it is sent. */
+  private class ToolCallLiveModel(private val toolName: String) : KtModel {
+    override val name = "tool-call-live-model"
+    private val responses = CopyOnWriteArrayList<KtFunctionResponse>()
+
+    /** The `result` value of each function response so far. */
+    fun results(): List<Any?> = responses.mapNotNull { it.response?.get("result") }
+
+    override fun generateContent(request: KtLlmRequest, stream: Boolean): Flow<KtLlmResponse> =
+      throw UnsupportedOperationException("ToolCallLiveModel answers live connections only")
+
+    override suspend fun connect(request: KtLlmRequest): KtLiveConnection =
+      object : KtLiveConnection {
+        private val turns = AtomicInteger()
+        private val untilClosed = Channel<KtLlmResponse>()
+
+        override suspend fun sendHistory(history: List<KtContent>) {}
+
+        override suspend fun sendContent(content: KtContent, partial: Boolean) {
+          responses += content.parts.mapNotNull { it.functionResponse }
+        }
+
+        override suspend fun sendRealtime(input: KtRealtimeInput) {}
+
+        override fun receive(): Flow<KtLlmResponse> = flow {
+          // The first turn asks for the tool; a later one waits for the session to close.
+          if (turns.getAndIncrement() == 0) {
+            val call = KtFunctionCall(name = toolName, id = "call-1")
+            emit(
+              KtLlmResponse(
+                content = KtContent(role = "model", parts = listOf(KtPart(functionCall = call)))
+              )
+            )
+            emit(KtLlmResponse(turnComplete = true))
+          } else {
+            for (reply in untilClosed) emit(reply)
+          }
+        }
+
+        override suspend fun closeSession() {
+          untilClosed.close()
+        }
+      }
   }
 
   private companion object {
@@ -6803,11 +7518,12 @@ class KtRunnerInteropTest {
         .build()
 
     /** A Kotlin invocation context on a fresh session, for driving a plugin adapter directly. */
-    fun ktInvocationContext() =
+    fun ktInvocationContext(runConfig: KtRunConfig? = null) =
       KtInvocationContext(
         session = KtSession(KtSessionKey("app", "u", "s")),
         agent =
           KtLlmAgent(name = "a", model = JavaAdkToKt.asKtModel(SequentialJavaModel(emptyList()))),
+        runConfig = runConfig,
       )
 
     /** A Kotlin callback context over [ktInvocationContext]. */
@@ -6839,11 +7555,53 @@ class KtRunnerInteropTest {
       }
     }
 
+    /** An agent config setting every field the live fold reads, each to its own value. */
+    fun foldAgentConfig() =
+      KtConfig(
+        systemInstruction = KtContent.fromText("user", "agent"),
+        tools = listOf(KtTool(functionDeclarations = listOf(KtFunctionDeclaration("agent", "d")))),
+        thinkingConfig = KtThinkingConfig(thinkingBudget = 16),
+        safetySettings =
+          listOf(
+            KtSafetySetting(
+              category = KtHarmCategory.HARM_CATEGORY_HARASSMENT,
+              threshold = KtHarmBlockThreshold.BLOCK_ONLY_HIGH,
+            )
+          ),
+      )
+
+    /** A live config setting the same fields as [foldAgentConfig], each to another value. */
+    fun foldLiveConfig() =
+      KtLiveConnectConfig(
+        responseModalities = listOf(KtModality.TEXT),
+        systemInstruction = KtContent(role = "system", parts = listOf(KtPart(text = "live"))),
+        tools = listOf(KtTool(functionDeclarations = listOf(KtFunctionDeclaration("live", "d")))),
+        thinkingConfig = KtThinkingConfig(thinkingBudget = 26),
+        safetySettings =
+          listOf(
+            KtSafetySetting(
+              category = KtHarmCategory.HARM_CATEGORY_HATE_SPEECH,
+              threshold = KtHarmBlockThreshold.BLOCK_ONLY_HIGH,
+            )
+          ),
+      )
+
+    /** The value of each field the live fold decides, as the Java model receives it. */
+    fun GenaiLiveConnectConfig.foldedFields(): Map<String, Any> =
+      mapOf(
+        "instruction" to systemInstruction().get().parts().get().single().text().get(),
+        "tool" to tools().get().single().functionDeclarations().get().single().name().get(),
+        "thinkingBudget" to thinkingConfig().get().thinkingBudget().get(),
+        "safety" to safetySettings().get().single().category().get().knownEnum(),
+      )
+
     fun userText(text: String): GenaiContent =
       GenaiContent.builder().role("user").parts(GenaiPart.builder().text(text).build()).build()
 
     fun blob(mimeType: String): GenaiBlob =
       GenaiBlob.builder().mimeType(mimeType).data(byteArrayOf(1, 2)).build()
+
+    fun blobKt(mimeType: String) = KtBlob(mimeType = mimeType, data = byteArrayOf(1, 2))
 
     /** A speech setting with every field set, including a replicated voice and two speakers. */
     fun ktSpeechConfig() =

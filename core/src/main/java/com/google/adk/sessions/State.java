@@ -17,6 +17,8 @@
 package com.google.adk.sessions;
 
 import com.fasterxml.jackson.annotation.JsonValue;
+import com.google.adk.annotations.Experimental;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -25,9 +27,17 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
-/** A {@link State} object that also keeps track of the changes to the state. */
+/**
+ * Session state that also records each write made through {@link #put(String, Object)}, {@link
+ * #remove(Object)} and the other write methods in a delta. Writes through the {@link #entrySet()},
+ * {@link #keySet()} and {@link #values()} views and {@link #clear()} skip the delta, so no event
+ * carries them; in the {@link com.google.adk.agents.Context#state()} of a workflow node, and in a
+ * tool context under a state schema, they throw {@link UnsupportedOperationException}.
+ */
 @SuppressWarnings("ShouldNotSubclass")
 public final class State implements ConcurrentMap<String, Object> {
 
@@ -40,15 +50,34 @@ public final class State implements ConcurrentMap<String, Object> {
 
   private final ConcurrentMap<String, Object> state;
   private final ConcurrentMap<String, Object> delta;
+  private final boolean delegatesCompute;
 
   public State(Map<String, Object> state) {
     this(state, null);
   }
 
   public State(Map<String, Object> state, @Nullable Map<String, Object> delta) {
+    this(state, delta, /* delegatesCompute= */ false);
+  }
+
+  private State(
+      Map<String, Object> state, @Nullable Map<String, Object> delta, boolean delegatesCompute) {
     Objects.requireNonNull(state, "state is null");
     this.state = toConcurrentMap(state);
     this.delta = delta == null ? new ConcurrentHashMap<>() : toConcurrentMap(delta);
+    this.delegatesCompute = delegatesCompute;
+  }
+
+  /**
+   * Returns a state whose {@code compute*} and {@code merge} methods call {@code state}'s own, so
+   * they return what {@code state} stores. {@code state} must record those writes in {@code delta}
+   * itself, which this state shares; the other write methods behave as in {@link #State(Map, Map)}.
+   */
+  @Experimental
+  public static State delegatingCompute(
+      ConcurrentMap<String, Object> state, ConcurrentMap<String, Object> delta) {
+    Objects.requireNonNull(delta, "delta is null");
+    return new State(state, delta, /* delegatesCompute= */ true);
   }
 
   /**
@@ -67,6 +96,12 @@ public final class State implements ConcurrentMap<String, Object> {
     return concurrentMap;
   }
 
+  /**
+   * Clears the backing map without recording removals in the delta.
+   *
+   * @throws UnsupportedOperationException if this state belongs to a workflow node's context, or to
+   *     a tool context under a state schema
+   */
   @Override
   public void clear() {
     state.clear();
@@ -82,6 +117,10 @@ public final class State implements ConcurrentMap<String, Object> {
     return state.containsValue(value);
   }
 
+  /**
+   * Returns the entries view; read-only in a workflow node or a tool context under a state schema,
+   * and writes elsewhere skip the delta.
+   */
   @Override
   public Set<Entry<String, Object>> entrySet() {
     return state.entrySet();
@@ -95,7 +134,8 @@ public final class State implements ConcurrentMap<String, Object> {
     if (!(o instanceof State other)) {
       return false;
     }
-    return state.equals(other.state);
+    // Compares entries, matching hashCode(): the backing map may be a State or a wrapper.
+    return state.entrySet().equals(other.state.entrySet());
   }
 
   @Override
@@ -105,7 +145,7 @@ public final class State implements ConcurrentMap<String, Object> {
 
   @Override
   public int hashCode() {
-    return state.hashCode();
+    return state.entrySet().hashCode();
   }
 
   @Override
@@ -113,6 +153,10 @@ public final class State implements ConcurrentMap<String, Object> {
     return state.isEmpty();
   }
 
+  /**
+   * Returns the key set view; read-only in a workflow node or a tool context under a state schema,
+   * and writes elsewhere skip the delta.
+   */
   @Override
   public Set<String> keySet() {
     return state.keySet();
@@ -175,11 +219,56 @@ public final class State implements ConcurrentMap<String, Object> {
     return oldValue;
   }
 
+  @CanIgnoreReturnValue
+  @Override
+  public @Nullable Object compute(
+      String key,
+      BiFunction<? super String, ? super @Nullable Object, ? extends @Nullable Object>
+          remappingFunction) {
+    return delegatesCompute
+        ? state.compute(key, remappingFunction)
+        : ConcurrentMap.super.compute(key, remappingFunction);
+  }
+
+  @CanIgnoreReturnValue
+  @Override
+  public @Nullable Object computeIfAbsent(
+      String key, Function<? super String, ? extends @Nullable Object> mappingFunction) {
+    return delegatesCompute
+        ? state.computeIfAbsent(key, mappingFunction)
+        : ConcurrentMap.super.computeIfAbsent(key, mappingFunction);
+  }
+
+  @CanIgnoreReturnValue
+  @Override
+  public @Nullable Object computeIfPresent(
+      String key,
+      BiFunction<? super String, ? super Object, ? extends @Nullable Object> remappingFunction) {
+    return delegatesCompute
+        ? state.computeIfPresent(key, remappingFunction)
+        : ConcurrentMap.super.computeIfPresent(key, remappingFunction);
+  }
+
+  @CanIgnoreReturnValue
+  @Override
+  public @Nullable Object merge(
+      String key,
+      Object value,
+      BiFunction<? super Object, ? super Object, ? extends @Nullable Object> remappingFunction) {
+    return delegatesCompute
+        ? state.merge(key, value, remappingFunction)
+        : ConcurrentMap.super.merge(key, value, remappingFunction);
+  }
+
   @Override
   public int size() {
     return state.size();
   }
 
+  /**
+   * Returns the values view; read-only in a workflow node or a tool context under a state schema,
+   * and writes elsewhere skip the delta.
+   */
   @Override
   public Collection<Object> values() {
     return state.values();
