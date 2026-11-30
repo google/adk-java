@@ -536,6 +536,59 @@ public final class AgentExecutorTest {
   }
 
   @Test
+  public void execute_withOwnArtifactsPolicy_passesOnlyArtifactsOfTheCallersContext() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor =
+        executorWith(
+            AgentExecutorConfig.builder()
+                .fileUriPolicy(FileUriPolicy.allowOwnArtifacts("artifacts"))
+                .build());
+    String ownArtifact =
+        "gs://artifacts/" + APP_NAME + "/" + CONTEXT_USER_ID + "/" + CONTEXT_ID + "/report.pdf/0";
+
+    executor.execute(requestWithFileUri(ownArtifact, "task-own"), eventQueue);
+    Part ownPart = testAgent.lastInvocationContext.userContent().get().parts().get().get(1);
+    executor.execute(
+        requestWithFileUri(
+            "gs://artifacts/" + APP_NAME + "/A2A_USER_other/other/report.pdf/0", "task-other"),
+        eventQueue);
+    Part otherPart = testAgent.lastInvocationContext.userContent().get().parts().get().get(1);
+
+    assertThat(ownPart.fileData().get().fileUri()).hasValue(ownArtifact);
+    assertThat(otherPart.fileData()).isEmpty();
+  }
+
+  @Test
+  public void execute_withOwnArtifactsPolicy_rejectsContextIdWithSlash() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor withOwnArtifacts =
+        executorWith(
+            AgentExecutorConfig.builder()
+                .fileUriPolicy(FileUriPolicy.allowOwnArtifacts("artifacts"))
+                .build());
+    RequestContext slashed = requestWithFileUri("gs://artifacts/x/0", "task-slash");
+    when(slashed.getContextId()).thenReturn(CONTEXT_ID + "/user");
+
+    withOwnArtifacts.execute(slashed, eventQueue);
+
+    assertThat(enqueuedEvents).hasSize(1);
+    assertThat(enqueuedEvents.get(0)).isInstanceOf(InvalidParamsError.class);
+    assertThat(testAgent.lastInvocationContext).isNull();
+  }
+
+  @Test
+  public void execute_withoutOwnArtifactsPolicy_acceptsContextIdWithSlash() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor = executorWith(AgentExecutorConfig.builder().build());
+    RequestContext slashed = requestWithFileUri("gs://artifacts/x/0", "task-slash");
+    when(slashed.getContextId()).thenReturn(CONTEXT_ID + "/user");
+
+    executor.execute(slashed, eventQueue);
+
+    assertThat(testAgent.lastInvocationContext).isNotNull();
+  }
+
+  @Test
   public void execute_withPartConverter_usesConverter() {
     testAgent.setEventsToEmit(Flowable.empty());
     A2APartConverter dropFiles =

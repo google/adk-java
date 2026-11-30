@@ -65,18 +65,30 @@ public abstract class AgentExecutorConfig {
 
   /**
    * Converts each part of a caller's message, in place of {@link
-   * PartConverter#defaultConverter(FileUriPolicy)}. Exclusive with {@link #fileUriPolicy()}; a
-   * custom converter that wants a file URI policy delegates to {@code defaultConverter(policy)}.
+   * PartConverter#defaultConverter(FileUriPolicy)} with the policy bound to the caller's session
+   * through {@link FileUriPolicy#forSession}. Exclusive with {@link #fileUriPolicy()}; a custom
+   * converter that wants a file URI policy delegates to {@link
+   * PartConverter#defaultConverter(FileUriPolicy)}, which knows no session and so admits no {@link
+   * FileUriPolicy.Builder#allowOwnArtifacts(String) own artifacts}.
    */
   public abstract @Nullable A2APartConverter a2aPartConverter();
 
-  /** The converter {@link AgentExecutor} applies to each part of a caller's message. */
-  A2APartConverter effectivePartConverter() {
+  /** Whether the configured file URI policy admits a session's own artifacts. */
+  boolean allowsOwnArtifacts() {
+    return fileUriPolicy() != null && fileUriPolicy().allowsOwnArtifacts();
+  }
+
+  /**
+   * The converter {@link AgentExecutor} applies to each part of a caller's message, which arrives
+   * in the given ADK session.
+   */
+  A2APartConverter effectivePartConverter(String appName, String userId, String sessionId) {
     if (a2aPartConverter() != null) {
       return a2aPartConverter();
     }
-    return PartConverter.defaultConverter(
-        fileUriPolicy() != null ? fileUriPolicy() : FileUriPolicy.defaultPolicy());
+    FileUriPolicy policy =
+        fileUriPolicy() != null ? fileUriPolicy() : FileUriPolicy.defaultPolicy();
+    return PartConverter.defaultConverter(policy.forSession(appName, userId, sessionId));
   }
 
   public abstract Builder toBuilder();

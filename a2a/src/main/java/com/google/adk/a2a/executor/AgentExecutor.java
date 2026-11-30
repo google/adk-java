@@ -85,6 +85,7 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
   private final Map<String, Disposable> activeTasks = new ConcurrentHashMap<>();
   private final Runner.Builder runnerBuilder;
   private final AgentExecutorConfig agentExecutorConfig;
+  private final String appName;
 
   private AgentExecutor(
       App app,
@@ -109,8 +110,8 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
     if (app != null) {
       this.runnerBuilder.app(app);
     }
-    // Check that the runner is configured correctly and can be built.
-    var unused = runnerBuilder.build();
+    // Build once to validate the runner and read the resolved appName (which may come from App).
+    this.appName = runnerBuilder.build().appName();
   }
 
   /** Builder for {@link AgentExecutor}. */
@@ -199,22 +200,21 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
     if (message == null) {
       throw new IllegalArgumentException("Message cannot be null");
     }
-    // Convert before submitting the task, so a rejected request leaves no task behind; a rejected
-    // follow-up leaves an existing task as it was, for the caller to retry.
+    if (ctx.getContextId().contains("/") && agentExecutorConfig.allowsOwnArtifacts()) {
+      // A "/" in a session id would let one session's artifact path pass for another's.
+      rejectRequest(ctx, eventQueue, "Context ids must not contain '/'");
+      return;
+    }
+    // Convert before submitting the task, so a rejected request leaves no task behind.
     Content content;
     try {
       content =
-          PartConverter.messageToContent(message, agentExecutorConfig.effectivePartConverter());
+          PartConverter.messageToContent(
+              message,
+              agentExecutorConfig.effectivePartConverter(
+                  appName, getUserId(ctx), ctx.getContextId()));
     } catch (DisallowedFileUriException e) {
-      InvalidParamsError error = new InvalidParamsError(e.getMessage());
-      if (ctx.getTask() != null) {
-        // A follow-up shares the task's queue with any request still streaming it, and an
-        // enqueued error would end those streams too, so fail only this request.
-        throw error;
-      }
-      // Enqueued rather than thrown: a thrown error reaches streaming callers wrapped as an
-      // InternalError, while an enqueued one reaches both transports as invalid params.
-      eventQueue.enqueueEvent(error);
+      rejectRequest(ctx, eventQueue, e.getMessage());
       return;
     }
     // Submits a new task if there is no active task.
@@ -306,6 +306,17 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
     if (d != null) {
       d.dispose(); // Stops all streams in the CompositeDisposable
     }
+  }
+
+  /** Answers this request with invalid params, without starting or touching a task. */
+  private static void rejectRequest(RequestContext ctx, EventQueue eventQueue, String message) {
+    InvalidParamsError error = new InvalidParamsError(message);
+    if (ctx.getTask() != null) {
+      // A follow-up shares the task's queue; enqueueing would end other streams of the task.
+      throw error;
+    }
+    // Enqueued: thrown, it would reach streaming callers as InternalError.
+    eventQueue.enqueueEvent(error);
   }
 
   private String getUserId(RequestContext ctx) {

@@ -35,6 +35,7 @@ import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.Callbacks;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.events.Event;
+import com.google.adk.sessions.Session;
 import com.google.adk.utils.AgentEnums.AgentOrigin;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -91,7 +92,8 @@ public class RemoteA2AAgent extends BaseAgent {
   private final Client a2aClient;
   private String description;
   private final boolean streaming;
-  private final A2APartConverter partConverter;
+  private final @Nullable A2APartConverter a2aPartConverter;
+  private final FileUriPolicy fileUriPolicy;
 
   // Internal constructor used by builder
   private RemoteA2AAgent(Builder builder) {
@@ -129,13 +131,9 @@ public class RemoteA2AAgent extends BaseAgent {
         builder.fileUriPolicy == null || builder.a2aPartConverter == null,
         "Set fileUriPolicy or a2aPartConverter, not both; a custom converter can delegate to"
             + " PartConverter.defaultConverter(policy)");
-    this.partConverter =
-        builder.a2aPartConverter != null
-            ? builder.a2aPartConverter
-            : PartConverter.defaultConverter(
-                builder.fileUriPolicy != null
-                    ? builder.fileUriPolicy
-                    : FileUriPolicy.defaultPolicy());
+    this.a2aPartConverter = builder.a2aPartConverter;
+    this.fileUriPolicy =
+        builder.fileUriPolicy != null ? builder.fileUriPolicy : FileUriPolicy.defaultPolicy();
   }
 
   public static Builder builder() {
@@ -217,7 +215,8 @@ public class RemoteA2AAgent extends BaseAgent {
 
     /**
      * Converts each part the remote agent returns, in place of {@link
-     * PartConverter#defaultConverter(FileUriPolicy)}. A part it rejects with a {@link
+     * PartConverter#defaultConverter(FileUriPolicy)} with the policy bound to the invoking session
+     * through {@link FileUriPolicy#forSession}. A part it rejects with a {@link
      * DisallowedFileUriException} fails the invocation; one it fails to convert for any other
      * reason is skipped. Exclusive with {@link #fileUriPolicy(FileUriPolicy)}.
      */
@@ -317,13 +316,27 @@ public class RemoteA2AAgent extends BaseAgent {
                   requestJson,
                   name(),
                   /* subscribeThread= */ Thread.currentThread(),
-                  partConverter);
+                  partConverter(invocationContext));
           ImmutableList<BiConsumer<ClientEvent, AgentCard>> consumers =
               ImmutableList.of(handler::handleEvent);
           handler.dispatchSynchronously(
               () -> a2aClient.sendMessage(originalMessage, consumers, handler::handleError, null));
         },
         BackpressureStrategy.BUFFER);
+  }
+
+  /** The converter for the remote agent's replies, which arrive in the invoking session. */
+  private A2APartConverter partConverter(InvocationContext invocationContext) {
+    if (a2aPartConverter != null) {
+      return a2aPartConverter;
+    }
+    Session session = invocationContext.session();
+    // A session built by hand may lack an app or user; its replies then admit no own artifacts.
+    if (session.appName() == null || session.userId() == null) {
+      return PartConverter.defaultConverter(fileUriPolicy);
+    }
+    return PartConverter.defaultConverter(
+        fileUriPolicy.forSession(session.appName(), session.userId(), session.id()));
   }
 
   /** A {@link Runnable} that may throw, so the a2a client's checked exception can propagate. */

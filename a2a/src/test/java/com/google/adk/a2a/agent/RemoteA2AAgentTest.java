@@ -407,6 +407,64 @@ public final class RemoteA2AAgentTest {
   }
 
   @Test
+  public void runAsync_withOwnArtifactsPolicy_passesArtifactsOfTheInvokingSession() {
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .streaming(true)
+            .fileUriPolicy(FileUriPolicy.allowOwnArtifacts("artifacts"))
+            .build();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          createPartialFileEvent(
+              "gs://artifacts/demo/user/session-1/report.pdf/0", "application/pdf"),
+          agentCard);
+      consumer.accept(
+          createPartialFileEvent(
+              "gs://artifacts/demo/user/session-9/report.pdf/0", "application/pdf"),
+          agentCard);
+      consumer.accept(createFinalEvent("Done"), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(events.get(0).content().get().parts().get().get(0).fileData().get().fileUri())
+        .hasValue("gs://artifacts/demo/user/session-1/report.pdf/0");
+    assertThat(events.get(1).content().get().parts().get().get(0).fileData()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_withSessionLackingAppOrUser_admitsNoOwnArtifacts() {
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .streaming(true)
+            .fileUriPolicy(FileUriPolicy.allowOwnArtifacts("artifacts"))
+            .build();
+    ImmutableList<Session> sessions =
+        ImmutableList.of(
+            Session.builder("session-1").events(session.immutableEvents()).build(),
+            Session.builder("session-1").appName("demo").events(session.immutableEvents()).build(),
+            Session.builder("session-1").userId("user").events(session.immutableEvents()).build());
+
+    for (Session partialSession : sessions) {
+      mockStreamResponse(consumer -> {
+        consumer.accept(
+            createPartialFileEvent(
+                "gs://artifacts/demo/user/session-1/report.pdf/0", "application/pdf"),
+            agentCard);
+        consumer.accept(createFinalEvent("Done"), agentCard);
+      });
+
+      List<Event> events =
+          agent
+              .runAsync(invocationContext.toBuilder().session(partialSession).build())
+              .toList()
+              .blockingGet();
+
+      assertThat(events.get(0).content().get().parts().get().get(0).fileData()).isEmpty();
+    }
+  }
+
+  @Test
   public void runAsync_withRejectPolicy_failsInvocation() {
     for (boolean streaming : new boolean[] {true, false}) {
       RemoteA2AAgent agent =

@@ -268,7 +268,208 @@ public class FileUriPolicyTest {
     assertThat(policy.onDisallowed()).isEqualTo(DisallowedAction.REJECT);
   }
 
+  @Test
+  public void allowOwnArtifacts_admitsSessionAndUserScopedArtifacts() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/report.pdf/0"))).isTrue();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/user/user:notes/3")))
+        .isTrue();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/dir/my report.pdf/1")))
+        .isTrue();
+    assertThat(policy.isAllowed(sessionContext("GS://ARTIFACTS/app/u1/s1/report.pdf/0"))).isTrue();
+  }
+
+  @Test
+  public void allowOwnArtifacts_deniesArtifactsOfOtherSessions() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s2/report.pdf/0"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u2/s1/report.pdf/0"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u2/user/notes/0"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/other/u1/s1/report.pdf/0")))
+        .isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://elsewhere/app/u1/s1/report.pdf/0"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("https://artifacts/app/u1/s1/report.pdf/0")))
+        .isFalse();
+  }
+
+  @Test
+  public void allowOwnArtifacts_deniesPathsThatAreNotArtifactObjects() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/report.pdf"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/report.pdf/"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/../s2/a/0"))).isFalse();
+  }
+
+  @Test
+  public void allowOwnArtifacts_readsQuestionMarkAndHashAsPartOfTheObjectName() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/C# notes/0"))).isTrue();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1?/a/0"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1#/s1/a/0"))).isFalse();
+  }
+
+  @Test
+  public void allowOwnArtifacts_deniesWithoutSession() {
+    assertThat(
+            FileUriPolicy.allowOwnArtifacts("artifacts")
+                .isAllowed(context("gs://artifacts/app/u1/s1/report.pdf/0")))
+        .isFalse();
+  }
+
+  @Test
+  public void allowOwnArtifacts_comparesWholeSegments() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+    // An id containing "/" must not stretch over the next segment.
+    FileUriContext slashUser =
+        context("gs://artifacts/app/u1/s1/s1/a/0").withSession("app", "u1/s1", "s1");
+
+    assertThat(policy.isAllowed(slashUser)).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1x/s1/a/0"))).isFalse();
+  }
+
+  @Test
+  public void allowOwnArtifacts_deniesIdsThatArePercentEncoded() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+    // A fetcher may or may not decode "%40", so neither spelling can be trusted to name the object.
+    FileUriContext encodedForAtSign =
+        context("gs://artifacts/app/a%40x/s1/a/0").withSession("app", "a@x", "s1");
+    FileUriContext literalPercent =
+        context("gs://artifacts/app/a%40x/s1/a/0").withSession("app", "a%40x", "s1");
+    FileUriContext literalAtSign =
+        context("gs://artifacts/app/a@x/s1/a/0").withSession("app", "a@x", "s1");
+
+    FileUriContext encodedApp =
+        context("gs://artifacts/a%40x/u1/s1/a/0").withSession("a%40x", "u1", "s1");
+    FileUriContext encodedSession =
+        context("gs://artifacts/app/u1/a%40x/a/0").withSession("app", "u1", "a%40x");
+
+    assertThat(policy.isAllowed(encodedForAtSign)).isFalse();
+    assertThat(policy.isAllowed(encodedApp)).isFalse();
+    assertThat(policy.isAllowed(encodedSession)).isFalse();
+    assertThat(policy.isAllowed(literalPercent)).isFalse();
+    assertThat(policy.isAllowed(literalAtSign)).isTrue();
+  }
+
+  @Test
+  public void allowOwnArtifacts_deniesOtherContextWhoseIdExtendsTheCallers() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+    // Context "X/user" stores under A2A_USER_X/user/X/user/...; context "X" must not reach it.
+    FileUriContext caller =
+        context("gs://artifacts/app/A2A_USER_X/user/X/user/secret.pdf/0")
+            .withSession("app", "A2A_USER_X", "X");
+    FileUriContext ownUserArtifact =
+        context("gs://artifacts/app/A2A_USER_X/user/user:notes/0")
+            .withSession("app", "A2A_USER_X", "X");
+
+    assertThat(policy.isAllowed(caller)).isFalse();
+    assertThat(policy.isAllowed(ownUserArtifact)).isTrue();
+  }
+
+  @Test
+  public void allowOwnArtifacts_matchesAppNameThatContainsSlashes() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+    String engine = "projects/p/locations/us-central1/reasoningEngines/123";
+
+    assertThat(
+            policy.isAllowed(
+                context("gs://artifacts/" + engine + "/u1/s1/report.pdf/0")
+                    .withSession(engine, "u1", "s1")))
+        .isTrue();
+    assertThat(
+            policy.isAllowed(
+                context(
+                        "gs://artifacts/projects/p/locations/us-central1/reasoningEngines/1234/u1/s1/a/0")
+                    .withSession(engine, "u1", "s1")))
+        .isFalse();
+    assertThat(
+            policy.isAllowed(
+                context("gs://artifacts/projects/p/u1/s1/report.pdf/0")
+                    .withSession(engine, "u1", "s1")))
+        .isFalse();
+  }
+
+  @Test
+  public void allowOwnArtifacts_deniesEmptyIdsAndEmptySegments() {
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+
+    assertThat(policy.isAllowed(context("gs://artifacts/app/u1//f/0").withSession("app", "u1", "")))
+        .isFalse();
+    assertThat(policy.isAllowed(context("gs://artifacts/app//s1/f/0").withSession("app", "", "s1")))
+        .isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1//f/0"))).isFalse();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app//s1/f/0"))).isFalse();
+    // An empty segment inside the session's own folder stays inside it.
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/dir//f/0"))).isTrue();
+  }
+
+  @Test
+  public void forSession_onBoundPolicy_replacesTheSession() {
+    FileUriPolicy rebound =
+        FileUriPolicy.allowOwnArtifacts("artifacts")
+            .forSession("app", "u1", "s1")
+            .forSession("app", "u2", "s2");
+
+    assertThat(rebound.isAllowed(context("gs://artifacts/app/u2/s2/a.pdf/0"))).isTrue();
+    assertThat(rebound.isAllowed(context("gs://artifacts/app/u1/s1/a.pdf/0"))).isFalse();
+  }
+
+  @Test
+  public void forSession_keepsSessionNamedByTheContext() {
+    FileUriPolicy bound =
+        FileUriPolicy.allowOwnArtifacts("artifacts").forSession("app", "u1", "s1");
+
+    assertThat(
+            bound.isAllowed(
+                context("gs://artifacts/app/u2/s2/a.pdf/0").withSession("app", "u2", "s2")))
+        .isTrue();
+    assertThat(
+            bound.isAllowed(
+                context("gs://artifacts/app/u1/s1/a.pdf/0").withSession("app", "u2", "s2")))
+        .isFalse();
+  }
+
+  @Test
+  public void forSession_bindsTheSessionForOwnArtifacts() {
+    FileUriPolicy bound =
+        FileUriPolicy.allowOwnArtifacts("artifacts").forSession("app", "u1", "s1");
+
+    assertThat(bound.isAllowed(context("gs://artifacts/app/u1/s1/a.pdf/0"))).isTrue();
+    assertThat(bound.isAllowed(context("gs://artifacts/app/u2/s1/a.pdf/0"))).isFalse();
+    assertThat(bound.allowsOwnArtifacts()).isTrue();
+    assertThat(bound.onDisallowed()).isEqualTo(DisallowedAction.PLACEHOLDER);
+    assertThat(FileUriPolicy.allowAll().allowsOwnArtifacts()).isFalse();
+  }
+
+  @Test
+  public void allowOwnArtifacts_rejectsBucketThatIsNotABucketName() {
+    assertThrows(IllegalArgumentException.class, () -> FileUriPolicy.allowOwnArtifacts("gs://b"));
+    assertThrows(IllegalArgumentException.class, () -> FileUriPolicy.allowOwnArtifacts("b/app"));
+    assertThrows(IllegalArgumentException.class, () -> FileUriPolicy.allowOwnArtifacts("Bucket"));
+  }
+
+  @Test
+  public void builder_combinesOwnArtifactsWithPrefixes() {
+    FileUriPolicy policy =
+        FileUriPolicy.builder()
+            .allowPrefix("gs://shared/inbox/")
+            .allowOwnArtifacts("artifacts")
+            .build();
+
+    assertThat(policy.isAllowed(sessionContext("gs://shared/inbox/a.pdf"))).isTrue();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u1/s1/a.pdf/0"))).isTrue();
+    assertThat(policy.isAllowed(sessionContext("gs://artifacts/app/u2/s1/a.pdf/0"))).isFalse();
+  }
+
   private static FileUriContext context(String uri) {
     return FileUriContext.of(uri, null, null);
+  }
+
+  private static FileUriContext sessionContext(String uri) {
+    return context(uri).withSession("app", "u1", "s1");
   }
 }

@@ -182,6 +182,22 @@ public class PartConverterTest {
   }
 
   @Test
+  public void defaultConverter_withSessionBoundPolicy_passesSessionToPolicy() {
+    FilePart filePart =
+        new FilePart(new FileWithUri("text/plain", "a.txt", "gs://artifacts/app/u1/s1/a.txt/0"));
+    FileUriPolicy policy = FileUriPolicy.allowOwnArtifacts("artifacts");
+
+    Part withSession =
+        PartConverter.defaultConverter(policy.forSession("app", "u1", "s1"))
+            .convert(filePart)
+            .get(0);
+    Part withoutSession = PartConverter.defaultConverter(policy).convert(filePart).get(0);
+
+    assertThat(withSession.fileData().get().fileUri()).hasValue("gs://artifacts/app/u1/s1/a.txt/0");
+    assertThat(withoutSession.fileData()).isEmpty();
+  }
+
+  @Test
   public void uriScheme_namesOnlyKnownSchemes() {
     assertThat(PartConverter.uriScheme(null)).isEqualTo("none");
     assertThat(PartConverter.uriScheme("gs://bucket/f")).isEqualTo("gs");
