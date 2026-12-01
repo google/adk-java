@@ -17,13 +17,37 @@
 package com.google.adk.skills;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.ByteSource;
+import com.google.common.reflect.ClassPath.ResourceInfo;
+import io.reactivex.rxjava3.core.Single;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.JarURLConnection;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
+import java.nio.channels.Channels;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
+import java.util.jar.Manifest;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
@@ -31,6 +55,8 @@ import org.junit.runners.JUnit4;
 public final class ClassPathSkillSourceTest {
 
   private static final String BASE_PATH = "skills/";
+
+  @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
   // =========================================================================
   // Constructor & Base Path Normalization
@@ -201,5 +227,893 @@ public final class ClassPathSkillSourceTest {
     SkillSourceException cause = (SkillSourceException) exception.getCause();
     assertThat(cause.getErrorCode()).isEqualTo(SkillSourceException.SKILL_LOAD_ERROR);
     assertThat(cause).hasMessageThat().contains("Conflicting SKILL.md files found for skill 'a-b'");
+  }
+
+  // =========================================================================
+  // Packaged Resources & ClassLoader Compatibility
+  // =========================================================================
+
+  @Test
+  public void testOrdinaryJar_withoutDirectoryEntries() throws Exception {
+    Path jar = skillJar("ordinary.jar", "", "ordinary-skill");
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null)) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "ordinary-skill");
+    }
+  }
+
+  @Test
+  public void testJarUrl_withoutDirectoryEntries() throws Exception {
+    Path jar = skillJar("jar-url.jar", "", "jar-skill");
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {jarRoot(jar, "")}, null)) {
+      assertThat(loader.getResource("skills/jar-skill/SKILL.md")).isNotNull();
+      assertSkill(new ClassPathSkillSource("skills/", loader), "jar-skill");
+    }
+  }
+
+  @Test
+  public void testJarSubdirectory_isRelativeToClassLoaderRoot() throws Exception {
+    Path jar = skillJar("application with spaces.jar", "BOOT-INF/classes/", "app-skill");
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jarRoot(jar, "BOOT-INF/classes/")}, null)) {
+      assertSkill(new ClassPathSkillSource("skills", loader), "app-skill");
+      assertThat(new ClassPathSkillSource("", loader).listFrontmatters().blockingGet().keySet())
+          .containsExactly("root-skill");
+    }
+  }
+
+  @Test
+  public void testScanJarUrls_alongsideFileUrlsAndParentLoaders() throws Exception {
+    Path parentJar = skillJar("parent.jar", "", "parent-skill");
+    Path childJar = skillJar("child.jar", "", "child-skill");
+    try (URLClassLoader parent = new URLClassLoader(new URL[] {jarRoot(parentJar, "")}, null);
+        URLClassLoader child = new URLClassLoader(new URL[] {childJar.toUri().toURL()}, parent)) {
+      ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+      assertThat(source.listFrontmatters().blockingGet().keySet())
+          .containsExactly("parent-skill", "child-skill");
+      assertThat(source.loadInstructions("parent-skill").blockingGet()).isEqualTo("Instructions.");
+      assertThat(source.loadInstructions("child-skill").blockingGet()).isEqualTo("Instructions.");
+    }
+  }
+
+  @Test
+  public void testCompatibility_retainsGenericSuperclassAndProtectedMethods() throws Exception {
+    Path jar = skillJar("legacy.jar", "", "legacy-skill");
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null)) {
+      AbstractSkillSource<ResourceInfo> source = new ClassPathSkillSource("skills/", loader);
+      ResourceInfo skill = source.findSkillMdPath("legacy-skill").blockingGet();
+      assertThat(skill.getResourceName()).isEqualTo("skills/legacy-skill/SKILL.md");
+      assertThat(source.listSkills().count().blockingGet()).isEqualTo(1);
+      ResourceInfo resource =
+          source.findResourcePath("legacy-skill", "references/nested/guide.txt").blockingGet();
+      try (var stream = Channels.newInputStream(source.openChannel(resource))) {
+        assertThat(new String(stream.readAllBytes(), UTF_8)).isEqualTo("Reference text.");
+      }
+      assertThat(source.loadInstructions("legacy-skill").blockingGet()).isEqualTo("Instructions.");
+    }
+  }
+
+  @Test
+  public void testScan_isLazyAndSharedWithProtectedMethods() throws Exception {
+    Path jar = skillJar("cached.jar", "", "cached-skill");
+    AtomicInteger scans = new AtomicInteger();
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jar.toUri().toURL()}, null) {
+          @Override
+          public URL[] getURLs() {
+            scans.incrementAndGet();
+            return super.getURLs();
+          }
+        }) {
+      ClassPathSkillSource source = new ClassPathSkillSource("skills/", loader);
+      assertThat(scans.get()).isEqualTo(0);
+      assertThat(source.listFrontmatters().blockingGet()).containsKey("cached-skill");
+      int scansAfterDiscovery = scans.get();
+      assertThat(scansAfterDiscovery).isGreaterThan(0);
+
+      // Public and protected lookups reuse discovery, regardless of its scan phases.
+      assertSkill(source, "cached-skill");
+      assertThat(source.findSkillMdPath("cached-skill").blockingGet()).isNotNull();
+      assertThat(
+              source.findResourcePath("cached-skill", "references/nested/guide.txt").blockingGet())
+          .isNotNull();
+      assertThat(source.listSkills().toList().blockingGet()).hasSize(1);
+      assertThat(scans.get()).isEqualTo(scansAfterDiscovery);
+    }
+  }
+
+  @Test
+  public void testScan_sameArchiveExposedAsFileAndJarDoesNotDuplicateSkills() throws Exception {
+    Path jar = skillJar("duplicate-url.jar", "", "single-skill");
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jar.toUri().toURL(), jarRoot(jar, "")}, null)) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "single-skill");
+    }
+  }
+
+  @Test
+  public void testScan_retainsNativeDuplicateNameConflictsAcrossLoaders() throws Exception {
+    Path parentJar = skillJar("native-parent.jar", "", "conflicting-skill");
+    Path childJar = skillJar("native-child.jar", "", "conflicting-skill");
+    try (URLClassLoader parent = new URLClassLoader(new URL[] {parentJar.toUri().toURL()}, null);
+        URLClassLoader child = new URLClassLoader(new URL[] {childJar.toUri().toURL()}, parent)) {
+      ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+      assertSkillLoadError(source.listFrontmatters(), "Conflicting SKILL.md");
+      assertSkillLoadError(source.findSkillMdPath("conflicting-skill"), "Conflicting SKILL.md");
+    }
+  }
+
+  @Test
+  public void testNativeReads_retainTheDiscoveringLoader() throws Exception {
+    Path jar = skillJar("native-origin.jar", "", "parent-skill");
+    URL replacement = temporary.newFile("replacement.txt").toURI().toURL();
+    try (URLClassLoader parent = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null);
+        URLClassLoader child =
+            new URLClassLoader(new URL[0], parent) {
+              @Override
+              public URL getResource(String name) {
+                return name.startsWith("skills/") ? replacement : super.getResource(name);
+              }
+            }) {
+      assertSkill(new ClassPathSkillSource("skills/", child), "parent-skill");
+    }
+  }
+
+  @Test
+  public void testScan_duplicateJarResourcesConflictAcrossLoaders() throws Exception {
+    Path parentJar = skillJar("jar-parent.jar", "", "shared-skill", "Parent instructions.");
+    Path childJar = skillJar("jar-child.jar", "", "shared-skill", "Child instructions.");
+    try (URLClassLoader parent = new URLClassLoader(new URL[] {jarRoot(parentJar, "")}, null);
+        URLClassLoader child = new URLClassLoader(new URL[] {jarRoot(childJar, "")}, parent)) {
+      ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+      assertSkillLoadError(source.listFrontmatters(), "Conflicting SKILL.md");
+    }
+  }
+
+  @Test
+  public void testScan_differentFileAndJarRootsWithSameResourceConflict() throws Exception {
+    Path parentJar = skillJar("mixed-parent.jar", "", "shared-skill");
+    Path childJar = skillJar("mixed-child.jar", "", "shared-skill");
+    for (boolean parentUsesJarUrl : ImmutableList.of(false, true)) {
+      URL parentUrl = parentUsesJarUrl ? jarRoot(parentJar, "") : parentJar.toUri().toURL();
+      URL childUrl = parentUsesJarUrl ? childJar.toUri().toURL() : jarRoot(childJar, "");
+      try (URLClassLoader parent = new URLClassLoader(new URL[] {parentUrl}, null);
+          URLClassLoader child = new URLClassLoader(new URL[] {childUrl}, parent)) {
+        ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+        assertSkillLoadError(source.listFrontmatters(), "Conflicting SKILL.md");
+      }
+    }
+  }
+
+  @Test
+  public void testScan_sameJarRootAcrossLoadersIsScannedOnce() throws Exception {
+    Path jar = skillJar("shared-root.jar", "", "shared-skill");
+    URL root = jarRoot(jar, "");
+    try (URLClassLoader parent = new URLClassLoader(new URL[] {root}, null);
+        URLClassLoader child = new URLClassLoader(new URL[] {root}, parent)) {
+      assertSkill(new ClassPathSkillSource("skills/", child), "shared-skill");
+    }
+  }
+
+  @Test
+  public void testScan_sharedJarRootRetainsParentLoaderOwnership() throws Exception {
+    Path first = skillJar("parent-first.jar", "", "shared-skill", "Parent instructions.");
+    Path shared = skillJar("parent-shared.jar", "", "shared-skill", "Shared instructions.");
+    for (boolean parentUsesJarUrl : ImmutableList.of(false, true)) {
+      URL firstUrl = parentUsesJarUrl ? jarRoot(first, "") : first.toUri().toURL();
+      URL sharedRoot = jarRoot(shared, "");
+      for (URL childRoot : ImmutableList.of(sharedRoot, shared.toUri().toURL())) {
+        try (URLClassLoader parent = new URLClassLoader(new URL[] {firstUrl, sharedRoot}, null);
+            URLClassLoader child = new URLClassLoader(new URL[] {childRoot}, parent)) {
+          ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+          assertThat(source.listFrontmatters().blockingGet().keySet())
+              .containsExactly("shared-skill");
+          assertThat(source.loadInstructions("shared-skill").blockingGet())
+              .isEqualTo("Parent instructions.");
+          assertThat(source.listResources("shared-skill", "references").blockingGet())
+              .containsExactly("references/nested/guide.txt");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testScan_sharedJarRootDoesNotHideDistinctChildRootConflict() throws Exception {
+    Path shared = skillJar("shared-parent.jar", "", "shared-skill");
+    Path distinct = skillJar("distinct-child.jar", "", "shared-skill");
+    URL sharedRoot = jarRoot(shared, "");
+    for (URL childRoot : ImmutableList.of(sharedRoot, shared.toUri().toURL())) {
+      for (URL distinctRoot : ImmutableList.of(jarRoot(distinct, ""), distinct.toUri().toURL())) {
+        try (URLClassLoader parent = new URLClassLoader(new URL[] {sharedRoot}, null);
+            URLClassLoader child =
+                new URLClassLoader(new URL[] {childRoot, distinctRoot}, parent)) {
+          ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+          assertSkillLoadError(
+              source.listFrontmatters(),
+              "Conflicting SKILL.md files found for skill 'shared-skill'");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testNativeReads_crossProtocolDedupRetainsParentResource() throws Exception {
+    Path first = skillJar("native-first.jar", "", "shared-skill");
+    Path shared = skillJar("native-shared.jar", "", "shared-skill");
+    URL replacement = temporary.newFile("replacement.txt").toURI().toURL();
+    try (URLClassLoader parent =
+            new URLClassLoader(new URL[] {first.toUri().toURL(), jarRoot(shared, "")}, null);
+        URLClassLoader child =
+            new URLClassLoader(new URL[] {shared.toUri().toURL()}, parent) {
+              @Override
+              public URL getResource(String name) {
+                return name.startsWith("skills/") ? replacement : super.getResource(name);
+              }
+            }) {
+      assertSkill(new ClassPathSkillSource("skills/", child), "shared-skill");
+    }
+  }
+
+  @Test
+  public void testScan_unreadableParentJarAliasDoesNotClaimChildResources() throws Exception {
+    Path shared = skillJar("unreadable-parent.jar", "", "shared-skill");
+    Path distinct = skillJar("readable-child.jar", "", "shared-skill");
+    URL unreadableRoot =
+        new URL(
+            null,
+            jarRoot(shared, "").toExternalForm(),
+            new URLStreamHandler() {
+              @Override
+              protected URLConnection openConnection(URL url) throws IOException {
+                return new JarURLConnection(url) {
+                  @Override
+                  public void connect() {}
+
+                  @Override
+                  public JarFile getJarFile() throws IOException {
+                    throw new IOException("Simulated unreadable parent alias");
+                  }
+                };
+              }
+            });
+    try (URLClassLoader parent = new URLClassLoader(new URL[] {unreadableRoot}, null);
+        URLClassLoader child =
+            new URLClassLoader(new URL[] {shared.toUri().toURL(), jarRoot(distinct, "")}, parent)) {
+      assertSkill(new ClassPathSkillSource("skills/", child), "shared-skill");
+    }
+  }
+
+  @Test
+  public void testScan_sameLoaderJarRootsKeepFirstSkillAndResource() throws Exception {
+    Path classes = skillJar("classes.jar", "", "app-skill", "From classes.");
+    Path dependency = skillJar("dependency.jar", "", "app-skill", "From dependency.");
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jarRoot(classes, ""), jarRoot(dependency, "")}, null)) {
+      ClassPathSkillSource source = new ClassPathSkillSource("skills/", loader);
+      assertThat(source.listFrontmatters().blockingGet().keySet()).containsExactly("app-skill");
+      assertThat(source.loadInstructions("app-skill").blockingGet()).isEqualTo("From classes.");
+      assertThat(source.listResources("app-skill", "references").blockingGet())
+          .containsExactly("references/nested/guide.txt");
+    }
+  }
+
+  @Test
+  public void testScan_sameLoaderMixedRootsKeepFirstSkill() throws Exception {
+    Path first = skillJar("mixed-first.jar", "", "mixed-skill", "First instructions.");
+    Path second = skillJar("mixed-second.jar", "", "mixed-skill", "Second instructions.");
+    for (boolean jarFirst : ImmutableList.of(false, true)) {
+      URL firstUrl = jarFirst ? jarRoot(first, "") : first.toUri().toURL();
+      URL secondUrl = jarFirst ? second.toUri().toURL() : jarRoot(second, "");
+      try (URLClassLoader loader = new URLClassLoader(new URL[] {firstUrl, secondUrl}, null)) {
+        ClassPathSkillSource source = new ClassPathSkillSource("skills/", loader);
+        assertThat(source.listFrontmatters().blockingGet().keySet()).containsExactly("mixed-skill");
+        assertThat(source.loadInstructions("mixed-skill").blockingGet())
+            .isEqualTo("First instructions.");
+        assertThat(source.listResources("mixed-skill", "references").blockingGet())
+            .containsExactly("references/nested/guide.txt");
+      }
+    }
+  }
+
+  @Test
+  public void testScan_skipsDeniedJarRootAlongsideValidFileRoot() throws Exception {
+    Path jar = skillJar("valid-before-denied.jar", "", "valid-skill");
+    AtomicInteger attempts = new AtomicInteger();
+    URL deniedRoot =
+        new URL(
+            null,
+            "jar:file:/denied.jar!/",
+            new URLStreamHandler() {
+              @Override
+              protected URLConnection openConnection(URL url) {
+                attempts.incrementAndGet();
+                throw new SecurityException("Reading this classpath root is not allowed");
+              }
+            });
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jar.toUri().toURL(), deniedRoot}, null)) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "valid-skill");
+      assertThat(attempts.get()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void testScan_sameLoaderDirectoryAndJarKeepFirstSkill() throws Exception {
+    Path directory = skillDirectory("classes", "mixed-skill");
+    Path jar = skillJar("directory-mixed.jar", "", "mixed-skill", "JAR instructions.");
+    for (boolean jarFirst : ImmutableList.of(false, true)) {
+      URL[] urls =
+          jarFirst
+              ? new URL[] {jarRoot(jar, ""), directory.toUri().toURL()}
+              : new URL[] {directory.toUri().toURL(), jarRoot(jar, "")};
+      try (URLClassLoader loader = new URLClassLoader(urls, null)) {
+        ClassPathSkillSource source = new ClassPathSkillSource("skills/", loader);
+        assertThat(source.listFrontmatters().blockingGet().keySet()).containsExactly("mixed-skill");
+        assertThat(source.loadInstructions("mixed-skill").blockingGet())
+            .isEqualTo(jarFirst ? "JAR instructions." : "Directory instructions.");
+      }
+    }
+  }
+
+  @Test
+  public void testScan_directoryAliasesRemainDistinctWhileCyclesAreSkipped() throws Exception {
+    Path directory = skillDirectory("symlink-classes", "mixed-skill");
+    Path skill = directory.resolve("skills/mixed-skill");
+    Path references = Files.createDirectories(skill.resolve("references"));
+    Path assets = temporary.newFolder("assets").toPath();
+    Files.writeString(assets.resolve("guide.txt"), "Shared reference.", UTF_8);
+    Files.createSymbolicLink(assets.resolve("loop"), assets);
+    Files.createSymbolicLink(references.resolve("first"), assets);
+    Files.createSymbolicLink(references.resolve("second"), assets);
+    Path jar = skillJar("symlink-mixed.jar", "", "mixed-skill");
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {directory.toUri().toURL(), jarRoot(jar, "")}, null)) {
+      ClassPathSkillSource source = new ClassPathSkillSource("skills/", loader);
+      assertThat(source.listFrontmatters().blockingGet().keySet()).containsExactly("mixed-skill");
+      assertThat(source.listResources("mixed-skill", "references").blockingGet())
+          .containsExactly(
+              "references/first/guide.txt",
+              "references/second/guide.txt",
+              "references/nested/guide.txt");
+      assertThat(
+              source
+                  .loadResource("mixed-skill", "references/second/guide.txt")
+                  .blockingGet()
+                  .read())
+          .isEqualTo("Shared reference.".getBytes(UTF_8));
+    }
+  }
+
+  @Test
+  public void testScan_childExplicitRootRetainsParentManifestOwnership() throws Exception {
+    temporary.newFolder("real");
+    temporary.newFolder("alias");
+    Path launcher = manifestJar("real/launcher.jar", "dep.jar").toRealPath();
+    Path unused = skillJar("real/dep.jar", "", "real-skill");
+    Path aliasDependency = skillJar("alias/dep.jar", "", "alias-skill");
+    Files.createSymbolicLink(aliasDependency.resolveSibling("launcher.jar"), launcher);
+    Path bridge = manifestJar("real/bridge.jar", "launcher.jar").toRealPath();
+    Path realEntry = manifestJar("real/entry.jar", "bridge.jar").toRealPath();
+    Path aliasEntry = manifestJar("alias/entry.jar", "launcher.jar").toRealPath();
+    Path other = skillJar("other-alias.jar", "", "alias-skill", "Other instructions.");
+    for (boolean parentUsesJarUrl : ImmutableList.of(false, true)) {
+      URL otherUrl = parentUsesJarUrl ? jarRoot(other, "") : other.toUri().toURL();
+      try (URLClassLoader parent =
+              new URLClassLoader(
+                  new URL[] {realEntry.toUri().toURL(), aliasEntry.toUri().toURL(), otherUrl},
+                  null);
+          URLClassLoader child = new URLClassLoader(new URL[] {bridge.toUri().toURL()}, parent)) {
+        assertSkill(new ClassPathSkillSource("skills/", child), "alias-skill");
+      }
+    }
+  }
+
+  @Test
+  public void testScan_childExplicitManifestDependencyRetainsCrossLoaderConflict()
+      throws Exception {
+    Path dependency = skillJar("reserved-dependency.jar", "", "shared").toRealPath();
+    Path other = skillJar("other-reserved.jar", "", "shared");
+    Path launcher = manifestJar("reserved-launcher.jar", "reserved-dependency.jar").toRealPath();
+    for (boolean parentUsesJarUrl : ImmutableList.of(false, true)) {
+      URL otherUrl = parentUsesJarUrl ? jarRoot(other, "") : other.toUri().toURL();
+      try (URLClassLoader parent =
+              new URLClassLoader(new URL[] {launcher.toUri().toURL(), otherUrl}, null);
+          URLClassLoader child =
+              new URLClassLoader(new URL[] {dependency.toUri().toURL()}, parent)) {
+        assertSkillLoadError(
+            new ClassPathSkillSource("skills/", child).listFrontmatters(),
+            "Conflicting SKILL.md files found for skill 'shared'");
+      }
+    }
+  }
+
+  @Test
+  public void testScan_manifestDependencyAndJarAliasDoNotDuplicate() throws Exception {
+    Path dependency = skillJar("manifest-dependency.jar", "", "manifest-skill");
+    Path bridge = manifestJar("bridge.jar", "manifest-dependency.jar launcher.jar");
+    Path launcher = manifestJar("launcher.jar", bridge.getFileName().toString());
+    for (boolean acrossLoaders : ImmutableList.of(false, true)) {
+      URL[] parentUrls = acrossLoaders ? new URL[] {launcher.toUri().toURL()} : new URL[0];
+      URL[] childUrls =
+          acrossLoaders
+              ? new URL[] {jarRoot(dependency, "")}
+              : new URL[] {launcher.toUri().toURL(), jarRoot(dependency, "")};
+      try (URLClassLoader parent = new URLClassLoader(parentUrls, null);
+          URLClassLoader child = new URLClassLoader(childUrls, parent)) {
+        assertSkill(new ClassPathSkillSource("skills/", child), "manifest-skill");
+      }
+    }
+  }
+
+  @Test
+  public void testScan_manifestDependenciesAreRelativeToSymlinkLocation() throws Exception {
+    temporary.newFolder("real path");
+    temporary.newFolder("alias path");
+    Path launcher = manifestJar("real path/launcher.jar", "dep.jar");
+    Path realDependency = skillJar("real path/dep.jar", "", "real-skill");
+    Path aliasDependency = skillJar("alias path/dep.jar", "", "alias-skill");
+    Path link = Files.createSymbolicLink(aliasDependency.resolveSibling("launcher.jar"), launcher);
+    for (boolean exposeAlias : ImmutableList.of(false, true)) {
+      URL[] urls =
+          exposeAlias
+              ? new URL[] {
+                link.toUri().toURL(), jarRoot(aliasDependency, ""), jarRoot(realDependency, "")
+              }
+              : new URL[] {link.toUri().toURL(), jarRoot(realDependency, "")};
+      try (URLClassLoader loader = new URLClassLoader(urls, null)) {
+        ClassPathSkillSource source = new ClassPathSkillSource("skills/", loader);
+        assertThat(source.listFrontmatters().blockingGet().keySet())
+            .containsExactly("alias-skill", "real-skill");
+        for (String name : ImmutableList.of("alias-skill", "real-skill")) {
+          assertThat(source.loadInstructions(name).blockingGet()).isEqualTo("Instructions.");
+          assertThat(source.loadResource(name, "references/nested/guide.txt").blockingGet().read())
+              .isEqualTo("Reference text.".getBytes(UTF_8));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testScan_manifestAliasesAcrossLoadersRetainBothDependencyRoots() throws Exception {
+    Path real = temporary.newFolder("real").toPath();
+    temporary.newFolder("alias");
+    Path launcher = manifestJar("real/launcher.jar", "dep.jar loop/launcher.jar");
+    Path realDependency = skillJar("real/dep.jar", "", "real-skill");
+    Path aliasDependency = skillJar("alias/dep.jar", "", "alias-skill");
+    Path link = Files.createSymbolicLink(aliasDependency.resolveSibling("launcher.jar"), launcher);
+    Files.createSymbolicLink(real.resolve("loop"), real);
+    for (boolean parentUsesAlias : ImmutableList.of(true, false)) {
+      URL parentUrl = (parentUsesAlias ? link : launcher).toUri().toURL();
+      URL childUrl = (parentUsesAlias ? launcher : link).toUri().toURL();
+      try (URLClassLoader parent = new URLClassLoader(new URL[] {parentUrl}, null);
+          URLClassLoader child =
+              new URLClassLoader(
+                  new URL[] {childUrl, jarRoot(aliasDependency, ""), jarRoot(realDependency, "")},
+                  parent)) {
+        ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+        assertThat(source.listFrontmatters().blockingGet().keySet())
+            .containsExactly("alias-skill", "real-skill");
+        for (String name : ImmutableList.of("alias-skill", "real-skill")) {
+          assertThat(source.loadInstructions(name).blockingGet()).isEqualTo("Instructions.");
+          assertThat(source.listResources(name, "references").blockingGet())
+              .containsExactly("references/nested/guide.txt");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testScan_indirectManifestAliasesFollowParentFirstOrder() throws Exception {
+    temporary.newFolder("real");
+    temporary.newFolder("alias");
+    Path launcher = manifestJar("real/launcher.jar", "dep.jar");
+    Path realDependency = skillJar("real/dep.jar", "", "real-skill");
+    Path aliasDependency = skillJar("alias/dep.jar", "", "alias-skill");
+    Files.createSymbolicLink(aliasDependency.resolveSibling("launcher.jar"), launcher);
+    Path realEntry = manifestJar("real/entry.jar", "launcher.jar");
+    Path aliasEntry = manifestJar("alias/entry.jar", "launcher.jar");
+    for (boolean parentUsesAlias : ImmutableList.of(true, false)) {
+      URL parentUrl = (parentUsesAlias ? aliasEntry : realEntry).toUri().toURL();
+      URL childUrl = (parentUsesAlias ? realEntry : aliasEntry).toUri().toURL();
+      Path childDependency = parentUsesAlias ? realDependency : aliasDependency;
+      try (URLClassLoader parent = new URLClassLoader(new URL[] {parentUrl}, null);
+          URLClassLoader child =
+              new URLClassLoader(new URL[] {childUrl, jarRoot(childDependency, "")}, parent)) {
+        ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+        assertThat(source.listFrontmatters().blockingGet().keySet())
+            .containsExactly("alias-skill", "real-skill");
+        for (String name : ImmutableList.of("alias-skill", "real-skill")) {
+          assertThat(source.loadInstructions(name).blockingGet()).isEqualTo("Instructions.");
+          assertThat(source.loadResource(name, "references/nested/guide.txt").blockingGet().read())
+              .isEqualTo("Reference text.".getBytes(UTF_8));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testScan_explicitManifestAliasDoesNotSkipIndirectRoot() throws Exception {
+    temporary.newFolder("real");
+    temporary.newFolder("alias");
+    Path launcher = manifestJar("real/launcher.jar", "dep.jar");
+    Path realDependency = skillJar("real/dep.jar", "", "real-skill");
+    Path aliasDependency = skillJar("alias/dep.jar", "", "alias-skill");
+    Path link = Files.createSymbolicLink(aliasDependency.resolveSibling("launcher.jar"), launcher);
+    Path entry = manifestJar("real/entry.jar", "launcher.jar");
+    try (URLClassLoader parent =
+            new URLClassLoader(new URL[] {link.toUri().toURL(), entry.toUri().toURL()}, null);
+        URLClassLoader child =
+            new URLClassLoader(
+                new URL[] {jarRoot(realDependency, ""), jarRoot(aliasDependency, "")}, parent)) {
+      ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+      assertThat(source.listFrontmatters().blockingGet().keySet())
+          .containsExactly("alias-skill", "real-skill");
+      for (String name : ImmutableList.of("alias-skill", "real-skill")) {
+        assertThat(source.loadInstructions(name).blockingGet()).isEqualTo("Instructions.");
+        assertThat(source.loadResource(name, "references/nested/guide.txt").blockingGet().read())
+            .isEqualTo("Reference text.".getBytes(UTF_8));
+      }
+    }
+  }
+
+  @Test
+  public void testScan_invalidManifestEntriesDoNotHideValidDependency() throws Exception {
+    Path dependency = skillJar("valid-manifest-dependency.jar", "", "manifest-skill");
+    Files.writeString(temporary.newFile("not-a-jar.txt").toPath(), "not a JAR", UTF_8);
+    Path launcher =
+        manifestJar(
+            "invalid-entries.jar",
+            "missing.jar not-a-jar.txt http://[invalid https://invalid.example/ignored.jar "
+                + dependency.getFileName());
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jarRoot(dependency, ""), launcher.toUri().toURL()}, null)) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "manifest-skill");
+    }
+  }
+
+  @Test
+  public void testScan_fileUrlAndJarUrlFormsDoNotDuplicate() throws Exception {
+    Path jar = skillJar("url form.jar", "", "url-form-skill");
+    URL fileUrl = jar.getParent().resolve(".").resolve(jar.getFileName()).toUri().toURL();
+    URL jarUrl = jarRoot(jar, "");
+    assertThat(fileUrl.toExternalForm())
+        .isNotEqualTo(
+            ((JarURLConnection) jarUrl.openConnection()).getJarFileURL().toExternalForm());
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {fileUrl, jarUrl}, null)) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "url-form-skill");
+    }
+  }
+
+  @Test
+  public void testScan_systemClassPathAndChildJarRootDoNotDuplicate() throws Exception {
+    Path jar = skillJar("system-classpath.jar", "", "system-classpath-skill");
+    String java =
+        ProcessHandle.current()
+            .info()
+            .command()
+            .orElse(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+    String classPath = System.getProperty("java.class.path") + File.pathSeparator + jar;
+    File logFile = temporary.newFile("system-classpath-probe.log");
+    Process process =
+        new ProcessBuilder(
+                java, "-cp", classPath, SystemClassPathProbe.class.getName(), jar.toString())
+            .redirectOutput(logFile)
+            .redirectErrorStream(true)
+            .start();
+    boolean finished = process.waitFor(30, TimeUnit.SECONDS);
+    if (!finished) {
+      process.destroyForcibly();
+    }
+    String output = Files.readString(logFile.toPath(), UTF_8);
+    assertThat(finished).isTrue();
+    assertWithMessage(output).that(process.exitValue()).isEqualTo(0);
+    assertThat(output).contains("system-classpath-skill");
+  }
+
+  @Test
+  public void testScan_runtimeFragmentAndPlainJarRootAcrossLoadersDoNotConflict() throws Exception {
+    Path jar = skillJar("runtime-once.jar", "BOOT-INF/classes/", "runtime-once-skill");
+    URL plain = jarRoot(jar, "BOOT-INF/classes");
+    URL runtime = URI.create("jar:" + jar.toUri() + "!/BOOT-INF/classes/#runtime").toURL();
+    try (URLClassLoader parent = new URLClassLoader(new URL[] {plain}, null);
+        URLClassLoader child =
+            new URLClassLoader(new URL[] {runtime}, parent) {
+              @Override
+              public InputStream getResourceAsStream(String name) {
+                try {
+                  return jarRoot(jar, "BOOT-INF/classes/" + name).openStream();
+                } catch (IOException e) {
+                  return null;
+                }
+              }
+            }) {
+      assertSkill(new ClassPathSkillSource("skills/", child), "runtime-once-skill");
+    }
+  }
+
+  @Test
+  public void testScan_failedAliasDoesNotHideEquivalentValidRoot() throws Exception {
+    Path jar = skillJar("failed-alias.jar", "", "valid-alias-skill");
+    URL validRoot = jarRoot(jar, "");
+    URL failedRoot =
+        new URL(
+            null,
+            validRoot.toExternalForm(),
+            new URLStreamHandler() {
+              @Override
+              protected URLConnection openConnection(URL url) throws IOException {
+                return new JarURLConnection(url) {
+                  @Override
+                  public void connect() {}
+
+                  @Override
+                  public JarFile getJarFile() throws IOException {
+                    throw new IOException("Simulated unreadable alias");
+                  }
+                };
+              }
+            });
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {failedRoot, validRoot}, null) {
+          @Override
+          public InputStream getResourceAsStream(String name) {
+            try {
+              return jarRoot(jar, name).openStream();
+            } catch (IOException e) {
+              return null;
+            }
+          }
+        }) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "valid-alias-skill");
+    }
+  }
+
+  @Test
+  public void testScan_doesNotOpenUnsupportedProtocolRoots() throws Exception {
+    URL root =
+        new URL(
+            null,
+            "custom:/skills/",
+            new URLStreamHandler() {
+              @Override
+              protected URLConnection openConnection(URL url) {
+                throw new AssertionError("Unsupported root must not be opened");
+              }
+            });
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {root}, null)) {
+      assertThat(new ClassPathSkillSource("skills/", loader).listFrontmatters().blockingGet())
+          .isEmpty();
+    }
+  }
+
+  @Test
+  public void testScan_skipsMissingJarRootAlongsideValidFileRoot() throws Exception {
+    Path validJar = skillJar("valid.jar", "", "valid-skill");
+    Path missingJar = temporary.getRoot().toPath().resolve("missing.jar");
+    URL missingRoot = URI.create("jar:" + missingJar.toUri() + "!/").toURL();
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {missingRoot, validJar.toUri().toURL()}, null)) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "valid-skill");
+    }
+  }
+
+  @Test
+  public void testScan_skipsRemoteJarRoots() throws Exception {
+    URL remoteRoot =
+        new URL(
+            null,
+            "jar:https://example.invalid/remote.jar!/",
+            new URLStreamHandler() {
+              @Override
+              protected URLConnection openConnection(URL url) {
+                throw new AssertionError("Remote JAR URL handler must not be opened");
+              }
+            });
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {remoteRoot}, null)) {
+      assertThat(new ClassPathSkillSource("skills/", loader).listFrontmatters().blockingGet())
+          .isEmpty();
+    }
+  }
+
+  @Test
+  public void testScan_supportsMultiReleaseJarUrlFragment() throws Exception {
+    Path jar = skillJar("multi-release.jar", "BOOT-INF/classes/", "runtime-skill");
+    URL runtimeRoot = URI.create("jar:" + jar.toUri() + "!/BOOT-INF/classes/#runtime").toURL();
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {runtimeRoot}, null)) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "runtime-skill");
+    }
+  }
+
+  @Test
+  public void testScan_nonUrlClassLoaderDelegatesToJarParent() throws Exception {
+    Path jar = skillJar("parent-only.jar", "", "parent-skill");
+    try (URLClassLoader parent = new URLClassLoader(new URL[] {jarRoot(jar, "")}, null)) {
+      ClassLoader child = new ClassLoader(parent) {};
+      assertSkill(new ClassPathSkillSource("skills/", child), "parent-skill");
+    }
+  }
+
+  @Test
+  public void testLoadFrontmatter_jarResourceStreamMissing() throws Exception {
+    Path jar = skillJar("missing-stream.jar", "", "missing-stream-skill");
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jarRoot(jar, "")}, null) {
+          @Override
+          public InputStream getResourceAsStream(String name) {
+            return null;
+          }
+        }) {
+      assertSkillLoadError(
+          new ClassPathSkillSource("skills/", loader).listFrontmatters(),
+          "Cannot load frontmatter");
+    }
+  }
+
+  @Test
+  public void testScan_jarProtocolWithoutJarUrlConnectionIsIgnored() throws Exception {
+    URL root =
+        new URL(
+            null,
+            "jar:custom:/skills.jar!/",
+            new URLStreamHandler() {
+              @Override
+              protected URLConnection openConnection(URL url) {
+                return new URLConnection(url) {
+                  @Override
+                  public void connect() {}
+                };
+              }
+            });
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {root}, null)) {
+      assertThat(new ClassPathSkillSource("skills/", loader).listFrontmatters().blockingGet())
+          .isEmpty();
+    }
+  }
+
+  @Test
+  public void testScan_jarRootsNormalizeDotSegments() throws Exception {
+    Path rootJar = skillJar("dot-root.jar", "", "dot-skill");
+    Path subdirectoryJar = skillJar("dot-subdirectory.jar", "BOOT-INF/classes/", "dot-skill");
+    for (String prefix : ImmutableList.of("./", "other/../", "././")) {
+      try (URLClassLoader loader = new URLClassLoader(new URL[] {jarRoot(rootJar, prefix)}, null)) {
+        assertSkill(new ClassPathSkillSource("skills/", loader), "dot-skill");
+      }
+    }
+    for (String prefix : ImmutableList.of("BOOT-INF/./classes/", "BOOT-INF/other/../classes/")) {
+      for (String fragment : ImmutableList.of("", "#runtime")) {
+        URL root = jarRoot(subdirectoryJar, prefix + fragment);
+        try (URLClassLoader loader = new URLClassLoader(new URL[] {root}, null)) {
+          assertSkill(new ClassPathSkillSource("skills/", loader), "dot-skill");
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testScan_dotSegmentJarAliasesAcrossLoadersDoNotConflict() throws Exception {
+    Path jar = skillJar("dot-alias.jar", "BOOT-INF/classes/", "dot-skill");
+    try (URLClassLoader parent =
+            new URLClassLoader(new URL[] {jarRoot(jar, "BOOT-INF/classes/")}, null);
+        URLClassLoader child =
+            new URLClassLoader(
+                new URL[] {jarRoot(jar, "BOOT-INF/other/../classes/#runtime")}, parent)) {
+      assertSkill(new ClassPathSkillSource("skills/", child), "dot-skill");
+    }
+  }
+
+  @Test
+  public void testScan_encodedDotsRemainLiteralEntryNames() throws Exception {
+    Path jar = skillJar("literal-dots.jar", "BOOT-INF/./classes/", "literal-skill");
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jarRoot(jar, "BOOT-INF/%2e/classes/")}, null)) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "literal-skill");
+    }
+  }
+
+  @Test
+  public void testScan_jarSubdirectoryWithoutTrailingSlash() throws Exception {
+    Path jar = skillJar("subdirectory-no-slash.jar", "BOOT-INF/classes/", "app-skill");
+    try (URLClassLoader loader =
+        new URLClassLoader(new URL[] {jarRoot(jar, "BOOT-INF/classes")}, null) {
+          @Override
+          public InputStream getResourceAsStream(String name) {
+            try {
+              return jarRoot(jar, "BOOT-INF/classes/" + name).openStream();
+            } catch (IOException e) {
+              return null;
+            }
+          }
+        }) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "app-skill");
+    }
+  }
+
+  private static void assertSkillLoadError(Single<?> single, String message) {
+    RuntimeException error = assertThrows(RuntimeException.class, single::blockingGet);
+    assertThat(error).hasCauseThat().isInstanceOf(SkillSourceException.class);
+    SkillSourceException cause = (SkillSourceException) error.getCause();
+    assertThat(cause.getErrorCode()).isEqualTo(SkillSourceException.SKILL_LOAD_ERROR);
+    assertThat(cause).hasMessageThat().contains(message);
+  }
+
+  private void assertSkill(ClassPathSkillSource source, String name) throws IOException {
+    assertThat(source.listFrontmatters().blockingGet().keySet()).containsExactly(name);
+    assertThat(source.loadFrontmatter(name).blockingGet().name()).isEqualTo(name);
+    assertThat(source.loadInstructions(name).blockingGet()).isEqualTo("Instructions.");
+    assertThat(source.listResources(name, "references").blockingGet())
+        .containsExactly("references/nested/guide.txt");
+    assertThat(source.loadResource(name, "references/nested/guide.txt").blockingGet().read())
+        .isEqualTo("Reference text.".getBytes(UTF_8));
+  }
+
+  private Path skillDirectory(String directoryName, String name) throws IOException {
+    Path directory = temporary.newFolder(directoryName).toPath();
+    Path skill = Files.createDirectories(directory.resolve("skills/" + name));
+    Files.writeString(
+        skill.resolve("SKILL.md"),
+        "---\nname: " + name + "\ndescription: Directory skill\n---\nDirectory instructions.",
+        UTF_8);
+    return directory;
+  }
+
+  private Path skillJar(String filename, String prefix, String name) throws IOException {
+    return skillJar(filename, prefix, name, "Instructions.");
+  }
+
+  private Path skillJar(String filename, String prefix, String name, String instructions)
+      throws IOException {
+    Path path = temporary.newFile(filename).toPath();
+    Map<String, String> files =
+        ImmutableMap.of(
+            prefix + "skills/" + name + "/SKILL.md",
+            "---\nname: " + name + "\ndescription: A packaged skill\n---\n" + instructions,
+            prefix + "skills/" + name + "/references/nested/guide.txt",
+            "Reference text.",
+            prefix + "root-skill/SKILL.md",
+            "---\nname: root-skill\ndescription: At the classpath root\n---\nInstructions.",
+            "outside/hidden-skill/SKILL.md",
+            "---\nname: hidden-skill\ndescription: Not in the classpath root\n---\nHidden.");
+    try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(path))) {
+      for (Map.Entry<String, String> file : files.entrySet()) {
+        output.putNextEntry(new JarEntry(file.getKey()));
+        output.write(file.getValue().getBytes(UTF_8));
+        output.closeEntry();
+      }
+    }
+    return path;
+  }
+
+  private Path manifestJar(String filename, String classPath) throws IOException {
+    Path path = temporary.newFile(filename).toPath();
+    Manifest manifest = new Manifest();
+    manifest.getMainAttributes().putValue("Manifest-Version", "1.0");
+    manifest.getMainAttributes().putValue("Class-Path", classPath);
+    try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(path), manifest)) {
+      // Only the manifest is needed to expose the dependency through the class loader.
+    }
+    return path;
+  }
+
+  private static URL jarRoot(Path jar, String prefix) throws IOException {
+    return URI.create("jar:" + jar.toUri() + "!/" + prefix).toURL();
+  }
+
+  public static final class SystemClassPathProbe {
+    public static void main(String[] args) throws Exception {
+      Path jar = Path.of(args[0]);
+      try (URLClassLoader child =
+          new URLClassLoader(new URL[] {jarRoot(jar, "")}, ClassLoader.getSystemClassLoader())) {
+        ClassPathSkillSource source = new ClassPathSkillSource("skills/", child);
+        String name = "system-classpath-skill";
+        if (!source.listFrontmatters().blockingGet().containsKey(name)
+            || !source.loadInstructions(name).blockingGet().equals("Instructions.")
+            || !source
+                .listResources(name, "references")
+                .blockingGet()
+                .equals(ImmutableList.of("references/nested/guide.txt"))) {
+          throw new AssertionError("Unexpected system classpath skill result");
+        }
+        System.out.println(name);
+      }
+    }
   }
 }
