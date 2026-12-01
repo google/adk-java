@@ -24,6 +24,7 @@ import static com.google.adk.workflow.WorkflowResumeTesting.go;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
@@ -34,6 +35,7 @@ import com.google.adk.agents.LoopAgent;
 import com.google.adk.agents.ParallelAgent;
 import com.google.adk.agents.SequentialAgent;
 import com.google.adk.apps.App;
+import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.Runner;
@@ -697,6 +699,321 @@ public final class RootAgentNodeTest {
   }
 
   @Test
+  public void replyToATaskUnderAChatSubAgent_resumesThroughItsDelegator() {
+    TestLlm workerModel =
+        TestLlm.create(createTextLlmResponse("Which one?"), finishTask("f1", "done"));
+    TestLlm subModel =
+        TestLlm.create(delegate("t1", "worker", "do it"), createTextLlmResponse("Sub done."));
+    LlmAgent chatSub =
+        LlmAgent.builder()
+            .name("chat_sub")
+            .model(subModel)
+            .subAgents(task("worker", workerModel))
+            .build();
+    LlmAgent coordinator = chatRoot(TestLlm.create(transferTo("chat_sub")), chatSub);
+    WorkflowSession session = new WorkflowSession(coordinator);
+    session.advance(go());
+
+    ImmutableList<Event> second = session.turn(userText("the second one"));
+
+    assertThat(responseNames(second)).contains("worker");
+    assertThat(lastText(second)).isEqualTo("Sub done.");
+  }
+
+  @Test
+  public void answerToATaskAgentsLongRunningCall_resumesThroughItsDelegator() {
+    assertAnswerToATaskResumesThroughItsDelegator(/* resumable= */ true);
+  }
+
+  @Test
+  public void answerToATaskAgentsLongRunningCallWithoutResumability_resumesThroughItsDelegator() {
+    assertAnswerToATaskResumesThroughItsDelegator(/* resumable= */ false);
+  }
+
+  private static void assertAnswerToATaskResumesThroughItsDelegator(boolean resumable) {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "approve-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    finishTask("f1", "approved")))
+            .mode(AgentMode.TASK)
+            .tools(pendingFunctionTool())
+            .build();
+    LlmAgent coordinator =
+        chatRoot(
+            TestLlm.create(
+                delegate("t1", "worker", "get approval"), createTextLlmResponse("All done.")),
+            worker);
+    WorkflowSession session = new WorkflowSession(coordinator, resumable);
+    session.advance(go());
+
+    ImmutableList<Event> second =
+        session.turn(answer("approve-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    assertThat(responseNames(second)).contains("worker");
+    assertThat(lastText(second)).isEqualTo("All done.");
+  }
+
+  @Test
+  public void replyToATaskInsideAnotherTask_resumesThroughTheOutermostDelegator() {
+    TestLlm innerModel =
+        TestLlm.create(createTextLlmResponse("Which one?"), finishTask("f2", "inner done"));
+    TestLlm outerModel =
+        TestLlm.create(delegate("t2", "inner", "ask"), finishTask("f1", "outer done"));
+    LlmAgent outer =
+        LlmAgent.builder()
+            .name("outer")
+            .model(outerModel)
+            .mode(AgentMode.TASK)
+            .subAgents(task("inner", innerModel))
+            .build();
+    LlmAgent coordinator =
+        chatRoot(
+            TestLlm.create(delegate("t1", "outer", "do it"), createTextLlmResponse("All done.")),
+            outer);
+    WorkflowSession session = new WorkflowSession(coordinator);
+    session.advance(go());
+
+    ImmutableList<Event> second = session.turn(userText("the second one"));
+
+    assertThat(responseNames(second)).containsAtLeast("inner", "outer");
+    assertThat(lastText(second)).isEqualTo("All done.");
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // The plain-text continuation shim is deprecated by design.
+  public void answerToAStepOfASequenceWithLegacyResumability_runsTheRestOfTheSequence() {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "approve-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    createTextLlmResponse("Worker done.")))
+            .tools(pendingFunctionTool())
+            .build();
+    TestLlm afterModel = TestLlm.create(createTextLlmResponse("After done."));
+    LlmAgent after = LlmAgent.builder().name("after").model(afterModel).build();
+    SequentialAgent pipeline =
+        SequentialAgent.builder().name("pipeline").subAgents(worker, after).build();
+    LlmAgent coordinator = chatRoot(TestLlm.create(transferTo("pipeline")), pipeline);
+    WorkflowSession session =
+        new WorkflowSession(
+            coordinator,
+            ResumabilityConfig.builder().plainTextContinuationAutoResume(true).build());
+    session.advance(go());
+
+    ImmutableList<Event> second =
+        session.turn(answer("approve-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // A legacy sequence stopped at the call, so it takes the answer and runs its later steps; the
+    // delegator routing must keep that.
+    assertThat(lastText(second)).isEqualTo("After done.");
+    assertThat(afterModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void answerToATaskAgentUnderASequence_resumesTheTaskInTheSequence() {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "approve-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    createTextLlmResponse("Worker done.")))
+            .mode(AgentMode.TASK)
+            .tools(pendingFunctionTool())
+            .build();
+    SequentialAgent pipeline = SequentialAgent.builder().name("pipeline").subAgents(worker).build();
+    LlmAgent coordinator = chatRoot(TestLlm.create(transferTo("pipeline")), pipeline);
+    WorkflowSession session = new WorkflowSession(coordinator);
+    session.advance(go());
+
+    ImmutableList<Event> second =
+        session.turn(answer("approve-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The sequence takes the answer, as in Python, and runs the task again inside it.
+    assertThat(lastText(second)).isEqualTo("Worker done.");
+  }
+
+  @Test
+  public void answerToATaskAgentAfterAStepWithoutResumability_runsTheSequenceAgain() {
+    TestLlm preModel =
+        TestLlm.create(createTextLlmResponse("Pre done."), createTextLlmResponse("Pre again."));
+    LlmAgent pre = LlmAgent.builder().name("pre").model(preModel).build();
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "approve-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    createTextLlmResponse("Worker done.")))
+            .mode(AgentMode.TASK)
+            .tools(pendingFunctionTool())
+            .build();
+    SequentialAgent pipeline =
+        SequentialAgent.builder().name("pipeline").subAgents(pre, worker).build();
+    LlmAgent coordinator = chatRoot(TestLlm.create(transferTo("pipeline")), pipeline);
+    WorkflowSession session = new WorkflowSession(coordinator, /* resumable= */ false);
+    session.advance(go());
+
+    ImmutableList<Event> second =
+        session.turn(answer("approve-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The task's delegator, the sequence, takes the answer, as in Python, so its steps run again.
+    assertThat(lastText(second)).isEqualTo("Worker done.");
+    assertThat(preModel.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void answerToATaskAgentUnderAParallelAgent_resumesTheTaskInIt() {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "approve-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    createTextLlmResponse("Worker done.")))
+            .mode(AgentMode.TASK)
+            .tools(pendingFunctionTool())
+            .build();
+    ParallelAgent fanout = ParallelAgent.builder().name("fanout").subAgents(worker).build();
+    TestLlm coordinatorModel = TestLlm.create(transferTo("fanout"));
+    LlmAgent coordinator = chatRoot(coordinatorModel, fanout);
+    WorkflowSession session = new WorkflowSession(coordinator);
+    session.advance(go());
+
+    ImmutableList<Event> second =
+        session.turn(answer("approve-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The parallel agent takes the answer, as in Python, and runs the task again inside it.
+    assertThat(lastText(second)).isEqualTo("Worker done.");
+    assertThat(second.stream().map(Event::author)).contains("fanout");
+    assertThat(coordinatorModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void answerToASingleTurnAgentsLongRunningCall_resumesThroughItsDelegator() {
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "approve-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    createTextLlmResponse("Helper approved.")))
+            .mode(AgentMode.SINGLE_TURN)
+            .tools(pendingFunctionTool())
+            .build();
+    TestLlm coordinatorModel =
+        TestLlm.create(
+            createFunctionCallLlmResponse("h1", "helper", ImmutableMap.of("request", "approve")),
+            createTextLlmResponse("All done."));
+    LlmAgent coordinator = chatRoot(coordinatorModel, helper);
+    WorkflowSession session = new WorkflowSession(coordinator);
+    session.advance(go());
+
+    ImmutableList<Event> second =
+        session.turn(answer("approve-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    assertThat(responseNames(second)).contains("helper");
+    assertThat(lastText(second)).isEqualTo("All done.");
+  }
+
+  @Test
+  public void plainReplyAfterATaskAgentUnderASequence_goesToTheRootInANewInvocation() {
+    LlmAgent worker = task("worker", TestLlm.create(createTextLlmResponse("Which one?")));
+    LlmAgent after =
+        LlmAgent.builder()
+            .name("after")
+            .model(TestLlm.create(createTextLlmResponse("After done.")))
+            .build();
+    SequentialAgent pipeline =
+        SequentialAgent.builder().name("pipeline").subAgents(worker, after).build();
+    TestLlm coordinatorModel =
+        TestLlm.create(transferTo("pipeline"), createTextLlmResponse("Coordinator again."));
+    LlmAgent coordinator = chatRoot(coordinatorModel, pipeline);
+    WorkflowSession session = new WorkflowSession(coordinator);
+    ImmutableList<Event> first = session.turn(go());
+
+    ImmutableList<Event> second = session.turn(userText("the second one"));
+
+    // In a sequence the task agent runs as an agent without a mode, so it leaves no task waiting.
+    assertThat(scopesOf(first, "worker")).containsExactly("");
+    assertThat(lastText(first)).isEqualTo("After done.");
+    assertThat(lastText(second)).isEqualTo("Coordinator again.");
+    assertThat(second.get(0).invocationId()).isNotEqualTo(first.get(0).invocationId());
+  }
+
+  @Test
+  public void plainReplyToATaskThatAsked_joinsTheTasksInvocation() {
+    assertPlainReplyJoinsTheTasksInvocation(/* resumable= */ true);
+  }
+
+  @Test
+  public void plainReplyToATaskThatAskedWithoutResumability_joinsTheTasksInvocation() {
+    assertPlainReplyJoinsTheTasksInvocation(/* resumable= */ false);
+  }
+
+  private static void assertPlainReplyJoinsTheTasksInvocation(boolean resumable) {
+    LlmAgent coordinator =
+        chatRoot(
+            TestLlm.create(delegate("t1", "worker", "do it"), createTextLlmResponse("All done.")),
+            task(
+                "worker",
+                TestLlm.create(createTextLlmResponse("Which one?"), finishTask("f1", "done"))));
+    WorkflowSession session = new WorkflowSession(coordinator, resumable);
+    String pausedInvocation = session.turn(go()).get(0).invocationId();
+
+    ImmutableList<Event> second = session.turn(userText("the second one"));
+
+    assertThat(lastText(second)).isEqualTo("All done.");
+    assertThat(second.stream().map(Event::invocationId).distinct())
+        .containsExactly(pausedInvocation);
+  }
+
+  @Test
+  public void answerToAnotherCallWhileATaskWaits_doesNotJoinTheTasksInvocation() {
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "approve-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    delegate("t1", "worker", "do it"),
+                    createTextLlmResponse("Approved.")))
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            // The answer resumes the coordinator, which leaves the task waiting on the user.
+            .subAgents(task("worker", TestLlm.create(createTextLlmResponse("Which one?"))))
+            .build();
+    WorkflowSession session = new WorkflowSession(coordinator);
+    String firstInvocation = session.turn(userText("approve it")).get(0).invocationId();
+    String pausedInvocation = session.turn(userText("now the task")).get(0).invocationId();
+
+    ImmutableList<Event> unused =
+        session.turn(answer("approve-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The answer goes to its own call's invocation, not to the waiting task's.
+    assertThat(firstInvocation).isNotEqualTo(pausedInvocation);
+    assertThat(
+            session.storedEvents().stream()
+                .filter(event ->
+                    event.functionResponses().stream()
+                        .anyMatch(r -> r.id().filter("approve-1"::equals).isPresent()))
+                .map(Event::invocationId))
+        .containsExactly(firstInvocation);
+  }
+
+  @Test
   public void rootAgentAppWithATaskRoot_staysOnTheClassicFlow() {
     LlmAgent root =
         LlmAgent.builder().name("root").model(TestLlm.create("ok")).mode(AgentMode.TASK).build();
@@ -835,6 +1152,32 @@ public final class RootAgentNodeTest {
     Session session = runner.sessionService().createSession("app", "user").blockingGet();
     return ImmutableList.copyOf(
         runner.runAsync("user", session.id(), message).toList().blockingGet());
+  }
+
+  private static LlmAgent task(String name, TestLlm model) {
+    return LlmAgent.builder().name(name).model(model).mode(AgentMode.TASK).build();
+  }
+
+  private static LlmResponse delegate(String id, String agent, String request) {
+    return createFunctionCallLlmResponse(id, agent, ImmutableMap.of("request", request));
+  }
+
+  private static LlmResponse finishTask(String id, String result) {
+    return createFunctionCallLlmResponse(id, "finish_task", ImmutableMap.of("result", result));
+  }
+
+  private static ImmutableSet<String> scopesOf(List<Event> events, String author) {
+    return events.stream()
+        .filter(event -> event.author().equals(author))
+        .map(event -> event.isolationScope().orElse(""))
+        .collect(toImmutableSet());
+  }
+
+  private static ImmutableSet<String> responseNames(List<Event> events) {
+    return events.stream()
+        .flatMap(event -> event.functionResponses().stream())
+        .flatMap(response -> response.name().stream())
+        .collect(toImmutableSet());
   }
 
   private static LlmResponse transferTo(String agentName) {

@@ -1140,7 +1140,7 @@ public class Runner {
       // A plain reply continues the task that waits on the user, as in ADK Kotlin.
       Event pausedTask =
           newMessage != null
-                  && node != null
+                  && runsOnNodePath()
                   && functionResponseIds(newMessage).stream().allMatch(String::isEmpty)
               ? pausedTaskEvent(session.immutableEvents()).orElse(null)
               : null;
@@ -1953,6 +1953,23 @@ public class Runner {
     return resumabilityConfig != null && resumabilityConfig.isPlainTextContinuationAutoResume();
   }
 
+  /**
+   * Returns the agent that called the outermost task or single-turn agent that {@code agent} runs
+   * inside, or {@code agent} when there is none. That caller resumes the run, as in Python's {@code
+   * _resolve_task_delegator}.
+   */
+  private static BaseAgent taskDelegator(BaseAgent agent, BaseAgent rootAgent) {
+    BaseAgent delegator = agent;
+    for (BaseAgent current = agent;
+        !current.equals(rootAgent) && current.parentAgent() != null;
+        current = current.parentAgent()) {
+      if (LlmAgent.runsAsTool(current)) {
+        delegator = current.parentAgent();
+      }
+    }
+    return delegator;
+  }
+
   /** Returns the agent that should handle the next request based on session history. */
   private BaseAgent findAgentToRun(Session session, BaseAgent rootAgent) {
     return findAgentToRun(session, rootAgent, rootOnNodePath);
@@ -1973,13 +1990,17 @@ public class Runner {
             .flatMap(event -> rootAgent.findAgent(event.author()));
     if (functionCallAuthor.isPresent()) {
       BaseAgent author = functionCallAuthor.get();
-      // A resumable workflow agent that runs as a node paused before its later steps, so it takes
-      // the answer; a non-resumable one ran them, so only the call's author goes on, as in Python.
+      if (asNode) {
+        BaseAgent delegator = taskDelegator(author, rootAgent);
+        // A resumable workflow agent, or a legacy sequence, stopped before its later steps, so it
+        // takes the answer; a non-resumable one ran them, so only the delegator goes on.
+        if (isResumable()) {
+          return topmostWorkflowAgentAncestor(delegator);
+        }
+        return isLegacyResumability() ? topmostSequentialAncestor(delegator) : delegator;
+      }
       if (isLegacyResumability()) {
         return topmostSequentialAncestor(author);
-      }
-      if (asNode && isResumable()) {
-        return topmostWorkflowAgentAncestor(author);
       }
       return author;
     }
@@ -2012,7 +2033,7 @@ public class Runner {
       }
 
       if (this.isTransferableAcrossAgentTree(agent.get())) {
-        return agent.get();
+        return asNode ? taskDelegator(agent.get(), rootAgent) : agent.get();
       }
     }
 
