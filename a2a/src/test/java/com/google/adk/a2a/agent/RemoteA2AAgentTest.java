@@ -21,7 +21,9 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -29,9 +31,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import com.google.adk.a2a.common.A2AClientError;
 import com.google.adk.a2a.common.A2AMetadata;
-import com.google.adk.a2a.converters.DisallowedFileUriException;
+import com.google.adk.a2a.converters.EventConverter;
 import com.google.adk.a2a.converters.FileUriPolicy;
 import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.agents.BaseAgent;
@@ -59,6 +60,7 @@ import io.a2a.client.ClientEvent;
 import io.a2a.client.MessageEvent;
 import io.a2a.client.TaskEvent;
 import io.a2a.client.TaskUpdateEvent;
+import io.a2a.spec.A2AClientException;
 import io.a2a.spec.AgentCapabilities;
 import io.a2a.spec.AgentCard;
 import io.a2a.spec.Artifact;
@@ -492,7 +494,7 @@ public final class RemoteA2AAgentTest {
   }
 
   @Test
-  public void runAsync_withRejectPolicy_failsInvocation() {
+  public void runAsync_withRejectPolicy_endsTurnWithErrorEvent() {
     for (boolean streaming : new boolean[] {true, false}) {
       RemoteA2AAgent agent =
           getAgentBuilder()
@@ -511,10 +513,15 @@ public final class RemoteA2AAgentTest {
           .runAsync(invocationContext)
           .test()
           .awaitDone(5, SECONDS)
-          .assertNoValues()
-          .assertError(A2AClientError.class)
-          .assertError(e -> e.getCause() instanceof DisallowedFileUriException)
-          .assertError(e -> !e.getCause().getMessage().contains("victim"));
+          .assertComplete()
+          .assertValue(event ->
+              event
+                  .errorMessage()
+                  .orElse("")
+                  .equals(
+                      "Failed to convert the remote agent's response"
+                          + " (DisallowedFileUriException)"))
+          .assertValue(event -> event.content().isEmpty());
     }
   }
 
@@ -638,8 +645,13 @@ public final class RemoteA2AAgentTest {
         .runAsync(invocationContext)
         .test()
         .awaitDone(5, SECONDS)
-        .assertError(A2AClientError.class)
-        .assertError(e -> e.getCause() instanceof IllegalArgumentException);
+        .assertComplete()
+        .assertValue(event ->
+            event
+                .errorMessage()
+                .orElse("")
+                .equals(
+                    "Failed to convert the remote agent's response (IllegalArgumentException)"));
   }
 
   @Test
@@ -656,13 +668,14 @@ public final class RemoteA2AAgentTest {
           .runAsync(invocationContext)
           .test()
           .awaitDone(5, SECONDS)
-          .assertError(A2AClientError.class);
+          .assertComplete()
+          .assertValueCount(1);
     } finally {
       // Process-global; reset before asserting so a failure cannot leak it into the rest of the
       // suite.
       RxJavaPlugins.setErrorHandler(previousHandler);
     }
-    // Rethrowing on the subscribe thread would land here via FlowableCreate.
+    // A second signal after the error event would land here.
     assertThat(undeliverable).isEmpty();
   }
 
@@ -678,7 +691,7 @@ public final class RemoteA2AAgentTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> captured.get().accept(unconvertibleEvent(), agentCard));
-    subscriber.assertError(A2AClientError.class);
+    subscriber.assertComplete().assertValue(event -> event.errorMessage().isPresent());
   }
 
   @Test
@@ -702,12 +715,13 @@ public final class RemoteA2AAgentTest {
         .runAsync(invocationContext)
         .test()
         .awaitDone(5, SECONDS)
-        .assertError(A2AClientError.class);
+        .assertComplete()
+        .assertValue(event -> event.errorMessage().isPresent());
     assertThat(escaped.get()).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
-  public void runAsync_whenConversionThrowsOnTransportThread_failsStream()
+  public void runAsync_whenConversionThrowsOnTransportThread_endsTurnWithErrorEvent()
       throws InterruptedException {
     RemoteA2AAgent agent = createAgent();
     CountDownLatch delivered = new CountDownLatch(1);
@@ -741,8 +755,8 @@ public final class RemoteA2AAgentTest {
 
     subscriber
         .awaitDone(5, SECONDS)
-        .assertError(A2AClientError.class)
-        .assertError(e -> e.getCause() instanceof IllegalArgumentException);
+        .assertComplete()
+        .assertValue(event -> event.errorMessage().isPresent());
     deliveryThread.get().join();
     // The failure must also leave the handler, so the transport can tear the connection down.
     assertThat(escaped.get()).isInstanceOf(IllegalArgumentException.class);
@@ -1038,6 +1052,265 @@ public final class RemoteA2AAgentTest {
   }
 
   @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_textReplyToPausedTask_resumesIt() {
+    RemoteA2AAgent agent = createAgent();
+    InvocationContext firstTurn =
+        historyContext(event("user", Part.builder().text("paint it").build()));
+    mockStreamResponse(
+        consumer -> consumer.accept(new TaskEvent(task(TaskState.INPUT_REQUIRED)), agentCard));
+    List<Event> replies = agent.runAsync(firstTurn).take(1).toList().blockingGet();
+
+    var unused =
+        agent
+            .runAsync(
+                historyContext(
+                    ImmutableList.<Event>builder()
+                        .addAll(firstTurn.session().immutableEvents())
+                        .addAll(replies)
+                        .add(event("user", Part.builder().text("blue").build()))
+                        .build()
+                        .toArray(new Event[0])))
+            .take(1)
+            .toList()
+            .blockingGet();
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient, times(2))
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    Message second = messageCaptor.getAllValues().get(1);
+    assertThat(second.getTaskId()).isEqualTo("task-1");
+    assertThat(second.getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  public void runAsync_textReplyAfterCompletedTask_startsNewTask() {
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            recordedTask(TaskState.COMPLETED),
+            event("user", Part.builder().text("again").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isNull();
+    assertThat(message.getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  public void runAsync_textReplyAfterFailedRequest_startsNewTask() {
+    // A failed request may already have resumed the paused task.
+    Event failedRequest =
+        event("remote-agent").toBuilder()
+            .errorMessage("Failed to communicate with the remote agent")
+            .customMetadata(
+                ImmutableList.of(
+                    metadata("a2a:error", "Failed to communicate with the remote agent"),
+                    metadata("a2a:request", "{}")))
+            .build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            recordedTask(TaskState.INPUT_REQUIRED),
+            failedRequest,
+            event("user", Part.builder().text("blue").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isNull();
+  }
+
+  @Test
+  public void runAsync_textReplyAfterFailedRequestWithoutRecordedRequest_startsNewTask() {
+    // The request could not be serialized, but it was sent and may have resumed the task.
+    Event failedRequest =
+        event("remote-agent").toBuilder()
+            .errorMessage("Failed to communicate with the remote agent")
+            .customMetadata(
+                ImmutableList.of(
+                    metadata("a2a:error", "Failed to communicate with the remote agent")))
+            .build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            recordedTask(TaskState.INPUT_REQUIRED),
+            failedRequest,
+            event("user", Part.builder().text("blue").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isNull();
+  }
+
+  @Test
+  public void runAsync_textReplyAfterCallbackError_resumesPausedTask() {
+    // An error event a callback produced records no request, so the paused task stays paused.
+    Event callbackError =
+        event("remote-agent").toBuilder().errorMessage("Rejected by a callback").build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            recordedTask(TaskState.INPUT_REQUIRED),
+            callbackError,
+            event("user", Part.builder().text("blue").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isEqualTo("task-1");
+  }
+
+  @Test
+  public void runAsync_textReplyAfterAnotherAgentsResponse_resumesPausedTask() {
+    Event otherAgentResponse =
+        event("other-agent", Part.builder().text("Looked it up.").build()).toBuilder()
+            .customMetadata(
+                ImmutableList.of(
+                    metadata("a2a:task_id", "task-9"),
+                    metadata("a2a:context_id", "context-9"),
+                    metadata("a2a:response", "{}")))
+            .build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            recordedTask(TaskState.INPUT_REQUIRED),
+            otherAgentResponse,
+            event("user", Part.builder().text("blue").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isEqualTo("task-1");
+    assertThat(message.getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  public void runAsync_pausedTaskWithoutContextId_isNotResumed() {
+    Event pausedWithoutContext =
+        event("remote-agent", Part.builder().text("Which color?").build()).toBuilder()
+            .customMetadata(
+                ImmutableList.of(
+                    metadata("a2a:task_id", "task-1"),
+                    metadata(
+                        "a2a:response",
+                        "{\"task\":{\"id\":\"task-1\",\"contextId\":\"\",\"status\":"
+                            + "{\"state\":\"input-required\"},\"kind\":\"task\"}}")))
+            .build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            pausedWithoutContext,
+            event("user", Part.builder().text("blue").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isNull();
+  }
+
+  @Test
+  public void runAsync_afterFailedTaskResponse_sendsOnlyNewInput() {
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            failedTaskEvent(/* recorded= */ true),
+            event("user", Part.builder().text("again").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(texts(message)).containsExactly("again");
+  }
+
+  @Test
+  public void runAsync_afterFailedTaskResponseWithoutContextId_sendsOnlyNewInput() {
+    Event failedTask =
+        event("remote-agent").toBuilder()
+            .errorMessage("Blocked")
+            .customMetadata(ImmutableList.of(metadata("a2a:response", "{}")))
+            .build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            failedTask,
+            event("user", Part.builder().text("again").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(texts(message)).containsExactly("again");
+  }
+
+  @Test
+  public void runAsync_afterUnrecordedFailedTaskResponse_sendsOnlyNewInput() {
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            failedTaskEvent(/* recorded= */ false),
+            event("user", Part.builder().text("again").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(texts(message)).containsExactly("again");
+  }
+
+  /**
+   * The event for a remote task that failed, whose response is recorded or, as when it could not be
+   * serialized, only its context ID.
+   */
+  private static Event failedTaskEvent(boolean recorded) {
+    ImmutableList.Builder<CustomMetadata> metadata = ImmutableList.builder();
+    metadata.add(metadata("a2a:task_id", "task-1"), metadata("a2a:context_id", "context-1"));
+    if (recorded) {
+      metadata.add(
+          metadata(
+              "a2a:response",
+              "{\"task\":{\"id\":\"task-1\",\"contextId\":\"context-1\",\"status\":"
+                  + "{\"state\":\"failed\"},\"kind\":\"task\"}}"));
+    }
+    return event("remote-agent").toBuilder()
+        .errorMessage("Blocked")
+        .customMetadata(metadata.build())
+        .build();
+  }
+
+  private static ImmutableList<String> texts(Message message) {
+    return message.getParts().stream()
+        .filter(TextPart.class::isInstance)
+        .map(part -> ((TextPart) part).getText())
+        .collect(ImmutableList.toImmutableList());
+  }
+
+  @Test
+  public void runAsync_textReplyAfterUnrecordedResponse_startsNewTask() {
+    // A later response that failed to serialize keeps its context ID but no a2a:response.
+    Event unrecordedResponse =
+        event("remote-agent", Part.builder().text("Painted.").build()).toBuilder()
+            .customMetadata(ImmutableList.of(metadata("a2a:context_id", "context-1")))
+            .build();
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            recordedTask(TaskState.INPUT_REQUIRED),
+            event("user", Part.builder().text("blue").build()),
+            unrecordedResponse,
+            event("user", Part.builder().text("thanks").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isNull();
+    assertThat(message.getContextId()).isEqualTo("context-1");
+  }
+
+  @Test
+  public void runAsync_textReplyToAuthRequiredTask_resumesIt() {
+    InvocationContext context =
+        historyContext(
+            event("user", Part.builder().text("paint it").build()),
+            recordedTask(TaskState.AUTH_REQUIRED),
+            event("user", Part.builder().text("done").build()));
+
+    Message message = sendAndCapture(context);
+
+    assertThat(message.getTaskId()).isEqualTo("task-1");
+  }
+
+  @Test
   public void runAsync_afterRemoteResponse_sendsItsContextId() {
     InvocationContext context =
         historyContext(
@@ -1239,6 +1512,29 @@ public final class RemoteA2AAgentTest {
     return Part.builder()
         .functionCall(FunctionCall.builder().name(name).id(id).build())
         .partMetadata(ImmutableMap.of("adk_type", "function_call"))
+        .build();
+  }
+
+  private static Task task(TaskState state) {
+    return new Task.Builder()
+        .id("task-1")
+        .contextId("context-1")
+        .status(new TaskStatus(state))
+        .build();
+  }
+
+  /** An event recording a Task response in {@code state}, as the agent records it. */
+  private static Event recordedTask(TaskState state) {
+    String response =
+        "{\"task\":{\"id\":\"task-1\",\"contextId\":\"context-1\",\"status\":{\"state\":\""
+            + state.asString()
+            + "\"},\"kind\":\"task\"}}";
+    return event("remote-agent", Part.builder().text("Which color?").build()).toBuilder()
+        .customMetadata(
+            ImmutableList.of(
+                metadata("a2a:task_id", "task-1"),
+                metadata("a2a:context_id", "context-1"),
+                metadata("a2a:response", response)))
         .build();
   }
 
@@ -1588,15 +1884,204 @@ public final class RemoteA2AAgentTest {
   @Test
   public void runAsync_handlesClientError() {
     RemoteA2AAgent agent = createAgent();
-    mockStreamError(new RuntimeException("Connection failed"));
+    mockStreamError(new RuntimeException("Connection failed: secret"));
 
-    agent
-        .runAsync(invocationContext)
-        .test()
-        .awaitDone(5, SECONDS)
-        .assertError(RuntimeException.class)
-        .assertError(
-            e -> e.getCause() != null && e.getCause().getMessage().contains("Connection failed"));
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Event failure = Iterables.getOnlyElement(events);
+    assertThat(failure.author()).isEqualTo("remote-agent");
+    assertThat(failure.errorMessage())
+        .hasValue("Failed to communicate with the remote agent (RuntimeException)");
+    assertThat(metadataValues(failure))
+        .containsEntry(
+            "a2a:error", "Failed to communicate with the remote agent (RuntimeException)");
+    assertRequestMetadata(failure);
+  }
+
+  @Test
+  public void runAsync_whenConversionThrowsFatalError_rethrowsItWithoutEvent() {
+    RemoteA2AAgent agent = createAgent();
+    List<io.a2a.spec.Part<?>> overflowingParts =
+        new AbstractList<>() {
+          @Override
+          public io.a2a.spec.Part<?> get(int index) {
+            throw new StackOverflowError();
+          }
+
+          @Override
+          public int size() {
+            return 1;
+          }
+        };
+    mockStreamResponse(consumer ->
+        consumer.accept(
+            new MessageEvent(
+                new Message.Builder().role(Message.Role.AGENT).parts(overflowingParts).build()),
+            agentCard));
+    List<Event> received = new ArrayList<>();
+    Flowable<Event> events = agent.runAsync(invocationContext);
+
+    assertThrows(StackOverflowError.class, () -> events.subscribe(received::add));
+    assertThat(received).isEmpty();
+  }
+
+  @Test
+  public void runAsync_whenSendMessageThrowsFatalError_rethrowsIt() throws Exception {
+    RemoteA2AAgent agent = createAgent();
+    doThrow(new StackOverflowError())
+        .when(mockClient)
+        .sendMessage(any(Message.class), anyList(), any(), any());
+
+    Flowable<Event> events = agent.runAsync(invocationContext);
+
+    assertThrows(StackOverflowError.class, events::test);
+  }
+
+  private static ImmutableMap<String, String> metadataValues(Event event) {
+    return event.customMetadata().orElse(ImmutableList.of()).stream()
+        .filter(m -> m.key().isPresent() && m.stringValue().isPresent())
+        .collect(ImmutableMap.toImmutableMap(m -> m.key().get(), m -> m.stringValue().get()));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_streamEndsAfterFinalEvent_completesOnce() {
+    RemoteA2AAgent agent = createAgent();
+    doAnswer(
+            invocation -> {
+              List<BiConsumer<ClientEvent, AgentCard>> consumers = invocation.getArgument(1);
+              Consumer<Throwable> errorConsumer = invocation.getArgument(2);
+              consumers.get(0).accept(createFinalEvent("Done"), agentCard);
+              errorConsumer.accept(null);
+              return null;
+            })
+        .when(mockClient)
+        .sendMessage(any(Message.class), any(List.class), any(Consumer.class), any());
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(events).hasSize(1);
+    assertText(events.get(0), "Done");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_streamEndsBeforeTaskFinishes_endsTurnWithErrorEvent() {
+    RemoteA2AAgent agent = createAgent();
+    doAnswer(
+            invocation -> {
+              List<BiConsumer<ClientEvent, AgentCard>> consumers = invocation.getArgument(1);
+              Consumer<Throwable> errorConsumer = invocation.getArgument(2);
+              consumers.get(0).accept(createPartialEvent("Half an ans", true, false), agentCard);
+              errorConsumer.accept(null);
+              return null;
+            })
+        .when(mockClient)
+        .sendMessage(any(Message.class), any(List.class), any(Consumer.class), any());
+
+    List<Event> events =
+        agent.runAsync(invocationContext).test().awaitDone(5, SECONDS).assertComplete().values();
+
+    assertThat(events).hasSize(3);
+    assertText(events.get(1), "Half an ans"); // the buffered text, flushed
+    Event failure = events.get(2);
+    assertThat(failure.errorMessage())
+        .hasValue("The remote agent's stream ended before its task finished");
+    assertThat(EventConverter.contextId(failure)).isEqualTo("context-1");
+    assertRequestMetadata(failure);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_streamEndsAfterMessage_completesWithoutError() {
+    RemoteA2AAgent agent = createAgent();
+    doAnswer(
+            invocation -> {
+              List<BiConsumer<ClientEvent, AgentCard>> consumers = invocation.getArgument(1);
+              Consumer<Throwable> errorConsumer = invocation.getArgument(2);
+              consumers.get(0).accept(createMessageEvent("Hi there"), agentCard);
+              errorConsumer.accept(null);
+              return null;
+            })
+        .when(mockClient)
+        .sendMessage(any(Message.class), any(List.class), any(Consumer.class), any());
+
+    List<Event> events =
+        agent.runAsync(invocationContext).test().awaitDone(5, SECONDS).assertComplete().values();
+
+    assertThat(events).hasSize(1);
+    assertThat(events.get(0).errorMessage()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_whenSendMessageThrows_endsTurnWithErrorEvent() throws Exception {
+    RemoteA2AAgent agent = createAgent();
+    doThrow(new A2AClientException("Task not found"))
+        .when(mockClient)
+        .sendMessage(any(Message.class), anyList(), any(), any());
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(Iterables.getOnlyElement(events).errorMessage())
+        .hasValue("Failed to communicate with the remote agent (A2AClientException)");
+  }
+
+  @Test
+  public void runAsync_failedReplyToPausedTask_nextReplyStartsNewTask() {
+    // Turn 1 pauses task-1 for input; the remote then rejects every request naming it.
+    List<String> sentTaskIds = new ArrayList<>();
+    List<List<String>> sentTexts = new ArrayList<>();
+    doAnswer(
+            invocation -> {
+              Message message = invocation.getArgument(0);
+              sentTaskIds.add(message.getTaskId());
+              sentTexts.add(
+                  message.getParts().stream()
+                      .filter(TextPart.class::isInstance)
+                      .map(part -> ((TextPart) part).getText())
+                      .collect(ImmutableList.toImmutableList()));
+              List<BiConsumer<ClientEvent, AgentCard>> consumers = invocation.getArgument(1);
+              Consumer<Throwable> errorConsumer = invocation.getArgument(2);
+              if (message.getTaskId() != null) {
+                errorConsumer.accept(new RuntimeException("Task not found"));
+              } else if (sentTaskIds.size() == 1) {
+                consumers.get(0).accept(inputRequiredEvent(), agentCard);
+              } else {
+                consumers.get(0).accept(createFinalEvent("Painted."), agentCard);
+              }
+              return null;
+            })
+        .when(mockClient)
+        .sendMessage(any(Message.class), anyList(), any(), any());
+    InMemoryRunner runner = new InMemoryRunner(createAgent());
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    for (String text : ImmutableList.of("paint it", "blue", "red", "green")) {
+      var unused =
+          runner
+              .runAsync("user", session.id(), Content.fromParts(Part.fromText(text)))
+              .toList()
+              .blockingGet();
+    }
+
+    assertThat(sentTaskIds).containsExactly(null, "task-1", null, null).inOrder();
+    // The failed turn's input was maybe never received, so the next turn sends it again.
+    assertThat(sentTexts.get(2)).containsExactly("blue", "red").inOrder();
+    assertThat(sentTexts.get(3)).containsExactly("green");
+  }
+
+  private static ClientEvent inputRequiredEvent() {
+    TaskStatus status =
+        new TaskStatus(
+            TaskState.INPUT_REQUIRED,
+            new Message.Builder()
+                .role(Message.Role.AGENT)
+                .parts(ImmutableList.of(new TextPart("Which color?")))
+                .build(),
+            null);
+    Task task = new Task.Builder().id("task-1").contextId("context-1").status(status).build();
+    return new TaskUpdateEvent(
+        task, new TaskStatusUpdateEvent("task-1", status, "context-1", true, null));
   }
 
   private ClientEvent createPartialEvent(String text, boolean append, boolean lastChunk) {

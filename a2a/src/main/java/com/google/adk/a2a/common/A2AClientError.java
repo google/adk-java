@@ -15,7 +15,13 @@
  */
 package com.google.adk.a2a.common;
 
-/** Exception thrown when the A2A client encounters an error. */
+/**
+ * Exception that {@code RemoteA2AAgent} threw when the A2A client encountered an error.
+ *
+ * @deprecated {@code RemoteA2AAgent} now ends the turn with an event whose {@code errorMessage} is
+ *     set instead of throwing this exception.
+ */
+@Deprecated
 public class A2AClientError extends RuntimeException {
   public A2AClientError(String message) {
     super(message);

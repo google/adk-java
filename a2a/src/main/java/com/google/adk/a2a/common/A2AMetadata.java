@@ -22,7 +22,8 @@ public final class A2AMetadata {
   public enum Key {
     REQUEST("a2a:request"),
     RESPONSE("a2a:response"),
-    AGGREGATED("a2a:aggregated");
+    AGGREGATED("a2a:aggregated"),
+    ERROR("a2a:error");
 
     private final String value;
 
