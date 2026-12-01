@@ -196,6 +196,35 @@ public final class LlmAgentTaskModeTest {
   }
 
   @Test
+  public void taskAgentWithAnAnyOfBranchOmittingAParentKey_finishesWithTheAnswer() {
+    Schema text = Schema.builder().type("STRING").build();
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("kind", text, "a", text, "note", text))
+            .anyOf(
+                ImmutableList.of(
+                    Schema.builder()
+                        .properties(
+                            ImmutableMap.of(
+                                "kind",
+                                Schema.builder().type("STRING").enum_("A").build(),
+                                "a",
+                                text))
+                        .required(ImmutableList.of("kind", "a"))
+                        .build()))
+            .build();
+    ImmutableMap<String, Object> answer = ImmutableMap.of("kind", "A", "a", "x", "note", "hi");
+    TestLlm model = TestLlm.create(finishTask(answer));
+    LlmAgent task = task(model).outputSchema(schema).build();
+
+    ImmutableList<Event> events = new WorkflowSession(withSuccessor(task)).turn(go());
+
+    assertThat(outputEventAt(events, "wf@1/after@1").output())
+        .hasValue(ImmutableMap.of("received", answer));
+  }
+
+  @Test
   public void taskAgentWithANonObjectOutputSchema_takesItsOutputUnderResult() {
     Schema text = Schema.builder().type("STRING").build();
     TestLlm model = TestLlm.create(finishTask(ImmutableMap.of("result", "Paris")));
@@ -266,7 +295,8 @@ public final class LlmAgentTaskModeTest {
     assertThat(errorsIn(model.getLastRequest().contents()))
         .containsExactly(
             "Invoking `finish_task()` failed due to validation errors:\n"
-                + "finish_task argument 'result': an item does not match the schema's items\n"
+                + "finish_task argument 'result': an item does not match the schema's items: it"
+                + " is not one of the schema's enum values\n"
                 + "You could retry calling this tool, but it is IMPORTANT for you to provide all"
                 + " the mandatory parameters with correct types.");
     assertThat(outputEventAt(events, "wf@1/after@1").output())
