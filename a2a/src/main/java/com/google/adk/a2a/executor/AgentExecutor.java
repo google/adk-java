@@ -17,6 +17,7 @@ package com.google.adk.a2a.executor;
 
 import static java.util.Objects.requireNonNull;
 
+import com.google.adk.a2a.converters.DisallowedFileUriException;
 import com.google.adk.a2a.converters.EventConverter;
 import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.agents.BaseAgent;
@@ -40,6 +41,7 @@ import io.a2a.server.events.EventQueue;
 import io.a2a.server.tasks.TaskUpdater;
 import io.a2a.spec.Artifact;
 import io.a2a.spec.InvalidAgentResponseError;
+import io.a2a.spec.InvalidParamsError;
 import io.a2a.spec.Message;
 import io.a2a.spec.MessageSendParams;
 import io.a2a.spec.Part;
@@ -83,6 +85,7 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
   private final Map<String, Disposable> activeTasks = new ConcurrentHashMap<>();
   private final Runner.Builder runnerBuilder;
   private final AgentExecutorConfig agentExecutorConfig;
+  private final String appName;
 
   private AgentExecutor(
       App app,
@@ -107,8 +110,8 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
     if (app != null) {
       this.runnerBuilder.app(app);
     }
-    // Check that the runner is configured correctly and can be built.
-    var unused = runnerBuilder.build();
+    // Build once to validate the runner and read the resolved appName (which may come from App).
+    this.appName = runnerBuilder.build().appName();
   }
 
   /** Builder for {@link AgentExecutor}. */
@@ -197,6 +200,23 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
     if (message == null) {
       throw new IllegalArgumentException("Message cannot be null");
     }
+    if (ctx.getContextId().contains("/") && agentExecutorConfig.allowsOwnArtifacts()) {
+      // A "/" in a session id would let one session's artifact path pass for another's.
+      rejectRequest(ctx, eventQueue, "Context ids must not contain '/'");
+      return;
+    }
+    // Convert before submitting the task, so a rejected request leaves no task behind.
+    Content content;
+    try {
+      content =
+          PartConverter.messageToContent(
+              message,
+              agentExecutorConfig.effectivePartConverter(
+                  appName, getUserId(ctx), ctx.getContextId()));
+    } catch (DisallowedFileUriException e) {
+      rejectRequest(ctx, eventQueue, e.getMessage());
+      return;
+    }
     // Submits a new task if there is no active task.
     if (ctx.getTask() == null) {
       updater.submit();
@@ -208,7 +228,6 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
       throw new IllegalStateException(String.format("Task %s already running", ctx.getTaskId()));
     }
     EventProcessor p = new EventProcessor(agentExecutorConfig.outputMode());
-    Content content = PartConverter.messageToContent(message);
     Single<Boolean> skipExecution =
         agentExecutorConfig.beforeExecuteCallback() != null
             ? agentExecutorConfig.beforeExecuteCallback().call(ctx)
@@ -287,6 +306,17 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
     if (d != null) {
       d.dispose(); // Stops all streams in the CompositeDisposable
     }
+  }
+
+  /** Answers this request with invalid params, without starting or touching a task. */
+  private static void rejectRequest(RequestContext ctx, EventQueue eventQueue, String message) {
+    InvalidParamsError error = new InvalidParamsError(message);
+    if (ctx.getTask() != null) {
+      // A follow-up shares the task's queue; enqueueing would end other streams of the task.
+      throw error;
+    }
+    // Enqueued: thrown, it would reach streaming callers as InternalError.
+    eventQueue.enqueueEvent(error);
   }
 
   private String getUserId(RequestContext ctx) {

@@ -16,10 +16,12 @@
 
 package com.google.adk.a2a.converters;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.joining;
+import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
@@ -31,17 +33,22 @@ import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
+import com.google.genai.types.FileData;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.GroundingMetadata;
+import io.a2a.client.ClientEvent;
 import io.a2a.client.MessageEvent;
+import io.a2a.client.TaskEvent;
 import io.a2a.client.TaskUpdateEvent;
 import io.a2a.spec.Artifact;
 import io.a2a.spec.DataPart;
 import io.a2a.spec.FilePart;
 import io.a2a.spec.FileWithBytes;
+import io.a2a.spec.FileWithUri;
 import io.a2a.spec.Message;
 import io.a2a.spec.Task;
 import io.a2a.spec.TaskArtifactUpdateEvent;
@@ -109,6 +116,143 @@ public final class ResponseConverterTest {
     return new TaskUpdateEvent(
         testTask().status(status).build(),
         testTaskStatusUpdateEvent().isFinal(isFinal).status(status).build());
+  }
+
+  private static final String PEER_URI = "gs://peer-artifacts/app/report.pdf";
+  // Admitted by the default policy but not by ALLOW_PEER, so the two paths differ.
+  private static final String OTHER_URI = "gs://elsewhere/app/report.pdf";
+  private static final A2APartConverter ALLOW_PEER =
+      PartConverter.defaultConverter(FileUriPolicy.allowPrefixes("gs://peer-artifacts/"));
+
+  private static FilePart peerFilePart() {
+    return filePart(PEER_URI);
+  }
+
+  private static FilePart filePart(String uri) {
+    return new FilePart(new FileWithUri("application/pdf", "report.pdf", uri));
+  }
+
+  private static ImmutableList<String> fileUris(Event event) {
+    return event.content().flatMap(Content::parts).orElse(ImmutableList.of()).stream()
+        .flatMap(part -> part.fileData().flatMap(FileData::fileUri).stream())
+        .collect(toImmutableList());
+  }
+
+  @Test
+  public void clientEventToEvent_withConverter_appliesItToEveryEventKind() {
+    ImmutableList<io.a2a.spec.Part<?>> parts =
+        ImmutableList.of(peerFilePart(), filePart(OTHER_URI));
+    Message message =
+        new Message.Builder().messageId("msg-1").role(Message.Role.AGENT).parts(parts).build();
+    Artifact artifact = new Artifact.Builder().artifactId("artifact-1").parts(parts).build();
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .artifacts(ImmutableList.of(artifact))
+            .build();
+    Task taskWithStatusMessage =
+        testTask()
+            .status(
+                new TaskStatus(
+                    TaskState.COMPLETED,
+                    new Message.Builder()
+                        .messageId("status-1")
+                        .role(Message.Role.AGENT)
+                        .parts(parts)
+                        .build(),
+                    null))
+            .build();
+    TaskUpdateEvent statusUpdate =
+        statusUpdateEvent(TaskState.COMPLETED, true, peerFilePart(), filePart(OTHER_URI));
+    TaskUpdateEvent artifactUpdate =
+        new TaskUpdateEvent(
+            task,
+            new TaskArtifactUpdateEvent.Builder()
+                .lastChunk(true)
+                .contextId("context-1")
+                .artifact(artifact)
+                .taskId("task-id-1")
+                .build());
+    ImmutableList<ClientEvent> events =
+        ImmutableList.of(
+            new MessageEvent(message),
+            new TaskEvent(task),
+            new TaskEvent(taskWithStatusMessage),
+            statusUpdate,
+            artifactUpdate);
+
+    for (ClientEvent clientEvent : events) {
+      Event withDefault =
+          ResponseConverter.clientEventToEvent(clientEvent, invocationContext).get();
+      Event withConverter =
+          ResponseConverter.clientEventToEvent(clientEvent, invocationContext, ALLOW_PEER).get();
+
+      assertWithMessage("default, %s", clientEvent.getClass().getSimpleName())
+          .that(fileUris(withDefault))
+          .containsExactly(PEER_URI, OTHER_URI);
+      assertWithMessage("converter, %s", clientEvent.getClass().getSimpleName())
+          .that(fileUris(withConverter))
+          .containsExactly(PEER_URI);
+    }
+  }
+
+  @Test
+  public void messageToEvent_pendingWithConverter_marksConvertedPartsAsThoughts() {
+    Message message =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.AGENT)
+            .parts(ImmutableList.of(peerFilePart(), filePart(OTHER_URI)))
+            .build();
+
+    Event event =
+        ResponseConverter.messageToEvent(
+            message, invocationContext, /* isPending= */ true, ALLOW_PEER);
+
+    ImmutableList<com.google.genai.types.Part> parts =
+        ImmutableList.copyOf(event.content().get().parts().get());
+    assertThat(fileUris(event)).containsExactly(PEER_URI);
+    assertThat(parts.get(1).text().get()).contains("file reference not loaded");
+    assertThat(parts.stream().allMatch(part -> part.thought().orElse(false))).isTrue();
+  }
+
+  @Test
+  public void artifactToEvent_withConverterReturningSeveralParts_keepsAllAndTracksLongRunning() {
+    DataPart call =
+        new DataPart(
+            ImmutableMap.of("name", "approve", "id", "call-1", "args", ImmutableMap.of()),
+            ImmutableMap.of(
+                A2AMetadataKey.TYPE.getType(),
+                A2ADataPartMetadataType.FUNCTION_CALL.getType(),
+                A2AMetadataKey.IS_LONG_RUNNING.getType(),
+                true));
+    A2APartConverter duplicate =
+        a2aPart -> {
+          com.google.genai.types.Part converted =
+              PartConverter.defaultConverter(FileUriPolicy.defaultPolicy()).convert(a2aPart).get(0);
+          return ImmutableList.of(converted, converted);
+        };
+    Artifact artifact =
+        new Artifact.Builder().artifactId("artifact-1").parts(ImmutableList.of(call)).build();
+
+    Event event = ResponseConverter.artifactToEvent(artifact, invocationContext, duplicate);
+
+    assertThat(event.content().get().parts().get()).hasSize(2);
+    assertThat(event.longRunningToolIds()).hasValue(ImmutableSet.of("call-1"));
+  }
+
+  @Test
+  public void messageToEvent_withNullConverter_throws() {
+    Message message =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.AGENT)
+            .parts(ImmutableList.of(new TextPart("hi")))
+            .build();
+
+    assertThrows(
+        NullPointerException.class,
+        () -> ResponseConverter.messageToEvent(message, invocationContext, null));
   }
 
   @Test
@@ -690,6 +834,23 @@ public final class ResponseConverterTest {
     assertThat(event.content().get().parts().get().stream().map(p -> p.text().orElse(null)))
         .containsExactly("before", "after")
         .inOrder();
+  }
+
+  @Test
+  public void messageToEvent_withRejectedFileUri_throwsInsteadOfSkipping() {
+    Message a2aMessage =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.AGENT)
+            .parts(ImmutableList.of(new TextPart("before"), peerFilePart()))
+            .build();
+    A2APartConverter reject =
+        PartConverter.defaultConverter(
+            FileUriPolicy.builder().onDisallowed(FileUriPolicy.DisallowedAction.REJECT).build());
+
+    assertThrows(
+        DisallowedFileUriException.class,
+        () -> ResponseConverter.messageToEvent(a2aMessage, invocationContext, reject));
   }
 
   @Test

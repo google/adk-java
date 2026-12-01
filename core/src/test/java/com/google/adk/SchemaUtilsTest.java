@@ -40,6 +40,45 @@ public final class SchemaUtilsTest {
   private static final Schema INTEGER = Schema.builder().type("INTEGER").build();
   private static final Schema STRING = Schema.builder().type("STRING").build();
 
+  private static final Schema ERROR_WITH_CODE =
+      Schema.builder()
+          .type("OBJECT")
+          .properties(
+              ImmutableMap.of(
+                  "code",
+                  Schema.builder()
+                      .type("STRING")
+                      .enum_(ImmutableList.of("TOOL_FAILURE", "TIMEOUT"))
+                      .build()))
+          .build();
+
+  /** Structured like a required proto oneof schema: each field has an anyOf member requiring it. */
+  private static final Schema RESULT_OR_ERROR =
+      Schema.builder()
+          .type("OBJECT")
+          .properties(ImmutableMap.of("result", STRING, "error", ERROR_WITH_CODE))
+          .anyOf(
+              ImmutableList.of(
+                  Schema.builder()
+                      .type("OBJECT")
+                      .properties(ImmutableMap.of("result", STRING))
+                      .required(ImmutableList.of("result"))
+                      .build(),
+                  Schema.builder()
+                      .type("OBJECT")
+                      .properties(ImmutableMap.of("error", ERROR_WITH_CODE))
+                      .required(ImmutableList.of("error"))
+                      .build()))
+          .build();
+
+  /** An object whose {@code kind} picks the anyOf member; each member lists only some keys. */
+  private static final Schema KIND_A_OR_B =
+      Schema.builder()
+          .type("OBJECT")
+          .properties(ImmutableMap.of("kind", STRING, "a", STRING, "b", STRING, "note", STRING))
+          .anyOf(ImmutableList.of(kindMember("A", "a"), kindMember("B", "b")))
+          .build();
+
   @Test
   public void validateMapOnSchema_nullableField_allowsNull() {
     Schema schema =
@@ -377,6 +416,103 @@ public final class SchemaUtilsTest {
   }
 
   @Test
+  public void findMismatch_nestedPropertyOutsideItsEnum_namesThePathAndTheEnum() {
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("error", ERROR_WITH_CODE))
+            .build();
+
+    Optional<String> mismatch =
+        SchemaUtils.findMismatch(ImmutableMap.of("error", ImmutableMap.of("code", "zzz")), schema);
+
+    assertThat(mismatch)
+        .hasValue(
+            "property 'error.code' does not match its schema: it is not one of the schema's enum"
+                + " values");
+  }
+
+  @Test
+  public void findMismatch_itemOfATypedListPropertyOutsideItsEnum_explainsTheItem() {
+    Schema color = Schema.builder().type("STRING").enum_(ImmutableList.of("red", "green")).build();
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of("colors", Schema.builder().type("ARRAY").items(color).build()))
+            .build();
+
+    Optional<String> mismatch =
+        SchemaUtils.findMismatch(ImmutableMap.of("colors", ImmutableList.of("red", "zzz")), schema);
+
+    assertThat(mismatch)
+        .hasValue(
+            "property 'colors' does not match its schema: an item does not match the schema's"
+                + " items: it is not one of the schema's enum values");
+  }
+
+  @Test
+  public void findMismatch_noAnyOfAlternativeMatches_explainsTheOneWithItsRequiredKeys() {
+    Optional<String> mismatch =
+        SchemaUtils.findMismatch(
+            ImmutableMap.of("error", ImmutableMap.of("code", "zzz")), RESULT_OR_ERROR);
+
+    assertThat(mismatch)
+        .hasValue(
+            "it matches none of the schema's anyOf alternatives; the closest one fails: property"
+                + " 'error.code' does not match its schema: it is not one of the schema's enum"
+                + " values");
+  }
+
+  @Test
+  public void findMismatch_anyOfAlternativesWithAsManyRequiredKeysPresent_keepsTheGeneralReason() {
+    Optional<String> mismatch =
+        SchemaUtils.findMismatch(
+            ImmutableMap.of("result", 1, "error", ImmutableMap.of("code", "zzz")), RESULT_OR_ERROR);
+
+    assertThat(mismatch).hasValue("it matches none of the schema's anyOf alternatives");
+  }
+
+  @Test
+  public void findMismatch_noAnyOfAlternativeMatches_explainsTheOneRequiringMostKeys() {
+    Schema kindA =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "kind", Schema.builder().type("STRING").enum_(ImmutableList.of("A")).build()))
+            .required(ImmutableList.of("kind"))
+            .build();
+    Schema kindBWithCount =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "kind",
+                    Schema.builder().type("STRING").enum_(ImmutableList.of("B")).build(),
+                    "count",
+                    INTEGER))
+            .required(ImmutableList.of("kind", "count"))
+            .build();
+    Schema schema = Schema.builder().anyOf(ImmutableList.of(kindA, kindBWithCount)).build();
+
+    Optional<String> mismatch =
+        SchemaUtils.findMismatch(ImmutableMap.of("kind", "B", "count", "many"), schema);
+
+    assertThat(mismatch)
+        .hasValue(
+            "it matches none of the schema's anyOf alternatives; the closest one fails: property"
+                + " 'count' does not match its schema: it is not of the schema's type INTEGER");
+  }
+
+  @Test
+  public void findMismatch_noAnyOfAlternativeHasItsRequiredKeys_keepsTheGeneralReason() {
+    Optional<String> mismatch = SchemaUtils.findMismatch(ImmutableMap.of(), RESULT_OR_ERROR);
+
+    assertThat(mismatch).hasValue("it matches none of the schema's anyOf alternatives");
+  }
+
+  @Test
   public void findMismatch_mapAgainstAnUntypedEnumAlternative_checksTheEnum() {
     Schema object =
         Schema.builder()
@@ -389,7 +525,7 @@ public final class SchemaUtilsTest {
 
     Optional<String> mismatch = SchemaUtils.findMismatch(ImmutableMap.of("wrong", 1), schema);
 
-    assertThat(mismatch.orElseThrow()).contains("anyOf");
+    assertThat(mismatch).hasValue("it matches none of the schema's anyOf alternatives");
     assertThat(SchemaUtils.findMismatch(ImmutableMap.of("x", 1), schema)).isEmpty();
   }
 
@@ -408,6 +544,170 @@ public final class SchemaUtilsTest {
   @Test
   public void findMismatch_mapForANonObjectSchema_explainsIt() {
     assertThat(SchemaUtils.findMismatch(ImmutableMap.of("a", 1), INTEGER)).isPresent();
+  }
+
+  @Test
+  public void findMismatch_anyOfMemberOmittingAParentKey_matches() {
+    Optional<String> mismatch =
+        SchemaUtils.findMismatch(ImmutableMap.of("kind", "A", "a", "x", "note", "hi"), KIND_A_OR_B);
+
+    assertThat(mismatch).isEmpty();
+  }
+
+  @Test
+  public void findMismatch_keyNoSchemaInTheUnionDeclares_explainsItWithoutNamingIt() {
+    Optional<String> mismatch =
+        SchemaUtils.findMismatch(
+            ImmutableMap.of("kind", "A", "a", "x", "secret_key", "hi"), KIND_A_OR_B);
+
+    assertThat(mismatch.orElseThrow()).doesNotContain("secret_key");
+  }
+
+  @Test
+  public void findMismatch_keyOnlyTheMatchingMemberDeclares_checksItAgainstTheMember() {
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("kind", STRING))
+            .anyOf(ImmutableList.of(kindMember("A", "a"), kindMember("B", "b")))
+            .build();
+
+    assertThat(SchemaUtils.findMismatch(ImmutableMap.of("kind", "A", "a", "x"), schema)).isEmpty();
+    assertThat(SchemaUtils.findMismatch(ImmutableMap.of("kind", "A", "a", 1), schema)).isPresent();
+    // A key that only another member declares does not belong to this one.
+    assertThat(SchemaUtils.findMismatch(ImmutableMap.of("kind", "A", "a", "x", "b", "y"), schema))
+        .isPresent();
+  }
+
+  @Test
+  public void findMismatch_openMemberBeforeOneDeclaringTheKey_matches() {
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("a", STRING))
+            .anyOf(
+                ImmutableList.of(
+                    Schema.builder().required(ImmutableList.of("a")).build(),
+                    Schema.builder().properties(ImmutableMap.of("b", STRING)).build()))
+            .build();
+
+    Optional<String> mismatch =
+        SchemaUtils.findMismatch(ImmutableMap.of("a", "x", "b", "y"), schema);
+
+    assertThat(mismatch).isEmpty();
+  }
+
+  @Test
+  public void findMismatch_keyANestedMemberDeclares_matchesInEitherOrder() {
+    Schema open = Schema.builder().required(ImmutableList.of("a")).build();
+    Schema leaf = Schema.builder().properties(ImmutableMap.of("b", STRING)).build();
+    ImmutableMap<String, Object> value = ImmutableMap.of("a", "x", "b", "y");
+
+    for (ImmutableList<Schema> members :
+        ImmutableList.of(ImmutableList.of(open, leaf), ImmutableList.of(leaf, open))) {
+      Schema schema =
+          Schema.builder()
+              .type("OBJECT")
+              .properties(ImmutableMap.of("a", STRING))
+              .anyOf(ImmutableList.of(Schema.builder().anyOf(members).build()))
+              .build();
+
+      assertThat(SchemaUtils.findMismatch(value, schema)).isEmpty();
+    }
+  }
+
+  @Test
+  public void parseModelOutput_alternativeWhoseMemberOmitsAParentKey_getsItsDefaults() {
+    Schema withDefault =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "kind", STRING,
+                    "a", STRING,
+                    "tag", STRING,
+                    "note", Schema.builder().type("STRING").default_("none").build()))
+            .anyOf(ImmutableList.of(kindMember("A", "a")))
+            .build();
+    Schema schema =
+        Schema.builder()
+            .anyOf(ImmutableList.of(withDefault, Schema.builder().type("NULL").build()))
+            .build();
+
+    Object output =
+        SchemaUtils.parseModelOutput("{\"kind\":\"A\",\"a\":\"x\",\"tag\":\"t\"}", schema);
+
+    assertThat(output)
+        .isEqualTo(ImmutableMap.of("kind", "A", "a", "x", "tag", "t", "note", "none"));
+  }
+
+  @Test
+  public void findMismatch_unionWithoutKeyChecks_stopsAtTheFirstMatch() {
+    // Nothing here declares keys, so the open first member settles it; trying the second, whose
+    // branches multiply out to 2^40, would not finish.
+    Schema multiplying =
+        Schema.builder()
+            .properties(ImmutableMap.of("z", STRING))
+            .required(ImmutableList.of("z"))
+            .build();
+    for (int i = 0; i < 40; i++) {
+      multiplying = Schema.builder().anyOf(ImmutableList.of(multiplying, multiplying)).build();
+    }
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .anyOf(
+                ImmutableList.of(
+                    Schema.builder().required(ImmutableList.of("a")).build(), multiplying))
+            .build();
+
+    assertThat(SchemaUtils.findMismatch(ImmutableMap.of("a", "x"), schema)).isEmpty();
+  }
+
+  @Test
+  public void valueWithDefaults_followsTheAlternativeWhoseMemberEnumMatches() {
+    Schema extraForA =
+        Schema.builder()
+            .properties(
+                ImmutableMap.of(
+                    "kind",
+                    Schema.builder().type("STRING").enum_(ImmutableList.of("A")).build(),
+                    "extra",
+                    STRING))
+            .build();
+    Schema first =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "kind", STRING, "note", Schema.builder().type("STRING").default_("1").build()))
+            .anyOf(
+                ImmutableList.of(
+                    Schema.builder().required(ImmutableList.of("kind")).build(), extraForA))
+            .build();
+    Schema second =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "kind", STRING,
+                    "extra", STRING,
+                    "note", Schema.builder().type("STRING").default_("2").build()))
+            .build();
+    Schema schema = Schema.builder().anyOf(ImmutableList.of(first, second)).build();
+
+    Object filled =
+        SchemaUtils.valueWithDefaults(ImmutableMap.of("kind", "B", "extra", "y"), schema);
+
+    assertThat(filled).isEqualTo(ImmutableMap.of("kind", "B", "extra", "y", "note", "2"));
+  }
+
+  @Test
+  public void parseModelOutput_anyOfMemberOmittingAParentKey_parsesIt() {
+    Object output =
+        SchemaUtils.parseModelOutput("{\"kind\":\"A\",\"a\":\"x\",\"note\":\"hi\"}", KIND_A_OR_B);
+
+    assertThat(output).isEqualTo(ImmutableMap.of("kind", "A", "a", "x", "note", "hi"));
   }
 
   @Test
@@ -927,6 +1227,19 @@ public final class SchemaUtilsTest {
         .type("OBJECT")
         .properties(ImmutableMap.of(key, INTEGER, "x", defaulted(STRING, x)))
         .required(ImmutableList.of(key))
+        .build();
+  }
+
+  /** Returns an anyOf member that takes {@code kind} and requires it with {@code key}. */
+  private static Schema kindMember(String kind, String key) {
+    return Schema.builder()
+        .properties(
+            ImmutableMap.of(
+                "kind",
+                Schema.builder().type("STRING").enum_(ImmutableList.of(kind)).build(),
+                key,
+                STRING))
+        .required(ImmutableList.of("kind", key))
         .build();
   }
 }
