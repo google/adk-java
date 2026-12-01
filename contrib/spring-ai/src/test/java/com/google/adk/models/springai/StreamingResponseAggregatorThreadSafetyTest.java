@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Test;
  * <p>These tests verify that the aggregator correctly handles concurrent access from multiple
  * threads without data corruption or race conditions.
  */
+@SuppressWarnings("deprecation") // Tests the deprecated class itself.
 class StreamingResponseAggregatorThreadSafetyTest {
 
   @Test
