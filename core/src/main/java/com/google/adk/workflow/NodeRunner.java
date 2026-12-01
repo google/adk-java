@@ -23,6 +23,7 @@ import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.base.Strings.nullToEmpty;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
+import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.annotations.Experimental;
@@ -30,6 +31,7 @@ import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.telemetry.Tracing;
 import com.google.adk.workflow.ResumeScan.Interception;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -52,6 +54,8 @@ import io.reactivex.rxjava3.processors.UnicastProcessor;
 import io.reactivex.rxjava3.subjects.CompletableSubject;
 import io.reactivex.rxjava3.subjects.SingleSubject;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
@@ -106,6 +110,7 @@ public final class NodeRunner {
   private final boolean checkInput;
   private final @Nullable NodeExecutionState topLevelPeer;
   private final @Nullable ActivationScope enclosingScope;
+  private final @Nullable String basePath;
 
   private NodeRunner(Builder builder) {
     checkState(builder.node != null, "A node runner needs a node.");
@@ -134,6 +139,7 @@ public final class NodeRunner {
     this.checkInput = builder.checkInput;
     this.topLevelPeer = builder.topLevelPeer;
     this.enclosingScope = builder.enclosingScope;
+    this.basePath = builder.basePath;
   }
 
   /**
@@ -168,61 +174,48 @@ public final class NodeRunner {
     checkNotNull(node);
     checkNotNull(context);
     checkNotNull(processEvent);
-    return Flowable.defer(
-        () -> {
-          // App checks a root node's name only against the agent-name rule, which allows '.'.
-          NodeNames.validate(node.name());
-          FlowableProcessor<QueuedEvent> queue =
-              UnicastProcessor.<QueuedEvent>create().toSerialized();
-          Queue<Exception> unprocessedFailures = new ConcurrentLinkedQueue<>();
-          EventSink sink =
-              (event, nodeFailure) -> {
-                CompletableSubject processed = CompletableSubject.create();
-                if (nodeFailure != null) {
-                  unprocessedFailures.add(nodeFailure);
-                }
-                queue.onNext(new QueuedEvent(event, processed, nodeFailure));
-                return event.partial().orElse(false) ? Completable.complete() : processed;
-              };
-          Completable nodeRun =
-              builder()
-                  .node(node)
-                  .invocationContext(context)
-                  .eventSink(sink)
-                  .build()
-                  .run(context.userContent().orElse(null))
-                  .doOnSuccess(
-                      nodeContext ->
-                          nodeContext
-                              .requireNodeState()
-                              .failure()
-                              .ifPresentOrElse(queue::onError, queue::onComplete))
-                  .doOnError(queue::onError)
-                  .ignoreElement()
-                  .onErrorComplete();
-          return queue
-              .concatMap(
-                  queued ->
-                      processEvent
-                          .apply(queued.event())
-                          .doOnError(
-                              error -> {
-                                // As in Kotlin, keep the failures of unprocessed error events.
-                                if (error instanceof Exception) {
-                                  unprocessedFailures.forEach(error::addSuppressed);
-                                }
-                              })
-                          .toFlowable()
-                          // The node proceeds only after the caller receives the processed event.
-                          .doAfterNext(
-                              unused -> {
-                                if (queued.nodeFailure() != null) {
-                                  unprocessedFailures.remove(queued.nodeFailure());
-                                }
-                                queued.processed().onComplete();
-                              }))
-              .mergeWith(nodeRun);
-        });
+    return Flowable.defer(() -> {
+      FlowableProcessor<QueuedEvent> queue = UnicastProcessor.<QueuedEvent>create().toSerialized();
+      Queue<Exception> unprocessedFailures = new ConcurrentLinkedQueue<>();
+      EventSink sink =
+          (event, nodeFailure) -> {
+            CompletableSubject processed = CompletableSubject.create();
+            if (nodeFailure != null) {
+              unprocessedFailures.add(nodeFailure);
+            }
+            queue.onNext(new QueuedEvent(event, processed, nodeFailure));
+            return event.partial().orElse(false) ? Completable.complete() : processed;
+          };
+      Completable nodeRun =
+          runRootNode(node, context, sink)
+              .doOnSuccess(nodeContext ->
+                  nodeContext
+                      .requireNodeState()
+                      .failure()
+                      .ifPresentOrElse(queue::onError, queue::onComplete))
+              .doOnError(queue::onError)
+              .ignoreElement()
+              .onErrorComplete();
+      return queue
+          .concatMap(queued ->
+              processEvent
+                  .apply(queued.event())
+                  .doOnError(error -> {
+                    // As in Kotlin, keep the failures of unprocessed error events.
+                    if (error instanceof Exception) {
+                      unprocessedFailures.forEach(error::addSuppressed);
+                    }
+                  })
+                  .toFlowable()
+                  // The node proceeds only after the caller receives the processed event.
+                  .doAfterNext(unused -> {
+                    if (queued.nodeFailure() != null) {
+                      unprocessedFailures.remove(queued.nodeFailure());
+                    }
+                    queued.processed().onComplete();
+                  }))
+          .mergeWith(nodeRun);
+    });
   }
 
   /**
@@ -393,7 +386,8 @@ public final class NodeRunner {
             recovered,
             /* dynamic= */ true,
             parentState.childCanceledMidRun(childKey),
-            parentState.childFailedThisTurn(childKey));
+            parentState.childFailedThisTurn(childKey),
+            parent.invocationContext());
     if (!interception.shouldRun()) {
       // A handoff target resumes under the replayed node, so the node keeps its branch.
       InvocationContext scheduled =
@@ -450,8 +444,6 @@ public final class NodeRunner {
         first,
         target -> {
           String name = target.agent().name();
-          // An agent name may contain '.', which no node path or branch can hold.
-          NodeNames.validate(name);
           RunNodeConfig scoped =
               config.toBuilder()
                   .overrideIsolationScope(scope.get())
@@ -462,6 +454,8 @@ public final class NodeRunner {
           if (parent == null) {
             hop = runAtTopLevel(target.agent(), caller, scoped, callerScope);
           } else {
+            // An agent name may contain '.', which no node path or branch can hold.
+            NodeNames.validate(name);
             String runId = parent.requireNodeState().nextChildRunId(name);
             // Only a run under the caller takes the caller's output.
             RunNodeConfig child =
@@ -480,29 +474,234 @@ public final class NodeRunner {
   }
 
   /**
-   * Runs {@code node} at the top of the invocation, beside the root node above {@code context}, or
+   * Runs {@code agent} at the top of the invocation, beside the root node above {@code context}, or
    * replays it from history, with the branch and isolation settings of {@code config}. Its attempts
    * start in {@code enclosingScope}.
    */
   private static Single<Context> runAtTopLevel(
-      Node node, Context context, RunNodeConfig config, ActivationScope enclosingScope) {
+      BaseAgent agent, Context context, RunNodeConfig config, ActivationScope enclosingScope) {
     Context root = context;
     while (root.requireNodeState().parent().isPresent()) {
       root = root.requireNodeState().parent().get();
     }
     NodeExecutionState rootState = root.requireNodeState();
+    return runTopLevelHop(
+        agent,
+        root.invocationContext(),
+        rootState.eventSink(),
+        rootState,
+        config,
+        ancestorAgentPath(agent),
+        /* firstRunId= */ "1",
+        enclosingScope);
+  }
+
+  /**
+   * Runs {@code node} as the root of an invocation: a workflow or other node on the user content,
+   * or an agent picked from the tree of a root agent that runs as a node, as {@link #runRootLoop}
+   * does.
+   */
+  private static Single<Context> runRootNode(Node node, InvocationContext context, EventSink sink) {
+    if (node instanceof BaseAgent agent) {
+      return runRootLoop(agent, context, sink);
+    }
+    // App checks a root node's name only against the agent-name rule, which allows '.'.
+    NodeNames.validate(node.name());
     return builder()
         .node(node)
-        .invocationContext(root.invocationContext())
-        .eventSink(rootState.eventSink())
-        .runId(rootState.nextTopLevelRunId(node.name()))
-        .topLevelPeer(rootState)
+        .invocationContext(context)
+        .eventSink(sink)
+        .build()
+        .run(context.userContent().orElse(null));
+  }
+
+  /**
+   * Runs {@code agent}, the agent that takes this turn under a root agent that runs as a node, at
+   * the top of the invocation, and follows the handoffs it requests until an agent fails, waits, or
+   * finishes without one. An agent below the root runs under its ancestor agents' path.
+   */
+  private static Single<Context> runRootLoop(
+      BaseAgent agent, InvocationContext context, EventSink sink) {
+    // A resumed agent keeps the path and run it last had in this invocation, so it finds its
+    // progress; the runs on that path count as taken, so a later hop to one gets a new ID.
+    String lastPath = lastPath(agent, context);
+    String resumedParentPath = lastPath == null ? null : pathAbove(lastPath);
+    AtomicReference<Context> latestHop = new AtomicReference<>();
+    return runTopLevelHop(
+            agent,
+            context,
+            sink,
+            /* topLevelPeer= */ null,
+            RunNodeConfig.builder().build(),
+            resumedParentPath != null ? resumedParentPath : ancestorAgentPath(agent),
+            lastPath == null ? "1" : ownRunId(agent, lastPath),
+            /* enclosingScope= */ null)
+        .flatMap(first -> {
+          latestHop.set(first);
+          // The hops after the resumed agent are new work, so each takes a run not yet recorded.
+          takeRecordedRuns(first.requireNodeState().topLevelRunCounts(), context);
+          // A hop's parent belongs to a hop that ended its attempt, whose scope would never let a
+          // hop under it start, so such a hop starts in a scope that nothing closes.
+          ActivationScope loopScope = new ActivationScope(/* parent= */ null);
+          return TransferTarget.followHandoffs(
+              agent,
+              first,
+              target -> {
+                Context parent = target.parent();
+                Single<Context> hop;
+                if (parent == null) {
+                  hop =
+                      runTopLevelHop(
+                          target.agent(),
+                          context,
+                          sink,
+                          first.requireNodeState(),
+                          RunNodeConfig.builder().build(),
+                          topLevelParentPath(target.agent(), latestHop.get()),
+                          /* firstRunId= */ "1",
+                          /* enclosingScope= */ null);
+                } else {
+                  String name = target.agent().name();
+                  NodeNames.validate(name);
+                  hop =
+                      runOrReplayChild(
+                          parent,
+                          target.agent(),
+                          /* nodeInput= */ null,
+                          parent.requireNodeState().nextChildRunId(name),
+                          RunNodeConfig.builder().build(),
+                          loopScope);
+                }
+                return hop.doOnSuccess(latestHop::set);
+              });
+        });
+  }
+
+  /**
+   * Returns the path that {@code target}, a handoff target that runs at the top of the invocation,
+   * runs under: a peer of the agent that ran {@code latestHop} at the top runs beside it, and any
+   * other target under its ancestor agents' first runs.
+   */
+  private static @Nullable String topLevelParentPath(BaseAgent target, Context latestHop) {
+    NodeExecutionState latest = latestHop.requireNodeState();
+    if (latest.parent().isEmpty()
+        && latest.node() instanceof BaseAgent latestAgent
+        && latestAgent.parentAgent() != null
+        && latestAgent.parentAgent().equals(target.parentAgent())) {
+      return pathAbove(latest.nodePath());
+    }
+    return ancestorAgentPath(target);
+  }
+
+  /** Records the runs on the node paths of this invocation's events in {@code runCounts}. */
+  private static void takeRecordedRuns(
+      ConcurrentMap<String, Integer> runCounts, InvocationContext context) {
+    for (Event event : context.session().immutableEvents()) {
+      if (context.invocationId().equals(event.invocationId())) {
+        event
+            .nodeInfo()
+            .map(NodeInfo::path)
+            .filter(path -> !path.isEmpty())
+            .ifPresent(path -> NodeExecutionState.takeRunsOnPath(runCounts, path));
+      }
+    }
+  }
+
+  /** Returns the path above the last segment of {@code nodePath}, or null if it has one segment. */
+  private static @Nullable String pathAbove(String nodePath) {
+    int slash = nodePath.lastIndexOf('/');
+    return slash < 0 ? null : nodePath.substring(0, slash);
+  }
+
+  /**
+   * Runs {@code agent} at the top of the invocation, under {@code parentPath}, or replays it from
+   * history. A hop beside {@code topLevelPeer} shares its run counts and records; the first hop,
+   * without one, gets {@code firstRunId}. Its attempts start in {@code enclosingScope}, if any.
+   */
+  private static Single<Context> runTopLevelHop(
+      BaseAgent agent,
+      InvocationContext context,
+      EventSink sink,
+      @Nullable NodeExecutionState topLevelPeer,
+      RunNodeConfig config,
+      @Nullable String parentPath,
+      String firstRunId,
+      @Nullable ActivationScope enclosingScope) {
+    // An agent name may contain '.', which no node path or branch can hold.
+    NodeNames.validate(agent.name());
+    String runId =
+        topLevelPeer == null
+            ? firstRunId
+            : NodeExecutionState.nextTopLevelRunId(
+                topLevelPeer.topLevelRunCounts(), parentPath, agent.name());
+    return builder()
+        .node(agent)
+        .invocationContext(context)
+        .eventSink(sink)
+        .runId(runId)
+        .basePath(parentPath)
+        .topLevelPeer(topLevelPeer)
         .enclosingScope(enclosingScope)
         .useSubBranch(config.useSubBranch())
         .overrideBranch(config.overrideBranch().orElse(null))
         .overrideIsolationScope(config.overrideIsolationScope().orElse(null))
         .build()
         .run(/* nodeInput= */ null);
+  }
+
+  /** Returns the path of {@code agent}'s ancestor agents, each with run ID 1, or null for none. */
+  private static @Nullable String ancestorAgentPath(BaseAgent agent) {
+    String path = null;
+    for (BaseAgent ancestor : ancestorsFromRoot(agent)) {
+      // An agent name may contain '.', which no node path can hold.
+      NodeNames.validate(ancestor.name());
+      path = appendSegment(path, ancestor.name(), "1", '/');
+    }
+    return path;
+  }
+
+  /**
+   * Returns the run ID that {@code lastPath}, from an event of {@code agent}, gives the agent: its
+   * last segment's run when that segment is the agent's own, as a sequence step's is not, else 1.
+   */
+  private static String ownRunId(BaseAgent agent, String lastPath) {
+    String segment = lastPath.substring(lastPath.lastIndexOf('/') + 1);
+    int at = segment.lastIndexOf('@');
+    return at > 0 && segment.substring(0, at).equals(agent.name())
+        ? segment.substring(at + 1)
+        : "1";
+  }
+
+  /**
+   * Returns the node path of {@code agent}'s latest event in this invocation, or null if it has not
+   * run in it.
+   */
+  private static @Nullable String lastPath(BaseAgent agent, InvocationContext context) {
+    ImmutableList<Event> events = context.session().immutableEvents();
+    for (int i = events.size() - 1; i >= 0; i--) {
+      Event event = events.get(i);
+      if (!context.invocationId().equals(event.invocationId())
+          || !agent.name().equals(event.author())) {
+        continue;
+      }
+      Optional<String> path = event.nodeInfo().map(NodeInfo::path).filter(p -> !p.isEmpty());
+      if (path.isEmpty()) {
+        continue;
+      }
+      return path.get();
+    }
+    return null;
+  }
+
+  /** Returns the ancestor agents of {@code agent}, starting at the root of its tree. */
+  private static ImmutableList<BaseAgent> ancestorsFromRoot(BaseAgent agent) {
+    List<BaseAgent> ancestors = new ArrayList<>();
+    for (BaseAgent ancestor = agent.parentAgent();
+        ancestor != null;
+        ancestor = ancestor.parentAgent()) {
+      ancestors.add(ancestor);
+    }
+    return ImmutableList.copyOf(ancestors).reverse();
   }
 
   /**
@@ -583,14 +782,15 @@ public final class NodeRunner {
       // A root scans its own progress and resumes like a dynamic child.
       String path = segment(node.name(), runId);
       ResumeScan.RecoveredNode recovered =
-          ResumeScan.scan(invocationContext, /* basePath= */ "").get(path);
+          ResumeScan.scan(invocationContext, nullToEmpty(basePath)).get(path);
       Interception interception =
           ResumeScan.intercept(
               node,
               recovered,
               /* dynamic= */ true,
               topLevelPeer != null && topLevelPeer.runCanceledMidRun(path),
-              topLevelPeer != null && topLevelPeer.runFailedThisTurn(path));
+              topLevelPeer != null && topLevelPeer.runFailedThisTurn(path),
+              invocationContext);
       if (!interception.shouldRun()) {
         Context context = newContext(interception.resumeInputs(), /* previousAttempt= */ null);
         interception.replayOn(context);
@@ -695,6 +895,7 @@ public final class NodeRunner {
             .previousAttempt(previousAttempt)
             .topLevelPeer(topLevelPeer)
             .enclosingScope(enclosingScope)
+            .basePath(basePath)
             .build());
   }
 
@@ -1253,6 +1454,7 @@ public final class NodeRunner {
     private boolean checkInput = true;
     private @Nullable NodeExecutionState topLevelPeer;
     private @Nullable ActivationScope enclosingScope;
+    private @Nullable String basePath;
 
     private Builder() {}
 
@@ -1342,6 +1544,13 @@ public final class NodeRunner {
     @CanIgnoreReturnValue
     Builder topLevelPeer(@Nullable NodeExecutionState topLevelPeer) {
       this.topLevelPeer = topLevelPeer;
+      return this;
+    }
+
+    /** Sets the node path a run at the root extends, or null to start a new path. */
+    @CanIgnoreReturnValue
+    Builder basePath(@Nullable String basePath) {
+      this.basePath = basePath;
       return this;
     }
 

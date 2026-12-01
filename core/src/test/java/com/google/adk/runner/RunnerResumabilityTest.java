@@ -69,6 +69,7 @@ import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.BasePlugin;
 import com.google.adk.sessions.Session;
+import com.google.adk.summarizer.EventsCompactionConfig;
 import com.google.adk.telemetry.Tracing;
 import com.google.adk.testing.ResumabilityTestUtils.Tools;
 import com.google.adk.testing.TestBaseAgent;
@@ -91,6 +92,7 @@ import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1463,6 +1465,93 @@ public final class RunnerResumabilityTest {
                 .get(0)
                 .text())
         .hasValue("hi");
+  }
+
+  // As in Python, a resume that repeats the invocation's message drops its stateDelta too, unless
+  // the root runs on the node path, which keeps it.
+  @Test
+  public void resume_withTextMessageAndStateDelta_invocationAlreadyHasUserMessage_dropsTheDelta() {
+    assertThat(stateAfterRepeatingTheMessage(/* onNodePath= */ false)).doesNotContainKey("k");
+  }
+
+  @Test
+  public void resume_withTextMessageAndStateDelta_rootOnNodePath_keepsTheDelta() {
+    assertThat(stateAfterRepeatingTheMessage(/* onNodePath= */ true)).containsEntry("k", "v");
+  }
+
+  private static Map<String, Object> stateAfterRepeatingTheMessage(boolean onNodePath) {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("test_agent")
+            .model(createTestLlm(createTextLlmResponse("ok")))
+            .build();
+    App.Builder app =
+        App.builder()
+            .name("test")
+            .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build());
+    Runner runner =
+        Runner.builder()
+            .app((onNodePath ? app.rootNode(agent) : app.rootAgent(agent)).build())
+            .build();
+    Session session = newSession(runner);
+    Object unusedUser =
+        runner
+            .sessionService()
+            .appendEvent(
+                session,
+                Event.builder()
+                    .id("u1")
+                    .invocationId("test-inv")
+                    .author("user")
+                    .content(Content.fromParts(Part.fromText("hi")))
+                    .build())
+            .blockingGet();
+
+    Object unused =
+        runner
+            .runAsync(
+                "user",
+                session.id(),
+                "test-inv",
+                Content.fromParts(Part.fromText("New message")),
+                RunConfig.builder().build(),
+                new HashMap<>(ImmutableMap.of("k", "v")))
+            .toList()
+            .blockingGet();
+
+    return runner
+        .sessionService()
+        .getSession("test", "user", session.id(), Optional.empty())
+        .blockingGet()
+        .state();
+  }
+
+  @Test
+  public void build_rootLlmAgentNodeWithCompactionAndNoSummarizer_takesTheAgentsModel() {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("test_agent")
+            .model(createTestLlm(createTextLlmResponse("ok")))
+            .build();
+
+    // Without the agent's model, the default summarizer has none and building throws.
+    Runner runner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootNode(agent)
+                    .eventsCompactionConfig(
+                        new EventsCompactionConfig(
+                            /* compactionInterval= */ null,
+                            /* overlapSize= */ null,
+                            /* summarizer= */ null,
+                            /* tokenThreshold= */ 100,
+                            /* eventRetentionSize= */ 2))
+                    .build())
+            .build();
+
+    assertThat(runner).isNotNull();
   }
 
   // The same resume does append the text when the invocation has no user message to duplicate.
