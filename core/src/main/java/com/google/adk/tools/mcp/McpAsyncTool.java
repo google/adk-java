@@ -21,14 +21,17 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.tools.ToolContext;
-import com.google.common.collect.ImmutableMap;
 import io.modelcontextprotocol.client.McpAsyncClient;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.McpSchema.CallToolRequest;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -72,6 +75,16 @@ public final class McpAsyncTool extends AbstractMcpTool<McpAsyncClient> {
     super(mcpTool, mcpSession, mcpSessionManager, objectMapper);
   }
 
+  /** Creates a tool that maps call results with {@code callToolResultMapper} unless it is null. */
+  McpAsyncTool(
+      Tool mcpTool,
+      McpAsyncClient mcpSession,
+      McpSessionManager mcpSessionManager,
+      ObjectMapper objectMapper,
+      @Nullable CallToolResultMapper callToolResultMapper) {
+    super(mcpTool, mcpSession, mcpSessionManager, objectMapper, callToolResultMapper);
+  }
+
   private Single<McpSchema.InitializeResult> reinitializeSession() {
     McpAsyncClient client = this.mcpSessionManager.createAsyncSession();
     return Single.fromCompletionStage(
@@ -94,26 +107,25 @@ public final class McpAsyncTool extends AbstractMcpTool<McpAsyncClient> {
 
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
-    return Single.defer(
-            () ->
-                Maybe.fromCompletionStage(
-                        this.mcpSession
-                            .callTool(
-                                new CallToolRequest(
-                                    this.name(), ImmutableMap.copyOf(args), /* meta= */ null))
-                            .toFuture())
-                    .map(callResult -> wrapCallResult(this.objectMapper, this.name(), callResult))
-                    .switchIfEmpty(
-                        Single.fromCallable(
-                            () -> wrapCallResult(this.objectMapper, this.name(), null))))
-        .retryWhen(
-            errors ->
-                errors
-                    .delay(100, MILLISECONDS)
-                    .take(3)
-                    .doOnNext(
-                        error ->
-                            logger.error("Retrying callTool due to: {}", error.getMessage(), error))
-                    .flatMapSingle(_ignore -> this.reinitializeSession()));
+    return Single.defer(() ->
+            Maybe.fromCompletionStage(
+                    this.mcpSession
+                        .callTool(
+                            new CallToolRequest(
+                                this.name(),
+                                Collections.unmodifiableMap(new LinkedHashMap<>(args)),
+                                /* meta= */ null))
+                        .toFuture())
+                .map(Optional::of)
+                .defaultIfEmpty(Optional.empty()))
+        .retryWhen(errors ->
+            errors
+                .delay(100, MILLISECONDS)
+                .take(3)
+                .doOnNext(error ->
+                    logger.error("Retrying callTool due to: {}", error.getMessage(), error))
+                .flatMapSingle(unused -> this.reinitializeSession()))
+        // Mapped after the retry, so a failing mapper does not call the tool again.
+        .map(callResult -> mapCallResult(callResult.orElse(null)));
   }
 }

@@ -41,7 +41,13 @@ public abstract class NodeConfig {
 
   /**
    * Returns how long an attempt may run before it is canceled and fails with a {@link
-   * NodeTimeoutException}; empty imposes no limit.
+   * NodeTimeoutException}; empty imposes no limit. The timeout cancels the attempt and fails it
+   * once the {@link FunctionNode} bodies, the {@link ToolNodes} tool calls that block in {@code
+   * runAsync} or as they are subscribed, and the {@code Context.runNode} children it started have
+   * stopped, so a body that ignores the interrupt, or such a tool call, delays the failure and any
+   * retry. The limit also covers the wait for work a body left running when it returned, so a node
+   * can time out after it sent its output. An {@code LlmAgent} node's own tool calls are not waited
+   * for.
    */
   public abstract Optional<Duration> timeout();
 

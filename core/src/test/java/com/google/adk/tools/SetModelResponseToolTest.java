@@ -21,11 +21,13 @@ import static com.google.adk.testing.TestUtils.createTestAgent;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.common.truth.Truth.assertThat;
 
+import com.google.adk.SchemaUtils;
 import com.google.adk.models.LlmResponse;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Schema;
+import com.google.genai.types.Type;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -121,6 +123,138 @@ public final class SetModelResponseToolTest {
 
     assertThat(result).containsExactly("a", "x");
     assertThat(toolContext.actions().setModelResponse()).hasValue(ImmutableMap.of("a", "x"));
+  }
+
+  @Test
+  public void runAsync_requiredNullableNull_keepsTheNull() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "a",
+                    Schema.builder().type("STRING").build(),
+                    "b",
+                    Schema.builder().type("STRING").nullable(true).build()))
+            .required(ImmutableList.of("a", "b"))
+            .build();
+    Map<String, Object> args = new LinkedHashMap<>();
+    args.put("a", "x");
+    args.put("b", null);
+
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> result =
+        new SetModelResponseTool(outputSchema).runAsync(args, toolContext).blockingGet();
+
+    assertThat(result).containsExactly("a", "x", "b", null).inOrder();
+    assertThat(toolContext.actions().setModelResponse()).hasValue(result);
+    // Throws if the result does not match the schema, as dropping the null did.
+    SchemaUtils.validateMapOnSchema(result, outputSchema, /* isInput= */ false);
+  }
+
+  @Test
+  public void runAsync_requiredUntypedNull_keepsTheNull() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("extra", Schema.builder().build()))
+            .required(ImmutableList.of("extra"))
+            .build();
+    Map<String, Object> args = new LinkedHashMap<>();
+    args.put("extra", null);
+
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> result =
+        new SetModelResponseTool(outputSchema).runAsync(args, toolContext).blockingGet();
+
+    assertThat(result).isEqualTo(args);
+    assertThat(toolContext.actions().setModelResponse()).hasValue(args);
+  }
+
+  @Test
+  public void runAsync_requiredAndOptionalNullableNulls_keepsOnlyTheRequiredOne() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "kept",
+                    Schema.builder().type("STRING").nullable(true).build(),
+                    "dropped",
+                    Schema.builder().type("STRING").nullable(true).build()))
+            .required(ImmutableList.of("kept"))
+            .build();
+    Map<String, Object> args = new LinkedHashMap<>();
+    args.put("kept", null);
+    args.put("dropped", null);
+
+    Map<String, Object> result =
+        new SetModelResponseTool(outputSchema).runAsync(args, createToolContext()).blockingGet();
+
+    assertThat(result).containsExactly("kept", null);
+  }
+
+  @Test
+  public void runAsync_nestedRequiredNullableNull_keepsTheNull() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("addr", requiredNullableZipAddressSchema()))
+            .required(ImmutableList.of("addr"))
+            .build();
+    Map<String, Object> address = new LinkedHashMap<>();
+    address.put("city", "NYC");
+    address.put("zip", null);
+
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> result =
+        new SetModelResponseTool(outputSchema)
+            .runAsync(ImmutableMap.of("addr", address), toolContext)
+            .blockingGet();
+
+    assertThat(result).containsExactly("addr", address);
+    assertThat(toolContext.actions().setModelResponse()).hasValue(result);
+  }
+
+  @Test
+  public void runAsync_arrayItemRequiredNullableNull_keepsTheNull() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "addresses",
+                    Schema.builder()
+                        .type("ARRAY")
+                        .items(requiredNullableZipAddressSchema())
+                        .build()))
+            .required(ImmutableList.of("addresses"))
+            .build();
+    Map<String, Object> address = new LinkedHashMap<>();
+    address.put("city", "NYC");
+    address.put("zip", null);
+
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> result =
+        new SetModelResponseTool(outputSchema)
+            .runAsync(ImmutableMap.of("addresses", ImmutableList.of(address)), toolContext)
+            .blockingGet();
+
+    assertThat(result).containsExactly("addresses", ImmutableList.of(address));
+    assertThat(toolContext.actions().setModelResponse()).hasValue(result);
+  }
+
+  private static Schema requiredNullableZipAddressSchema() {
+    return Schema.builder()
+        .type("OBJECT")
+        .properties(
+            ImmutableMap.of(
+                "city",
+                Schema.builder().type("STRING").build(),
+                "zip",
+                Schema.builder().type("STRING").nullable(true).build()))
+        .required(ImmutableList.of("city", "zip"))
+        .build();
   }
 
   @Test
@@ -294,5 +428,191 @@ public final class SetModelResponseToolTest {
     assertThat(result).containsEntry("tags", ImmutableList.of("tag1", "tag2"));
     assertThat(result).containsEntry("metadata", ImmutableMap.of("key", "value"));
     assertThat(toolContext.actions().setModelResponse()).hasValue(complexArgs);
+  }
+
+  @Test
+  public void runAsync_omittedPropertyWithDefault_recordsTheDefault() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "a",
+                    Schema.builder().type("STRING").build(),
+                    "b",
+                    Schema.builder().type("STRING").default_("fallback").build()))
+            .build();
+
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> result =
+        new SetModelResponseTool(outputSchema)
+            .runAsync(ImmutableMap.of("a", "x"), toolContext)
+            .blockingGet();
+
+    assertThat(result).containsExactly("a", "x", "b", "fallback");
+    assertThat(toolContext.actions().setModelResponse())
+        .hasValue(ImmutableMap.of("a", "x", "b", "fallback"));
+  }
+
+  @Test
+  public void runAsync_nullForPropertyWithDefault_dropsItWithoutTheDefault() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "a",
+                    Schema.builder().type("STRING").build(),
+                    "b",
+                    Schema.builder().type("STRING").nullable(true).default_("fallback").build()))
+            .build();
+    Map<String, Object> args = new LinkedHashMap<>();
+    args.put("a", "x");
+    args.put("b", null);
+
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> result =
+        new SetModelResponseTool(outputSchema).runAsync(args, toolContext).blockingGet();
+
+    assertThat(result).containsExactly("a", "x");
+    assertThat(toolContext.actions().setModelResponse()).hasValue(ImmutableMap.of("a", "x"));
+  }
+
+  @Test
+  public void declaration_arraySchema_wrapsItInAResponseParameter() {
+    SetModelResponseTool tool = new SetModelResponseTool(STRING_ARRAY_SCHEMA);
+
+    FunctionDeclaration declaration = tool.declaration().get();
+
+    assertThat(declaration.parameters()).hasValue(wrapped(STRING_ARRAY_SCHEMA));
+  }
+
+  @Test
+  public void declaration_untypedSchemaWithOnlyItems_wrapsItAsAnArray() {
+    Schema itemsOnly = Schema.builder().items(Schema.builder().type("STRING").build()).build();
+    SetModelResponseTool tool = new SetModelResponseTool(itemsOnly);
+
+    FunctionDeclaration declaration = tool.declaration().get();
+
+    assertThat(declaration.parameters())
+        .hasValue(wrapped(itemsOnly.toBuilder().type(Type.Known.ARRAY).build()));
+  }
+
+  @Test
+  public void runAsync_unspecifiedTypeWithOnlyItems_acceptsAnArray() {
+    Schema itemsOnly =
+        Schema.builder()
+            .type(Type.Known.TYPE_UNSPECIFIED)
+            .items(Schema.builder().type("STRING").build())
+            .build();
+    SetModelResponseTool tool = new SetModelResponseTool(itemsOnly);
+    ToolContext toolContext = createToolContext();
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of("response", ImmutableList.of("a", "b")), toolContext)
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", ImmutableList.of("a", "b"));
+  }
+
+  @Test
+  public void runAsync_arraySchema_recordsTheArrayAndReturnsItAsResult() {
+    SetModelResponseTool tool = new SetModelResponseTool(STRING_ARRAY_SCHEMA);
+    ToolContext toolContext = createToolContext();
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of("response", ImmutableList.of("a", "b")), toolContext)
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", ImmutableList.of("a", "b"));
+    assertThat(toolContext.actions().setModelResponse()).hasValue(ImmutableList.of("a", "b"));
+  }
+
+  @Test
+  public void runAsync_primitiveSchema_recordsTheValue() {
+    SetModelResponseTool tool = new SetModelResponseTool(Schema.builder().type("INTEGER").build());
+    ToolContext toolContext = createToolContext();
+
+    Map<String, Object> unused =
+        tool.runAsync(ImmutableMap.of("response", 7), toolContext).blockingGet();
+
+    assertThat(toolContext.actions().setModelResponse()).hasValue(7);
+  }
+
+  @Test
+  public void runAsync_arrayOfObjectsSchema_dropsOptionalNulls() {
+    Schema arrayOfObjects =
+        Schema.builder()
+            .type("ARRAY")
+            .items(
+                Schema.builder()
+                    .type("OBJECT")
+                    .properties(
+                        ImmutableMap.of(
+                            "name", Schema.builder().type("STRING").build(),
+                            "note", Schema.builder().type("STRING").nullable(true).build()))
+                    .build())
+            .build();
+    SetModelResponseTool tool = new SetModelResponseTool(arrayOfObjects);
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> item = new LinkedHashMap<>();
+    item.put("name", "a");
+    item.put("note", null);
+
+    Map<String, Object> unused =
+        tool.runAsync(ImmutableMap.of("response", ImmutableList.of(item)), toolContext)
+            .blockingGet();
+
+    assertThat(toolContext.actions().setModelResponse())
+        .hasValue(ImmutableList.of(ImmutableMap.of("name", "a")));
+  }
+
+  @Test
+  public void runAsync_arraySchemaWithAWrongValue_returnsValidationFeedback() {
+    SetModelResponseTool tool = new SetModelResponseTool(STRING_ARRAY_SCHEMA);
+    ToolContext toolContext = createToolContext();
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of("response", "a"), toolContext).blockingGet();
+
+    assertThat((String) result.get("error")).contains("Output arg: response does not match");
+    assertThat(toolContext.actions().setModelResponse()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_arraySchemaWithoutResponse_returnsValidationFeedback() {
+    SetModelResponseTool tool = new SetModelResponseTool(STRING_ARRAY_SCHEMA);
+    ToolContext toolContext = createToolContext();
+
+    Map<String, Object> result = tool.runAsync(ImmutableMap.of(), toolContext).blockingGet();
+
+    assertThat((String) result.get("error")).contains("does not contain required response");
+    assertThat(toolContext.actions().setModelResponse()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_nullableArraySchemaWithNullResponse_returnsValidationFeedback() {
+    SetModelResponseTool tool =
+        new SetModelResponseTool(STRING_ARRAY_SCHEMA.toBuilder().nullable(true).build());
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> args = new LinkedHashMap<>();
+    args.put("response", null);
+
+    Map<String, Object> result = tool.runAsync(args, toolContext).blockingGet();
+
+    assertThat((String) result.get("error")).contains("response must not be null");
+    assertThat(toolContext.actions().setModelResponse()).isEmpty();
+  }
+
+  private static final Schema STRING_ARRAY_SCHEMA =
+      Schema.builder().type("ARRAY").items(Schema.builder().type("STRING").build()).build();
+
+  /** The set_model_response parameters that carry {@code schema} in a {@code response} field. */
+  private static Schema wrapped(Schema schema) {
+    return Schema.builder()
+        .type("OBJECT")
+        .properties(ImmutableMap.of("response", schema))
+        .required(ImmutableList.of("response"))
+        .build();
   }
 }

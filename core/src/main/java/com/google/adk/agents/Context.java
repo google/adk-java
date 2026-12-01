@@ -18,10 +18,12 @@ package com.google.adk.agents;
 
 import com.google.adk.annotations.Experimental;
 import com.google.adk.artifacts.ListArtifactsResponse;
+import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
 import com.google.adk.memory.SearchMemoryResponse;
 import com.google.adk.sessions.State;
+import com.google.adk.sessions.StateSchemaException;
 import com.google.adk.workflow.DynamicNodeFailedException;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeExecutionState;
@@ -29,14 +31,26 @@ import com.google.adk.workflow.NodeRunner;
 import com.google.adk.workflow.Route;
 import com.google.adk.workflow.RunNodeConfig;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
+import com.google.common.collect.ForwardingConcurrentMap;
 import com.google.common.collect.ImmutableList;
+import com.google.genai.types.Content;
 import com.google.genai.types.Part;
+import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentMap;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -70,7 +84,7 @@ public class Context extends ReadonlyContext {
       InvocationContext invocationContext,
       @Nullable EventActions eventActions,
       @Nullable String eventId) {
-    this(invocationContext, eventActions, eventId, /* nodeState= */ null);
+    this(invocationContext, eventActions, eventId, /* nodeState= */ null, /* stateSchema= */ null);
   }
 
   /**
@@ -83,22 +97,59 @@ public class Context extends ReadonlyContext {
         invocationContext,
         /* eventActions= */ null,
         /* eventId= */ null,
-        Preconditions.checkNotNull(nodeState));
+        Preconditions.checkNotNull(nodeState),
+        /* stateSchema= */ null);
+  }
+
+  /**
+   * Initializes a context that is not a workflow node's and checks its state writes against {@code
+   * stateSchema}, if given.
+   */
+  Context(
+      InvocationContext invocationContext,
+      @Nullable EventActions eventActions,
+      @Nullable String eventId,
+      @Nullable Schema stateSchema) {
+    this(invocationContext, eventActions, eventId, /* nodeState= */ null, stateSchema);
   }
 
   private Context(
       InvocationContext invocationContext,
       @Nullable EventActions eventActions,
       @Nullable String eventId,
-      @Nullable NodeExecutionState nodeState) {
+      @Nullable NodeExecutionState nodeState,
+      @Nullable Schema stateSchema) {
     super(invocationContext);
     this.eventActions = eventActions != null ? eventActions : EventActions.builder().build();
-    this.state = new State(invocationContext.session().state(), this.eventActions.stateDelta());
+    Map<String, Object> sessionState = invocationContext.session().state();
+    Map<String, Object> stateDelta = this.eventActions.stateDelta();
+    Schema schema = nodeState != null ? nodeState.stateSchema().orElse(null) : stateSchema;
+    if (schema != null) {
+      // EventActions keeps its state delta in a ConcurrentMap.
+      ConcurrentMap<String, Object> concurrentDelta = (ConcurrentMap<String, Object>) stateDelta;
+      // DeltaView drops State's raw delta writes so only CheckedStateMap's converted ones land.
+      this.state =
+          State.delegatingCompute(
+              new CheckedStateMap(new ReadOnlyViewsMap(sessionState), concurrentDelta, schema),
+              new DeltaView(concurrentDelta));
+    } else if (nodeState != null) {
+      this.state = new State(new ReadOnlyViewsMap(sessionState), stateDelta);
+    } else {
+      this.state = new State(sessionState, stateDelta);
+    }
     this.eventId = eventId;
     this.nodeState = nodeState;
   }
 
-  /** Returns the delta-aware state of the current context. */
+  /**
+   * Returns the delta-aware state of the current context. In the context a workflow passes to a
+   * node, or under a state schema, writing through its map views or {@link State#clear()} throws
+   * {@link UnsupportedOperationException}; see {@link State}. Under the node's {@link
+   * Node#stateSchema()}, which a tool node also applies to its tool's context, writes store
+   * converted values and throw {@link StateSchemaException} on a mismatch or undeclared key. A
+   * stored value reads back in the form a stored session gives: lists and maps unmodifiable, a
+   * record as a map, an enum by its name, a small whole number as an {@code Integer}.
+   */
   @Override
   public State state() {
     return state;
@@ -346,6 +397,52 @@ public class Context extends ReadonlyContext {
   }
 
   /**
+   * Sends {@code event} from this workflow node's {@code FunctionNode} body, after the events of
+   * earlier calls and before the output. It returns once the run has stored the event and handed it
+   * to the run's caller, and any thread of the body may call it. On a {@code Runner} that runs work
+   * inline, the node needs a {@code FunctionNode.Builder#scheduler} that does not, such as {@code
+   * Schedulers.io()}. The {@link com.google.adk.workflow.FunctionNode} documentation gives the
+   * rules for state, threads, events, cancellation and resumes.
+   *
+   * @throws IllegalArgumentException if {@code event} has an output, or has the ID of an event
+   *     another {@code emit} call still waits on
+   * @throws StateSchemaException if the node's state schema rejects the event's state delta; the
+   *     node then fails with it even if the body catches it; later calls while the body runs throw
+   *     one with the same message, and a later {@code runNode} starts no child and fails with one.
+   *     The rejection does not interrupt the body's thread: it keeps running until it returns,
+   *     pauses or throws, and state it writes meanwhile is still saved, but the node fails with the
+   *     rejection, with any other exception the body throws added as suppressed.
+   * @throws IllegalStateException if no {@code FunctionNode} body of this node is running
+   * @throws CancellationException if the node is canceled, or the calling thread is interrupted
+   *     while this call waits; the thread stays interrupted
+   */
+  @Experimental
+  public final void emit(Event event) {
+    Preconditions.checkNotNull(event);
+    if (Strings.isNullOrEmpty(event.id())) {
+      event = event.toBuilder().id(invocationContext.newUuid()).build();
+    }
+    if (nodeState == null || !nodeState.emitFromBody(event)) {
+      throw new IllegalStateException(
+          "Context.emit works only while the FunctionNode body of this context's node runs; a"
+              + " custom node sends events as items of its Flowable, and a tool or callback"
+              + " returns its result.");
+    }
+  }
+
+  /** Sends {@code message} as an event without an output, as {@link #emit(Event)} does. */
+  @Experimental
+  public final void emit(Content message) {
+    Preconditions.checkNotNull(message);
+    emit(
+        Event.builder()
+            .author("")
+            .timestamp(invocationContext.now().toEpochMilli())
+            .content(message)
+            .build());
+  }
+
+  /**
    * Runs {@code node} as a child of this workflow node without an input, as {@link #runNode(Node,
    * Object, RunNodeConfig)} does with the default {@link RunNodeConfig}.
    */
@@ -372,18 +469,296 @@ public class Context extends ReadonlyContext {
   /**
    * Returns a {@link Maybe} that, when subscribed, runs {@code node} as a child of this workflow
    * node and emits the child's output, or completes empty if it has none. Include it in this node's
-   * run and catch only failures you handle, such as {@link DynamicNodeFailedException}: when the
-   * child waits, it fails with an internal {@link RuntimeException} that must propagate to end this
-   * node's run, so that it waits too.
+   * run: when the child waits, the {@code Maybe} fails with an internal {@link Error} so that this
+   * node waits too, which {@code catch (Exception e)} lets through but {@code catch (Throwable t)}
+   * and Rx error handlers such as {@code onErrorResumeNext} stop.
    *
-   * <p>It fails with {@link DynamicNodeFailedException} if the child fails; with {@link
-   * IllegalStateException} if this is not a workflow node's context, if this node's {@link
-   * Node#rerunOnResume} is false, or if {@code config} delegates an output that this node already
-   * has or has delegated; and with {@link IllegalArgumentException} if the child's name cannot form
-   * a node path.
+   * <p>When {@code node} is a chat or task agent that hands off to another agent in an agent tree
+   * with modes, that agent runs as a node too, and the result is that of the last agent to run. A
+   * single-turn agent runs its target inside its own run.
+   *
+   * <p>However this node's attempt ends, it cancels the children still running and waits for them
+   * to stop, so a resume or a retry runs such a child again. Disposing the whole run cancels them
+   * too, but returns without waiting.
+   *
+   * <p>It fails with {@link DynamicNodeFailedException} if the child fails, as when an agent's
+   * handoff is invalid: to the agent itself, to a task or single-turn sub-agent or peer, to a
+   * parent or peer its flags forbid, or to an agent outside its sub-agents, parent and peers. It
+   * fails with {@link java.util.concurrent.CancellationException} if this node's attempt has ended
+   * or a cancel has interrupted its body. It fails with {@link IllegalStateException} if this is
+   * not a workflow node's context, if this node's {@link Node#rerunOnResume} is false, or if {@code
+   * config} delegates an output that this node already has or has delegated; with {@link
+   * StateSchemaException}, starting no child, once an {@link #emit} in this node's body was
+   * rejected; with {@link IllegalArgumentException} if a child or handoff target name cannot form a
+   * node path, or if the child's input schema rejects {@code nodeInput}; or with {@link
+   * com.google.adk.workflow.NodeInputValidationException} (an {@code IllegalArgumentException}) if
+   * the input port or builder input schema of a {@link com.google.adk.workflow.FunctionNode} child
+   * rejects {@code nodeInput}. A child whose input is rejected does not start.
    */
   @Experimental
   public final Maybe<Object> runNode(Node node, @Nullable Object nodeInput, RunNodeConfig config) {
     return NodeRunner.runChild(this, node, nodeInput, config);
+  }
+
+  /** The session state behind a workflow node's {@link State}, with read-only views. */
+  private static final class ReadOnlyViewsMap extends ForwardingConcurrentMap<String, Object> {
+    private final ConcurrentMap<String, Object> sessionState;
+    // unmodifiableMap also wraps each entry, so Entry.setValue throws.
+    private final Map<String, Object> readOnly;
+
+    ReadOnlyViewsMap(Map<String, Object> sessionState) {
+      // Session.state() is a State; any other Map is copied, as State(Map, Map) does.
+      this.sessionState =
+          sessionState instanceof ConcurrentMap<String, Object> concurrentState
+              ? concurrentState
+              : new State(sessionState);
+      this.readOnly = Collections.unmodifiableMap(this.sessionState);
+    }
+
+    @Override
+    protected ConcurrentMap<String, Object> delegate() {
+      return sessionState;
+    }
+
+    @Override
+    public void clear() {
+      throw new UnsupportedOperationException(
+          "A workflow node cannot clear its state; remove each key with State.remove.");
+    }
+
+    @Override
+    public Set<Map.Entry<String, Object>> entrySet() {
+      return readOnly.entrySet();
+    }
+
+    @Override
+    public Set<String> keySet() {
+      return readOnly.keySet();
+    }
+
+    @Override
+    public Collection<Object> values() {
+      return readOnly.values();
+    }
+  }
+
+  /**
+   * A map backing a workflow node's {@link State} that checks and converts each written value once,
+   * storing the same converted value in both the session state and the event delta.
+   */
+  private static final class CheckedStateMap extends ForwardingConcurrentMap<String, Object> {
+    private static final Object RETRY = new Object();
+
+    private final ConcurrentMap<String, Object> delegate;
+    private final ConcurrentMap<String, Object> stateDelta;
+    private final Schema stateSchema;
+
+    CheckedStateMap(
+        ConcurrentMap<String, Object> delegate,
+        ConcurrentMap<String, Object> stateDelta,
+        Schema stateSchema) {
+      this.delegate = delegate;
+      this.stateDelta = stateDelta;
+      this.stateSchema = stateSchema;
+    }
+
+    private Object check(String key, Object value) {
+      return NodeExecutionState.checkStateValue(stateSchema, key, value);
+    }
+
+    @Override
+    protected ConcurrentMap<String, Object> delegate() {
+      return delegate;
+    }
+
+    @Override
+    public @Nullable Object put(String key, Object value) {
+      Object checked = check(key, value);
+      Object previous = delegate.put(key, checked);
+      stateDelta.put(key, checked);
+      return previous;
+    }
+
+    @Override
+    public @Nullable Object putIfAbsent(String key, Object value) {
+      Object checked = check(key, value);
+      Object existing = delegate.putIfAbsent(key, checked);
+      if (existing == null) {
+        stateDelta.put(key, checked);
+      }
+      return existing;
+    }
+
+    @Override
+    public void putAll(Map<? extends String, ? extends Object> map) {
+      // Checks every entry before writing any, so a rejected entry leaves the state unchanged.
+      Map<String, Object> checked = new LinkedHashMap<>();
+      map.forEach((key, value) -> checked.put(key, check(key, value)));
+      delegate.putAll(checked);
+      stateDelta.putAll(checked);
+    }
+
+    @Override
+    public @Nullable Object remove(Object key) {
+      Object removed = delegate.remove(key);
+      if (removed != null) {
+        stateDelta.put((String) key, State.REMOVED);
+      }
+      return removed;
+    }
+
+    @Override
+    public boolean remove(Object key, Object value) {
+      boolean removed = delegate.remove(key, value);
+      if (removed) {
+        stateDelta.put((String) key, State.REMOVED);
+      }
+      return removed;
+    }
+
+    @Override
+    public boolean replace(String key, Object oldValue, Object newValue) {
+      Preconditions.checkNotNull(oldValue);
+      Object checked = check(key, newValue);
+      boolean replaced = delegate.replace(key, oldValue, checked);
+      if (replaced) {
+        stateDelta.put(key, checked);
+      }
+      return replaced;
+    }
+
+    @Override
+    public @Nullable Object replace(String key, Object value) {
+      Object checked = check(key, value);
+      Object previous = delegate.replace(key, checked);
+      if (previous != null) {
+        stateDelta.put(key, checked);
+      }
+      return previous;
+    }
+
+    // Runs user functions and schema checks outside the backing map's lock, retrying on races.
+    @Override
+    public @Nullable Object compute(
+        String key,
+        BiFunction<? super String, ? super @Nullable Object, ? extends @Nullable Object>
+            remapping) {
+      Preconditions.checkNotNull(key);
+      Preconditions.checkNotNull(remapping);
+      while (true) {
+        Object oldValue = delegate.get(key);
+        Object result = update(key, oldValue, remapping.apply(key, oldValue));
+        if (result != RETRY) {
+          return result;
+        }
+      }
+    }
+
+    @Override
+    public @Nullable Object computeIfAbsent(
+        String key, Function<? super String, ? extends @Nullable Object> mapping) {
+      Preconditions.checkNotNull(key);
+      Preconditions.checkNotNull(mapping);
+      Object existing = delegate.get(key);
+      if (existing != null) {
+        return existing;
+      }
+      Object newValue = mapping.apply(key);
+      if (newValue == null) {
+        return null;
+      }
+      Object checked = check(key, newValue);
+      Object raced = delegate.putIfAbsent(key, checked);
+      if (raced != null) {
+        return raced;
+      }
+      stateDelta.put(key, checked);
+      return checked;
+    }
+
+    @Override
+    public @Nullable Object computeIfPresent(
+        String key,
+        BiFunction<? super String, ? super Object, ? extends @Nullable Object> remapping) {
+      Preconditions.checkNotNull(key);
+      Preconditions.checkNotNull(remapping);
+      while (true) {
+        Object oldValue = delegate.get(key);
+        if (oldValue == null) {
+          return null;
+        }
+        Object result = update(key, oldValue, remapping.apply(key, oldValue));
+        if (result != RETRY) {
+          return result;
+        }
+      }
+    }
+
+    @Override
+    public @Nullable Object merge(
+        String key,
+        Object value,
+        BiFunction<? super Object, ? super Object, ? extends @Nullable Object> remapping) {
+      Preconditions.checkNotNull(key);
+      Preconditions.checkNotNull(value);
+      Preconditions.checkNotNull(remapping);
+      while (true) {
+        Object oldValue = delegate.get(key);
+        Object next = oldValue == null ? value : remapping.apply(oldValue, value);
+        Object result = update(key, oldValue, next);
+        if (result != RETRY) {
+          return result;
+        }
+      }
+    }
+
+    private @Nullable Object update(
+        String key, @Nullable Object oldValue, @Nullable Object newValue) {
+      if (newValue == null) {
+        if (oldValue == null) {
+          return null;
+        }
+        if (!delegate.remove(key, oldValue)) {
+          return RETRY;
+        }
+        stateDelta.put(key, State.REMOVED);
+        return null;
+      }
+      Object checked = check(key, newValue);
+      boolean written =
+          oldValue == null
+              ? delegate.putIfAbsent(key, checked) == null
+              : delegate.replace(key, oldValue, checked);
+      if (!written) {
+        return RETRY;
+      }
+      stateDelta.put(key, checked);
+      return checked;
+    }
+  }
+
+  /**
+   * Keeps {@link State#hasDelta()} backed by the real delta while letting {@link CheckedStateMap}
+   * perform the single write of each converted entry.
+   */
+  private static final class DeltaView extends ForwardingConcurrentMap<String, Object> {
+    private final ConcurrentMap<String, Object> stateDelta;
+
+    DeltaView(ConcurrentMap<String, Object> stateDelta) {
+      this.stateDelta = stateDelta;
+    }
+
+    @Override
+    protected ConcurrentMap<String, Object> delegate() {
+      return stateDelta;
+    }
+
+    @Override
+    public @Nullable Object put(String key, Object value) {
+      return null;
+    }
+
+    @Override
+    public void putAll(Map<? extends String, ? extends Object> map) {}
   }
 }

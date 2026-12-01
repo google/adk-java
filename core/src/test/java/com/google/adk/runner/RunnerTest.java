@@ -45,8 +45,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -55,8 +57,10 @@ import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.Callbacks;
 import com.google.adk.agents.Callbacks.AfterModelCallback;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.LiveRequest;
 import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.LoopAgent;
 import com.google.adk.agents.ParallelAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.SequentialAgent;
@@ -94,14 +98,18 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.truth.Correspondence;
+import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
+import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.FunctionResponse;
+import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.PartialArg;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Transcription;
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
@@ -112,13 +120,19 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.functions.Consumer;
+import io.reactivex.rxjava3.plugins.RxJavaPlugins;
 import io.reactivex.rxjava3.schedulers.Schedulers;
+import io.reactivex.rxjava3.subjects.CompletableSubject;
+import io.reactivex.rxjava3.subjects.MaybeSubject;
 import io.reactivex.rxjava3.subjects.PublishSubject;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -126,8 +140,12 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 import org.junit.After;
 import org.junit.Before;
@@ -136,6 +154,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 @RunWith(JUnit4.class)
@@ -369,6 +388,76 @@ public final class RunnerTest {
 
     assertThat(simplifyEvents(events)).containsExactly("model: from plugin");
     verify(plugin2, never()).beforeRunCallback(any());
+  }
+
+  @Test
+  public void beforeRunCallback_earlyExit_passesThroughOnEventThenPersists() {
+    when(plugin.beforeRunCallback(any())).thenReturn(Maybe.just(pluginContent));
+    when(plugin.onEventCallback(any(), any()))
+        .thenAnswer(invocation -> {
+          Event event = invocation.getArgument(1);
+          return Maybe.just(
+              event.toBuilder().author("plugin").content(createContent("from onEvent")).build());
+        });
+
+    List<Event> events =
+        runner.runAsync("user", session.id(), createContent("from user")).toList().blockingGet();
+    Session persisted =
+        runner
+            .sessionService()
+            .getSession(session.appName(), session.userId(), session.id(), Optional.empty())
+            .blockingGet();
+
+    assertThat(simplifyEvents(events)).containsExactly("plugin: from onEvent");
+    assertThat(simplifyEvents(persisted.events()))
+        .containsExactly("user: from user", "plugin: from onEvent")
+        .inOrder();
+    assertThat(events).containsExactly(Iterables.getLast(persisted.events()));
+    ArgumentCaptor<Event> eventCaptor = ArgumentCaptor.forClass(Event.class);
+    verify(plugin).onEventCallback(any(), eventCaptor.capture());
+    assertThat(eventCaptor.getValue().content()).hasValue(pluginContent);
+  }
+
+  @Test
+  public void beforeRunCallback_earlyExit_onEventReplacementKeepsOriginalIdentity() {
+    when(plugin.beforeRunCallback(any())).thenReturn(Maybe.just(pluginContent));
+    // Built from scratch: no id, invocation id or author, and a wall-clock timestamp.
+    when(plugin.onEventCallback(any(), any()))
+        .thenReturn(Maybe.just(Event.builder().content(createContent("from onEvent")).build()));
+    Runner deterministicRunner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootAgent(agent)
+                    .plugins(ImmutableList.of(plugin))
+                    .build())
+            .instantSource(() -> Instant.ofEpochMilli(1234L))
+            .build();
+    Session deterministicSession =
+        deterministicRunner.sessionService().createSession("test", "user").blockingGet();
+
+    List<Event> events =
+        deterministicRunner
+            .runAsync("user", deterministicSession.id(), createContent("from user"))
+            .toList()
+            .blockingGet();
+    Event persisted =
+        Iterables.getLast(
+            deterministicRunner
+                .sessionService()
+                .listEvents("test", "user", deterministicSession.id())
+                .blockingGet()
+                .events());
+
+    ArgumentCaptor<Event> eventCaptor = ArgumentCaptor.forClass(Event.class);
+    verify(plugin).onEventCallback(any(), eventCaptor.capture());
+    Event original = eventCaptor.getValue();
+    assertThat(simplifyEvents(events)).containsExactly("model: from onEvent");
+    assertThat(events).containsExactly(persisted);
+    assertThat(persisted.id()).isEqualTo(original.id());
+    assertThat(persisted.invocationId()).isEqualTo(original.invocationId());
+    assertThat(persisted.timestamp()).isEqualTo(1234L);
   }
 
   @Test
@@ -829,6 +918,52 @@ public final class RunnerTest {
   }
 
   @Test
+  public void runAsync_agentCopiesCallbackContextData_toolCallingSubAgentCompletes() {
+    LlmAgent worker =
+        createTestAgentBuilder(testLlmWithFunctionCall).tools(ImmutableList.of(echoTool)).build();
+    // Copies before the Runner has persisted any event, like an agent isolating per-shard data.
+    BaseAgent copier =
+        new BaseAgent(
+            "copier",
+            "runs the worker on a copy of callbackContextData",
+            ImmutableList.of(),
+            ImmutableList.of(),
+            ImmutableList.of()) {
+          @Override
+          protected Flowable<Event> runAsyncImpl(InvocationContext context) {
+            InvocationContext copy =
+                context.toBuilder()
+                    .callbackContextData(new ConcurrentHashMap<>(context.callbackContextData()))
+                    .build();
+            return worker.runAsync(copy);
+          }
+
+          @Override
+          protected Flowable<Event> runLiveImpl(InvocationContext context) {
+            return runAsyncImpl(context);
+          }
+        };
+    Runner runner =
+        Runner.builder().app(App.builder().name("test").rootAgent(copier).build()).build();
+    Session session = runner.sessionService().createSession("test", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync("user", session.id(), createContent("from user"))
+            // Fail fast if the worker's await never sees the Runner's marks, instead of hanging.
+            .timeout(10, SECONDS)
+            .toList()
+            .blockingGet();
+
+    assertThat(simplifyEvents(events))
+        .containsExactly(
+            "test agent: FunctionCall(name=echo_tool, args={args_name=args_value})",
+            "test agent: FunctionResponse(name=echo_tool,"
+                + " response={result={args_name=args_value}})",
+            "test agent: done");
+  }
+
+  @Test
   public void runAsync_passesSessionSnapshotToPersistenceService() {
     BaseSessionService mockSessionService = mock(BaseSessionService.class);
     Event agentEvent = Event.builder().id("agent-event").author("agent").build();
@@ -1171,7 +1306,275 @@ public final class RunnerTest {
   }
 
   /**
-   * With a slow appendEvent, the append's thread releases the transfer target; the target's {@code
+   * A streamed reply's partial chunks share the id of its complete event but are never appended, so
+   * they must not release the wait on that event: a transfer it carries must still reach a target
+   * that sees the reply.
+   */
+  @Test
+  public void runAsync_slowAppendEvent_streamedReplyTransfer_targetSeesTheReply() {
+    TestLlm subTestLlm = createTestLlm(createTextLlmResponse("sub response"));
+    LlmAgent subAgent = createTestAgentBuilder(subTestLlm).name("sub_agent").build();
+    LlmResponse partialReply =
+        LlmResponse.builder()
+            .content(Content.builder().role("model").parts(Part.fromText("Handing")).build())
+            .partial(true)
+            .build();
+    LlmResponse completeReply = createTextLlmResponse("Handing off");
+    AfterModelCallback transferOnCompleteReply =
+        (ctx, response) -> {
+          if (!response.partial().orElse(false)) {
+            ctx.eventActions().setTransferToAgent(subAgent.name());
+          }
+          return Maybe.empty();
+        };
+    LlmAgent rootAgent =
+        createTestAgentBuilder(createTestLlm(Flowable.just(partialReply, completeReply)))
+            .subAgents(subAgent)
+            .afterModelCallback(ImmutableList.of(transferOnCompleteReply))
+            .build();
+    Runner runnerForRace =
+        Runner.builder()
+            .app(App.builder().name("test").rootAgent(rootAgent).build())
+            .sessionService(new AppendDelayingSessionService(new InMemorySessionService(), 50))
+            .build();
+    Session raceSession =
+        runnerForRace.sessionService().createSession("test", "user").blockingGet();
+
+    var unused =
+        runnerForRace
+            .runAsync(
+                "user",
+                raceSession.id(),
+                createContent("start"),
+                RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+            .toList()
+            .blockingGet();
+
+    ImmutableList<LlmRequest> subRequests = subTestLlm.getRequests();
+    assertThat(subRequests).hasSize(1);
+    assertThat(
+            subRequests.get(0).contents().stream()
+                .flatMap(c -> c.parts().stream().flatMap(List::stream))
+                .flatMap(part -> part.text().stream())
+                .collect(toImmutableList()))
+        .comparingElementsUsing(Correspondence.<String, String>from(String::contains, "contains"))
+        .contains("Handing off");
+  }
+
+  /** A transfer set before the model call rides every chunk of the reply, but runs only once. */
+  @Test
+  public void runAsync_transferSetBeforeModelCall_streamedReply_runsTheTargetOnce() {
+    TestLlm subTestLlm = createTestLlm(createTextLlmResponse("sub response"));
+    LlmAgent subAgent = createTestAgentBuilder(subTestLlm).name("sub_agent").build();
+    Callbacks.BeforeModelCallback transferBeforeModelCall =
+        (ctx, request) -> {
+          ctx.eventActions().setTransferToAgent(subAgent.name());
+          return Maybe.empty();
+        };
+    LlmAgent rootAgent =
+        createTestAgentBuilder(
+                createTestLlm(
+                    Flowable.just(
+                        partialTextResponse("Hand"),
+                        partialTextResponse("ing"),
+                        createTextLlmResponse("Handing off"))))
+            .subAgents(subAgent)
+            .beforeModelCallback(ImmutableList.of(transferBeforeModelCall))
+            .build();
+    Runner transferRunner =
+        Runner.builder().app(App.builder().name("test").rootAgent(rootAgent).build()).build();
+    Session transferSession =
+        transferRunner.sessionService().createSession("test", "user").blockingGet();
+
+    var unused =
+        transferRunner
+            .runAsync(
+                "user",
+                transferSession.id(),
+                createContent("start"),
+                RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+            .toList()
+            .blockingGet();
+
+    assertThat(subTestLlm.getRequests()).hasSize(1);
+  }
+
+  /**
+   * Two complete replies of one call carry the same transfer, which must leave the target owning
+   * the next turn and the session with its state.
+   */
+  @Test
+  public void runAsync_transferSetBeforeModelCall_twoRepliesInOneCall_targetOwnsTheNextTurn() {
+    TestLlm subTestLlm =
+        createTestLlm(
+            Flowable.just(createTextLlmResponse("sub response 1")),
+            Flowable.just(createTextLlmResponse("sub response 2")),
+            Flowable.just(createTextLlmResponse("sub response 3")));
+    LlmAgent subAgent =
+        createTestAgentBuilder(subTestLlm)
+            .name("sub_agent")
+            .beforeModelCallback((ctx, request) -> {
+              ctx.state().put("phase", "handled_by_sub");
+              return Maybe.empty();
+            })
+            .build();
+    // The aggregated text, then a final response with no parts, as ChatCompletions streams.
+    LlmResponse finalResponse =
+        LlmResponse.builder()
+            .content(Content.builder().role("model").parts(ImmutableList.of()).build())
+            .finishReason(new FinishReason(FinishReason.Known.STOP))
+            .build();
+    TestLlm rootTestLlm =
+        createTestLlm(
+            Flowable.just(
+                partialTextResponse("Hand"), createTextLlmResponse("Handing off"), finalResponse),
+            Flowable.just(createTextLlmResponse("root response")));
+    LlmAgent rootAgent =
+        createTestAgentBuilder(rootTestLlm)
+            .name("root_agent")
+            .subAgents(subAgent)
+            .beforeModelCallback((ctx, request) -> {
+              ctx.state().put("phase", "routing");
+              ctx.eventActions().setTransferToAgent(subAgent.name());
+              return Maybe.empty();
+            })
+            .build();
+    Runner transferRunner =
+        Runner.builder().app(App.builder().name("test").rootAgent(rootAgent).build()).build();
+    Session transferSession =
+        transferRunner.sessionService().createSession("test", "user").blockingGet();
+    RunConfig sse = RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build();
+
+    var unused =
+        transferRunner
+            .runAsync("user", transferSession.id(), createContent("start"), sse)
+            .toList()
+            .blockingGet();
+    Session afterFirstTurn =
+        transferRunner
+            .sessionService()
+            .getSession("test", "user", transferSession.id(), Optional.empty())
+            .blockingGet();
+    List<Event> secondTurn =
+        transferRunner
+            .runAsync("user", transferSession.id(), createContent("follow up"), sse)
+            .toList()
+            .blockingGet();
+
+    assertThat(afterFirstTurn.state()).containsEntry("phase", "handled_by_sub");
+    assertThat(secondTurn.get(0).author()).isEqualTo("sub_agent");
+    assertThat(rootTestLlm.getRequests()).hasSize(1);
+  }
+
+  /**
+   * Each streamed reply carries its own id, which the call_llm span records for the call's last
+   * reply, and a tool response the id its execute_tool span records.
+   */
+  @Test
+  public void runAsync_streamedToolCallAndReply_carryTheEventIdsOfTheirSpans() {
+    LlmResponse toolCall =
+        createLlmResponse(
+            Content.builder()
+                .role("model")
+                .parts(Part.fromFunctionCall(echoTool.name(), ImmutableMap.of("arg", "v")))
+                .build());
+    // The first call streams text, completes it, then completes a tool call, as ChatCompletions
+    // does when a reply has both.
+    TestLlm streamingLlm =
+        createTestLlm(
+            Flowable.just(
+                partialTextResponse("Checking"), createTextLlmResponse("Checking"), toolCall),
+            Flowable.just(partialTextResponse("Do"), createTextLlmResponse("Done")));
+    LlmAgent streamingAgent =
+        createTestAgentBuilder(streamingLlm).tools(ImmutableList.of(echoTool)).build();
+    Runner streamingRunner =
+        Runner.builder().app(App.builder().name("test").rootAgent(streamingAgent).build()).build();
+    Session streamingSession =
+        streamingRunner.sessionService().createSession("test", "user").blockingGet();
+
+    List<Event> events =
+        streamingRunner
+            .runAsync(
+                "user",
+                streamingSession.id(),
+                createContent("hi"),
+                RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+            .toList()
+            .blockingGet();
+
+    // Checking (partial), Checking, the tool call, the tool response, Do (partial), Done.
+    assertThat(events).hasSize(6);
+    String textId = events.get(1).id();
+    String toolCallId = events.get(2).id();
+    String toolResponseId = events.get(3).id();
+    String answerId = events.get(5).id();
+    assertThat(events.get(0).id()).isEqualTo(textId);
+    assertThat(toolCallId).isNotEqualTo(textId);
+    assertThat(events.get(4).id()).isEqualTo(answerId);
+    assertThat(eventIdsOfSpans("call_llm")).containsExactly(toolCallId, answerId);
+    assertThat(eventIdsOfSpans("execute_tool " + echoTool.name())).containsExactly(toolResponseId);
+    Session stored =
+        streamingRunner
+            .sessionService()
+            .getSession("test", "user", streamingSession.id(), Optional.empty())
+            .blockingGet();
+    assertThat(ids(stored.immutableEvents())).containsNoDuplicates();
+  }
+
+  /** A usage-only chunk after a reply carries no event, so the span keeps the reply's id. */
+  @Test
+  public void runAsync_usageOnlyChunkAfterReply_callLlmSpanKeepsTheReplyId() {
+    LlmResponse usageOnlyResponse =
+        LlmResponse.builder()
+            .usageMetadata(
+                GenerateContentResponseUsageMetadata.builder().totalTokenCount(7).build())
+            .partial(true)
+            .build();
+    TestLlm streamingLlm =
+        createTestLlm(
+            Flowable.just(
+                partialTextResponse("Do"), createTextLlmResponse("Done"), usageOnlyResponse));
+    Runner streamingRunner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootAgent(createTestAgentBuilder(streamingLlm).build())
+                    .build())
+            .build();
+    Session streamingSession =
+        streamingRunner.sessionService().createSession("test", "user").blockingGet();
+
+    List<Event> events =
+        streamingRunner
+            .runAsync(
+                "user",
+                streamingSession.id(),
+                createContent("hi"),
+                RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+            .toList()
+            .blockingGet();
+
+    assertThat(events).hasSize(2);
+    assertThat(eventIdsOfSpans("call_llm")).containsExactly(events.get(1).id());
+  }
+
+  private static LlmResponse partialTextResponse(String text) {
+    return LlmResponse.builder()
+        .content(Content.builder().role("model").parts(Part.fromText(text)).build())
+        .partial(true)
+        .build();
+  }
+
+  private ImmutableList<String> eventIdsOfSpans(String spanName) {
+    return openTelemetryRule.getSpans().stream()
+        .filter(span -> span.getName().equals(spanName))
+        .map(span -> span.getAttributes().get(AttributeKey.stringKey("gcp.vertex.agent.event_id")))
+        .collect(toImmutableList());
+  }
+
+  /**
+   * With a slow appendEvent, the transfer target starts on another thread; the target's {@code
    * invoke_agent} span must still be a child of the transferring agent's, not start a new trace.
    */
   @Test
@@ -1310,6 +1713,422 @@ public final class RunnerTest {
       return Single.timer(appendDelayMs, MILLISECONDS)
           .flatMap(unused -> delegate.appendEvent(session, event));
     }
+  }
+
+  /**
+   * Regression test for a {@link SequentialAgent} streaming over SSE: the next sub-agent must read
+   * the previous one's {@code outputKey}, and every event must reach the caller and the session.
+   */
+  @Test
+  public void runAsync_sseSequentialAgent_nextSubAgentReadsPreviousOutput() {
+    TestLlm editorLlm = createTestLlm(createTextLlmResponse("edited"));
+    SequentialAgent pipeline =
+        SequentialAgent.builder()
+            .name("pipeline")
+            .subAgents(streamingWriter(), editor(editorLlm))
+            .build();
+
+    SseRun run = runSse(App.builder().name("test").rootAgent(pipeline).build());
+
+    assertThat(run.error()).isNull();
+    assertThat(editorInstruction(editorLlm)).contains("Polish the draft: written draft");
+    assertThat(finalTexts(run.events())).containsExactly("written draft", "edited").inOrder();
+    assertThat(finalTexts(run.session().events())).containsExactly("written draft", "edited");
+    assertThat(run.session().state()).containsEntry("draft", "written draft");
+  }
+
+  /** The same race through every way a workflow agent can run its sub-agents. */
+  @Test
+  @SuppressWarnings("deprecation") // The plain-text continuation shim is deprecated by design.
+  public void runAsync_sseWorkflowAgents_nextSubAgentReadsPreviousOutput() {
+    ResumabilityConfig resumable = ResumabilityConfig.builder().resumable(true).build();
+    ResumabilityConfig legacy =
+        ResumabilityConfig.builder().plainTextContinuationAutoResume(true).build();
+    Map<String, Function<TestLlm, App>> cases = new LinkedHashMap<>();
+    cases.put("loop", editorLlm -> app(writerEditorLoop(editorLlm), null));
+    cases.put("resumable sequence", editorLlm -> app(writerEditorSequence(editorLlm), resumable));
+    cases.put("resumable loop", editorLlm -> app(writerEditorLoop(editorLlm), resumable));
+    cases.put("legacy sequence", editorLlm -> app(writerEditorSequence(editorLlm), legacy));
+    cases.put("legacy loop", editorLlm -> app(writerEditorLoop(editorLlm), legacy));
+    cases.put(
+        "transfer to sequence",
+        editorLlm ->
+            app(
+                createTestAgentBuilder(createTestLlm(createTransferToAgentResponse("pipeline")))
+                    .name("router")
+                    .subAgents(writerEditorSequence(editorLlm))
+                    .build(),
+                null));
+
+    cases.forEach((name, appFor) -> {
+      TestLlm editorLlm = createTestLlm(createTextLlmResponse("edited"));
+      SseRun run = runSse(appFor.apply(editorLlm));
+      assertWithMessage(name).that(run.error()).isNull();
+      assertWithMessage(name)
+          .that(editorInstruction(editorLlm))
+          .contains("Polish the draft: written draft");
+    });
+  }
+
+  /** A slow {@code appendEvent} opens the same race without streaming. */
+  @Test
+  public void runAsync_sequentialAgentWithSlowAppendEvent_nextSubAgentReadsPreviousOutput() {
+    TestLlm editorLlm = createTestLlm(createTextLlmResponse("edited"));
+    LlmAgent writer =
+        LlmAgent.builder()
+            .name("writer")
+            .model(createTestLlm(createTextLlmResponse("written draft")))
+            .instruction("Write a draft.")
+            .outputKey("draft")
+            .build();
+    SequentialAgent pipeline =
+        SequentialAgent.builder().name("pipeline").subAgents(writer, editor(editorLlm)).build();
+    BaseSessionService sessionService =
+        new AppendDelayingSessionService(new InMemorySessionService(), 50);
+    Runner slowRunner =
+        Runner.builder()
+            .app(App.builder().name("test").rootAgent(pipeline).build())
+            .sessionService(sessionService)
+            .build();
+    Session slowSession = sessionService.createSession("test", "user").blockingGet();
+
+    var unused =
+        slowRunner
+            .runAsync("user", slowSession.id(), createContent("start"))
+            .timeout(10, SECONDS)
+            .toList()
+            .blockingGet();
+
+    assertThat(editorInstruction(editorLlm)).contains("Polish the draft: written draft");
+  }
+
+  /**
+   * With a slow appendEvent, the next sub-agent starts on another thread; its {@code invoke_agent}
+   * span must still be a child of the {@link SequentialAgent}'s, not a new trace.
+   */
+  @Test
+  public void runAsync_sequentialAgentWithSlowAppendEvent_nextSubAgentSpanIsChildOfWorkflowSpan() {
+    SequentialAgent pipeline =
+        SequentialAgent.builder()
+            .name("pipeline")
+            .subAgents(
+                createTestAgentBuilder(createTestLlm(createTextLlmResponse("first")))
+                    .name("first")
+                    .build(),
+                createTestAgentBuilder(createTestLlm(createTextLlmResponse("second")))
+                    .name("second")
+                    .build())
+            .build();
+    Runner slowRunner =
+        Runner.builder()
+            .app(App.builder().name("test").rootAgent(pipeline).build())
+            .sessionService(new AppendDelayingSessionService(new InMemorySessionService(), 50))
+            .build();
+    Session slowSession = slowRunner.sessionService().createSession("test", "user").blockingGet();
+
+    var unused =
+        slowRunner
+            .runAsync("user", slowSession.id(), createContent("start"))
+            .timeout(10, SECONDS)
+            .toList()
+            .blockingGet();
+
+    List<SpanData> spans = openTelemetryRule.getSpans();
+    SpanData pipelineSpan =
+        spans.stream()
+            .filter(s -> s.getName().equals("invoke_agent pipeline"))
+            .findFirst()
+            .orElseThrow();
+    SpanData secondSpan =
+        spans.stream()
+            .filter(s -> s.getName().equals("invoke_agent second"))
+            .findFirst()
+            .orElseThrow();
+    assertThat(secondSpan.getParentSpanContext().getSpanId())
+        .isEqualTo(pipelineSpan.getSpanContext().getSpanId());
+  }
+
+  /** A failed append of a sub-agent's last event fails the run once and starts no next agent. */
+  @Test
+  public void runAsync_sequentialAgentWithFailedAppend_failsOnceWithoutStartingNextSubAgent() {
+    List<Throwable> undeliverable = Collections.synchronizedList(new ArrayList<>());
+    Consumer<? super Throwable> previousHandler = RxJavaPlugins.getErrorHandler();
+    RxJavaPlugins.setErrorHandler(undeliverable::add);
+    try {
+      TestLlm editorLlm = createTestLlm(createTextLlmResponse("edited"));
+      RuntimeException appendError = new RuntimeException("append failed");
+
+      SseRun run =
+          runSse(
+              App.builder().name("test").rootAgent(writerEditorSequence(editorLlm)).build(),
+              new FailingAppendSessionService(new InMemorySessionService(), appendError));
+
+      assertThat(run.error()).isSameInstanceAs(appendError);
+      assertThat(editorLlm.getRequests()).isEmpty();
+      assertThat(undeliverable).isEmpty();
+    } finally {
+      RxJavaPlugins.setErrorHandler(previousHandler);
+    }
+  }
+
+  /** {@link BaseSessionService} whose {@link #appendEvent} fails for every agent event. */
+  private static final class FailingAppendSessionService implements BaseSessionService {
+    private final BaseSessionService delegate;
+    private final RuntimeException error;
+
+    FailingAppendSessionService(BaseSessionService delegate, RuntimeException error) {
+      this.delegate = delegate;
+      this.error = error;
+    }
+
+    // Wrapper must preserve the deprecated overload's signature.
+    @SuppressWarnings("deprecation")
+    @Override
+    public Single<Session> createSession(
+        String appName, String userId, ConcurrentMap<String, Object> state, String sessionId) {
+      return delegate.createSession(appName, userId, state, sessionId);
+    }
+
+    @Override
+    public Maybe<Session> getSession(
+        String appName, String userId, String sessionId, Optional<GetSessionConfig> config) {
+      return delegate.getSession(appName, userId, sessionId, config);
+    }
+
+    @Override
+    public Single<ListSessionsResponse> listSessions(String appName, String userId) {
+      return delegate.listSessions(appName, userId);
+    }
+
+    @Override
+    public Completable deleteSession(String appName, String userId, String sessionId) {
+      return delegate.deleteSession(appName, userId, sessionId);
+    }
+
+    @Override
+    public Single<ListEventsResponse> listEvents(String appName, String userId, String sessionId) {
+      return delegate.listEvents(appName, userId, sessionId);
+    }
+
+    @Override
+    public Single<Event> appendEvent(Session session, Event event) {
+      // The user message goes through so the agents run.
+      return event.author().equals("user")
+          ? delegate.appendEvent(session, event)
+          : Single.error(error);
+    }
+  }
+
+  @Test
+  public void runAsync_loopAgentWithManyIterations_doesNotOverflowStack() {
+    int iterations = 10_000;
+    AtomicInteger eventCount = new AtomicInteger();
+    LoopAgent loop =
+        LoopAgent.builder()
+            .name("loop")
+            .subAgents(
+                createSubAgent(
+                    "step",
+                    () -> Flowable.just(createEvent("event-" + eventCount.getAndIncrement()))))
+            .maxIterations(iterations)
+            .build();
+
+    SseRun run = runSse(App.builder().name("test").rootAgent(loop).build());
+
+    assertThat(run.error()).isNull();
+    assertThat(run.events()).hasSize(iterations);
+  }
+
+  /**
+   * With appends that complete on another thread, the caller gets the writer's final event while
+   * the editor's model call is still running, not after it returns.
+   */
+  @Test
+  public void runAsync_sequentialAgentWithAsyncAppends_callerGetsEventBeforeNextModelCallEnds() {
+    CountDownLatch received = new CountDownLatch(1);
+
+    List<Event> events =
+        runWithAsyncAppends(
+            app(writerEditorSequence(createTestLlm(() -> blockingResponse(received))), null),
+            event -> event.author().equals("writer") && !event.partial().orElse(false),
+            received);
+
+    assertThat(Iterables.getLast(events).stringifyContent()).isEqualTo("received");
+  }
+
+  @Test
+  public void runAsync_loopAgentWithAsyncAppends_callerGetsEventBeforeNextModelCallEnds() {
+    CountDownLatch received = new CountDownLatch(1);
+
+    List<Event> events =
+        runWithAsyncAppends(
+            app(writerEditorLoop(createTestLlm(() -> blockingResponse(received))), null),
+            event -> event.author().equals("writer") && !event.partial().orElse(false),
+            received);
+
+    assertThat(Iterables.getLast(events).stringifyContent()).isEqualTo("received");
+  }
+
+  @Test
+  public void runAsync_transferWithAsyncAppends_callerGetsEventBeforeTargetModelCallEnds() {
+    CountDownLatch received = new CountDownLatch(1);
+    LlmAgent target =
+        LlmAgent.builder()
+            .name("target")
+            .model(createTestLlm(() -> blockingResponse(received)))
+            .build();
+    LlmAgent router =
+        createTestAgentBuilder(createTestLlm(createTransferToAgentResponse("target")))
+            .name("router")
+            .subAgents(target)
+            .build();
+
+    List<Event> events =
+        runWithAsyncAppends(
+            app(router, null), event -> event.actions().transferToAgent().isPresent(), received);
+
+    assertThat(Iterables.getLast(events).stringifyContent()).isEqualTo("received");
+  }
+
+  @Test
+  public void runAsync_toolCallWithAsyncAppends_callerGetsResponseBeforeNextModelCallEnds() {
+    CountDownLatch received = new CountDownLatch(1);
+    LlmAgent agent =
+        createTestAgentBuilder(
+                createTestLlm(
+                    Flowable.just(
+                        createFunctionCallLlmResponse(
+                            "call-1", echoTool.name(), ImmutableMap.of("message", "hi"))),
+                    blockingResponse(received)))
+            .tools(ImmutableList.of(echoTool))
+            .build();
+
+    List<Event> events =
+        runWithAsyncAppends(
+            app(agent, null), event -> !event.functionResponses().isEmpty(), received);
+
+    assertThat(Iterables.getLast(events).stringifyContent()).isEqualTo("received");
+  }
+
+  /**
+   * Model response that blocks its subscriber, as a real model call does, until {@code received}
+   * opens or 5 seconds pass; its text says which.
+   */
+  private static Flowable<LlmResponse> blockingResponse(CountDownLatch received) {
+    return Flowable.fromCallable(
+        () -> createTextLlmResponse(received.await(5, SECONDS) ? "received" : "timed out"));
+  }
+
+  /**
+   * Runs {@code app} with appends that complete on another thread, and opens {@code received} once
+   * the caller gets an event matching {@code awaited}. Returns the events the caller got.
+   */
+  private List<Event> runWithAsyncAppends(
+      App app, Predicate<Event> awaited, CountDownLatch received) {
+    BaseSessionService sessionService =
+        new AppendDelayingSessionService(new InMemorySessionService(), 50);
+    Runner asyncRunner = Runner.builder().app(app).sessionService(sessionService).build();
+    Session asyncSession = sessionService.createSession("test", "user").blockingGet();
+    List<Event> events = new ArrayList<>();
+
+    asyncRunner
+        .runAsync("user", asyncSession.id(), createContent("start"))
+        .timeout(10, SECONDS)
+        .blockingForEach(event -> {
+          events.add(event);
+          if (awaited.test(event)) {
+            received.countDown();
+          }
+        });
+    return events;
+  }
+
+  /** Writer streaming partial chunks before its final response, saved under {@code draft}. */
+  private static LlmAgent streamingWriter() {
+    TestLlm writerLlm =
+        createTestLlm(() ->
+            Flowable.just(
+                partialTextResponse("written "),
+                partialTextResponse("draft"),
+                createTextLlmResponse("written draft")));
+    return LlmAgent.builder()
+        .name("writer")
+        .model(writerLlm)
+        .instruction("Write a draft.")
+        .outputKey("draft")
+        .build();
+  }
+
+  private static LlmAgent editor(TestLlm editorLlm) {
+    return LlmAgent.builder()
+        .name("editor")
+        .model(editorLlm)
+        .instruction("Polish the draft: {draft}")
+        .build();
+  }
+
+  private static SequentialAgent writerEditorSequence(TestLlm editorLlm) {
+    return SequentialAgent.builder()
+        .name("pipeline")
+        .subAgents(streamingWriter(), editor(editorLlm))
+        .build();
+  }
+
+  private static LoopAgent writerEditorLoop(TestLlm editorLlm) {
+    return LoopAgent.builder()
+        .name("loop")
+        .subAgents(streamingWriter(), editor(editorLlm))
+        .maxIterations(1)
+        .build();
+  }
+
+  private static App app(BaseAgent rootAgent, @Nullable ResumabilityConfig resumabilityConfig) {
+    App.Builder builder = App.builder().name("test").rootAgent(rootAgent);
+    if (resumabilityConfig != null) {
+      builder.resumabilityConfig(resumabilityConfig);
+    }
+    return builder.build();
+  }
+
+  private static String editorInstruction(TestLlm editorLlm) {
+    return String.join("\n", editorLlm.getLastRequest().getSystemInstructions());
+  }
+
+  /** Texts of the non-partial model events, in order. */
+  private static ImmutableList<String> finalTexts(List<Event> events) {
+    return events.stream()
+        .filter(event -> !event.partial().orElse(false) && event.content().isPresent())
+        .filter(event -> !event.author().equals("user"))
+        .map(event -> event.content().get().text())
+        .collect(toImmutableList());
+  }
+
+  private record SseRun(List<Event> events, @Nullable Throwable error, Session session) {}
+
+  private SseRun runSse(App app) {
+    return runSse(app, new InMemorySessionService());
+  }
+
+  /** Runs {@code app} in SSE mode and consumes it with {@code blockingSubscribe}, as callers do. */
+  private SseRun runSse(App app, BaseSessionService sessionService) {
+    Runner sseRunner = Runner.builder().app(app).sessionService(sessionService).build();
+    Session sseSession = sessionService.createSession("test", "user").blockingGet();
+    List<Event> events = new ArrayList<>();
+    AtomicReference<Throwable> error = new AtomicReference<>();
+
+    sseRunner
+        .runAsync(
+            "user",
+            sseSession.id(),
+            createContent("start"),
+            RunConfig.builder().setStreamingMode(RunConfig.StreamingMode.SSE).build())
+        // A stalled run fails the test instead of hanging it.
+        .timeout(10, SECONDS)
+        .blockingSubscribe(events::add, error::set);
+
+    Session persisted =
+        sessionService.getSession("test", "user", sseSession.id(), Optional.empty()).blockingGet();
+    return new SseRun(events, error.get(), persisted);
   }
 
   /**
@@ -2013,9 +2832,12 @@ public final class RunnerTest {
   @Test
   public void runLive_usesRunnerScheduler() throws Exception {
     RecordingScheduler recordingScheduler = new RecordingScheduler(Schedulers.trampoline());
+    CompletableSubject modelDone = CompletableSubject.create();
+    TestLlm liveTestLlm = createOpenLiveTestLlm(modelDone);
+    LlmAgent liveAgent = createTestAgentBuilder(liveTestLlm).build();
     Runner schedulerRunner =
         Runner.builder()
-            .app(App.builder().name("test").rootAgent(agent).build())
+            .app(App.builder().name("test").rootAgent(liveAgent).build())
             .scheduler(recordingScheduler)
             .build();
     Session liveSession =
@@ -2025,20 +2847,23 @@ public final class RunnerTest {
         schedulerRunner.runLive(liveSession, liveRequestQueue, RunConfig.builder().build()).test();
 
     liveRequestQueue.content(createContent("from user"));
+    assertThat(liveTestLlm.waitForLiveContentText("from user", Duration.ofSeconds(5))).isTrue();
     liveRequestQueue.close();
+    modelDone.onComplete();
 
     testSubscriber.await();
     testSubscriber.assertComplete();
     assertThat(simplifyEvents(testSubscriber.values())).containsExactly("test agent: from llm");
-    assertThat(liveRequestTexts(testLlm)).contains("from user");
-    // The hop that starts the live send loop went through the runner's scheduler.
-    assertThat(recordingScheduler.workersCreated()).isEqualTo(1);
+    // One worker starts the live send loop and another screens the queued request,
+    // both on the runner's scheduler.
+    assertThat(recordingScheduler.workersCreated()).isEqualTo(2);
   }
 
   @Test
   public void runLive_agentExecutorTakesPrecedenceOverRunnerScheduler() throws Exception {
     RecordingScheduler recordingScheduler = new RecordingScheduler(Schedulers.trampoline());
-    TestLlm liveTestLlm = createTestLlm(createLlmResponse(createContent("from llm")));
+    CompletableSubject modelDone = CompletableSubject.create();
+    TestLlm liveTestLlm = createOpenLiveTestLlm(modelDone);
     LlmAgent agentWithExecutor =
         createTestAgentBuilder(liveTestLlm).executor(Runnable::run).build();
     Runner schedulerRunner =
@@ -2053,12 +2878,13 @@ public final class RunnerTest {
         schedulerRunner.runLive(liveSession, liveRequestQueue, RunConfig.builder().build()).test();
 
     liveRequestQueue.content(createContent("from user"));
+    assertThat(liveTestLlm.waitForLiveContentText("from user", Duration.ofSeconds(5))).isTrue();
     liveRequestQueue.close();
+    modelDone.onComplete();
 
     testSubscriber.await();
     testSubscriber.assertComplete();
     assertThat(simplifyEvents(testSubscriber.values())).containsExactly("test agent: from llm");
-    assertThat(liveRequestTexts(liveTestLlm)).contains("from user");
     assertThat(recordingScheduler.workersCreated()).isEqualTo(0);
   }
 
@@ -2075,6 +2901,12 @@ public final class RunnerTest {
         .map(request -> request.content().map(Content::text))
         .flatMap(Optional::stream)
         .collect(toImmutableList());
+  }
+
+  /** Returns a live model that sends "from llm" and keeps its stream open until {@code done}. */
+  private TestLlm createOpenLiveTestLlm(CompletableSubject done) {
+    return createTestLlm(() ->
+        Flowable.just(createLlmResponse(createContent("from llm"))).concatWith(done.toFlowable()));
   }
 
   private Content createContent(String text) {
@@ -2121,6 +2953,225 @@ public final class RunnerTest {
     testSubscriber.await();
     testSubscriber.assertComplete();
     assertThat(simplifyEvents(testSubscriber.values())).containsExactly("test agent: from llm");
+  }
+
+  @Test
+  public void runLive_runsBeforeRunAndAfterRunCallbacks() throws Exception {
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        runner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+
+    liveRequestQueue.content(createContent("from user"));
+    liveRequestQueue.close();
+
+    testSubscriber.await();
+    testSubscriber.assertComplete();
+    InOrder inOrder = Mockito.inOrder(plugin);
+    inOrder.verify(plugin).beforeRunCallback(any());
+    inOrder.verify(plugin, atLeastOnce()).onEventCallback(any(), any());
+    inOrder.verify(plugin).afterRunCallback(any());
+  }
+
+  @Test
+  public void runLive_callerCancels_runsAfterRunCallback() throws Exception {
+    // The model stream stays open, so only caller cancellation ends the run.
+    TestLlm liveLlm = createTestLlm(Flowable::never);
+    LlmAgent liveAgent = createTestAgentBuilder(liveLlm).build();
+    Runner liveRunner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootAgent(liveAgent)
+                    .plugins(ImmutableList.of(plugin))
+                    .build())
+            .build();
+    Session liveSession = liveRunner.sessionService().createSession("test", "user").blockingGet();
+    AtomicBoolean closedBeforeAfterRun = new AtomicBoolean();
+    when(plugin.afterRunCallback(any()))
+        .thenAnswer(invocation -> {
+          closedBeforeAfterRun.set(
+              liveLlm.getLiveRequestHistory().stream().anyMatch(LiveRequest::shouldClose));
+          return Completable.complete();
+        });
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        liveRunner.runLive(liveSession, liveRequestQueue, RunConfig.builder().build()).test();
+    liveRequestQueue.content(createContent("from user"));
+    verify(plugin, never()).afterRunCallback(any());
+
+    testSubscriber.cancel();
+
+    verify(plugin).afterRunCallback(any());
+    // As in ADK Python, afterRun runs only after the agent stops and closes its connection.
+    assertThat(closedBeforeAfterRun.get()).isTrue();
+  }
+
+  @Test
+  public void runLive_callerCancelsDuringAfterRun_doesNotAbandonIt() throws Exception {
+    CompletableSubject afterRun = CompletableSubject.create();
+    when(plugin.afterRunCallback(any())).thenReturn(afterRun);
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        runner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+    liveRequestQueue.content(createContent("from user"));
+    liveRequestQueue.close();
+    verify(plugin, timeout(5000)).afterRunCallback(any());
+
+    testSubscriber.cancel();
+
+    assertThat(afterRun.hasObservers()).isTrue();
+    verify(plugin).afterRunCallback(any());
+  }
+
+  @Test
+  public void runLive_callerCancels_runsAfterRunCallbackInCallerContext() throws Exception {
+    ContextKey<String> testKey = ContextKey.named("test-key");
+    AtomicReference<String> beforeRunValue = new AtomicReference<>();
+    AtomicReference<String> afterRunValue = new AtomicReference<>();
+    when(plugin.beforeRunCallback(any()))
+        .thenAnswer(invocation -> {
+          beforeRunValue.set(Context.current().get(testKey));
+          return Maybe.empty();
+        });
+    when(plugin.afterRunCallback(any()))
+        .thenAnswer(invocation -> {
+          afterRunValue.set(Context.current().get(testKey));
+          return Completable.complete();
+        });
+    Runner liveRunner = runnerWithOpenModelStream();
+    Session liveSession = liveRunner.sessionService().createSession("test", "user").blockingGet();
+    TestSubscriber<Event> testSubscriber;
+    try (Scope scope = Context.current().with(testKey, "test-value").makeCurrent()) {
+      testSubscriber =
+          liveRunner
+              .runLive(liveSession, new LiveRequestQueue(), RunConfig.builder().build())
+              .test();
+    }
+
+    testSubscriber.cancel();
+
+    verify(plugin).afterRunCallback(any());
+    assertThat(beforeRunValue.get()).isEqualTo("test-value");
+    assertThat(afterRunValue.get()).isEqualTo(beforeRunValue.get());
+  }
+
+  @Test
+  public void runLive_callerCancelsDuringBeforeRun_skipsAfterRun() throws Exception {
+    MaybeSubject<Content> beforeRun = MaybeSubject.create();
+    when(plugin.beforeRunCallback(any())).thenReturn(beforeRun);
+    Runner liveRunner = runnerWithOpenModelStream();
+    Session liveSession = liveRunner.sessionService().createSession("test", "user").blockingGet();
+    TestSubscriber<Event> testSubscriber =
+        liveRunner.runLive(liveSession, new LiveRequestQueue(), RunConfig.builder().build()).test();
+    verify(plugin).beforeRunCallback(any());
+
+    testSubscriber.cancel();
+
+    assertThat(beforeRun.hasObservers()).isFalse();
+    verify(plugin, never()).afterRunCallback(any());
+  }
+
+  @Test
+  public void runLive_callerCancelsAndAfterRunFails_callsOnRunError() throws Exception {
+    Exception exception = new Exception("test");
+    when(plugin.afterRunCallback(any())).thenReturn(Completable.error(exception));
+    when(plugin.onRunErrorCallback(any(), any())).thenReturn(Completable.complete());
+    Runner liveRunner = runnerWithOpenModelStream();
+    Session liveSession = liveRunner.sessionService().createSession("test", "user").blockingGet();
+    TestSubscriber<Event> testSubscriber =
+        liveRunner.runLive(liveSession, new LiveRequestQueue(), RunConfig.builder().build()).test();
+
+    testSubscriber.cancel();
+
+    verify(plugin).afterRunCallback(any());
+    verify(plugin).onRunErrorCallback(any(), eq(exception));
+  }
+
+  /** Returns a runner with {@code plugin}; its model stream stays open until the caller cancels. */
+  private Runner runnerWithOpenModelStream() {
+    LlmAgent liveAgent = createTestAgentBuilder(createTestLlm(Flowable::never)).build();
+    return Runner.builder()
+        .app(
+            App.builder()
+                .name("test")
+                .rootAgent(liveAgent)
+                .plugins(ImmutableList.of(plugin))
+                .build())
+        .build();
+  }
+
+  @Test
+  public void runLive_beforeRunCallbackError_callsOnRunErrorAndSkipsAfterRun() throws Exception {
+    Exception exception = new Exception("test");
+    when(plugin.beforeRunCallback(any())).thenReturn(Maybe.error(exception));
+    when(plugin.onRunErrorCallback(any(), any())).thenReturn(Completable.complete());
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        runner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+
+    liveRequestQueue.close();
+
+    testSubscriber.await();
+    testSubscriber.assertError(exception);
+    verify(plugin).onRunErrorCallback(any(), eq(exception));
+    verify(plugin, never()).afterRunCallback(any());
+  }
+
+  @Test
+  public void runLive_beforeRunCallbackContent_skipsAgent() throws Exception {
+    when(plugin.beforeRunCallback(any())).thenReturn(Maybe.just(pluginContent));
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        runner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+
+    liveRequestQueue.content(createContent("will not be processed"));
+    liveRequestQueue.close();
+
+    testSubscriber.await();
+    testSubscriber.assertComplete();
+    assertThat(simplifyEvents(testSubscriber.values())).containsExactly("model: from plugin");
+    assertThat(liveRequestTexts(testLlm)).isEmpty();
+    verify(plugin).afterRunCallback(any());
+  }
+
+  @Test
+  public void runLive_beforeRunCallbackContent_passesThroughOnEventThenPersists() throws Exception {
+    when(plugin.beforeRunCallback(any())).thenReturn(Maybe.just(pluginContent));
+    when(plugin.onEventCallback(any(), any()))
+        .thenAnswer(invocation -> {
+          Event event = invocation.getArgument(1);
+          return Maybe.just(event.toBuilder().content(createContent("from onEvent")).build());
+        });
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        runner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+
+    liveRequestQueue.close();
+
+    testSubscriber.await();
+    testSubscriber.assertComplete();
+    ImmutableList<Event> history =
+        runner.sessionService().listEvents("test", "user", session.id()).blockingGet().events();
+    assertThat(simplifyEvents(testSubscriber.values())).containsExactly("model: from onEvent");
+    assertThat(testSubscriber.values()).containsExactlyElementsIn(history);
+  }
+
+  @Test
+  public void runLive_onEventCallback_replacesEmittedEvent() throws Exception {
+    when(plugin.onEventCallback(any(), any()))
+        .thenReturn(Maybe.just(TestUtils.createEvent("from plugin")));
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        runner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+
+    liveRequestQueue.content(createContent("from user"));
+    liveRequestQueue.close();
+
+    testSubscriber.await();
+    testSubscriber.assertComplete();
+    assertThat(simplifyEvents(testSubscriber.values()))
+        .containsExactly("author: content for event from plugin");
   }
 
   // Each runLive opens a new connection and sends it the session's stored history.
@@ -2206,10 +3257,149 @@ public final class RunnerTest {
             .listEvents("test", "user", asyncSession.id())
             .blockingGet()
             .events();
-    // The history should contain only the agent response event (user messages in liveQueue are not
-    // persisted).
-    assertThat(history).hasSize(1);
-    assertThat(history.get(0).author()).isEqualTo("test agent");
+    assertThat(history.stream().filter(event -> event.author().equals("test agent")).count())
+        .isEqualTo(1);
+  }
+
+  @Test
+  public void runLive_userContentWithFunctionCall_failsRunWithoutSavingOrSending()
+      throws Exception {
+    TestLlm liveLlm = createTestLlm(Flowable::never);
+    Runner liveRunner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootAgent(
+                        createTestAgentBuilder(closingWithErrorEndsResponses(liveLlm)).build())
+                    .build())
+            .build();
+    Session liveSession = liveRunner.sessionService().createSession("test", "user").blockingGet();
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        liveRunner.runLive(liveSession, liveRequestQueue, RunConfig.builder().build()).test();
+
+    liveRequestQueue.content(
+        Content.builder()
+            .role("user")
+            .parts(Part.fromText("hi"), Part.fromFunctionCall("echo_tool", ImmutableMap.of()))
+            .build());
+
+    assertThat(testSubscriber.await(5, SECONDS)).isTrue();
+    testSubscriber.assertError(error ->
+        error instanceof IllegalArgumentException
+            && error.getMessage().equals("User message cannot contain function calls."));
+    assertThat(
+            liveRunner
+                .sessionService()
+                .listEvents("test", "user", liveSession.id())
+                .blockingGet()
+                .events())
+        .isEmpty();
+    assertThat(liveLlm.getLiveRequestHistory().stream().anyMatch(r -> r.content().isPresent()))
+        .isFalse();
+  }
+
+  /**
+   * Wraps {@code llm} so that closing a connection with an error ends its responses with that
+   * error, matching {@code GeminiLlmConnection}.
+   */
+  private static BaseLlm closingWithErrorEndsResponses(TestLlm llm) {
+    return new BaseLlm("test-model") {
+      @Override
+      public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
+        return llm.generateContent(llmRequest, stream);
+      }
+
+      @Override
+      public BaseLlmConnection connect(LlmRequest llmRequest) {
+        BaseLlmConnection connection = llm.connect(llmRequest);
+        CompletableSubject closedWithError = CompletableSubject.create();
+        return new BaseLlmConnection() {
+          @Override
+          public Completable sendHistory(List<Content> history) {
+            return connection.sendHistory(history);
+          }
+
+          @Override
+          public Completable sendContent(Content content) {
+            return connection.sendContent(content);
+          }
+
+          @Override
+          public Completable sendContent(Content content, boolean partial) {
+            return connection.sendContent(content, partial);
+          }
+
+          @Override
+          public Completable sendRealtime(Blob blob) {
+            return connection.sendRealtime(blob);
+          }
+
+          @Override
+          public Flowable<LlmResponse> receive() {
+            return connection.receive().mergeWith(closedWithError);
+          }
+
+          @Override
+          public void close() {
+            connection.close();
+          }
+
+          @Override
+          public void close(Throwable throwable) {
+            connection.close(throwable);
+            closedWithError.onError(throwable);
+          }
+        };
+      }
+    };
+  }
+
+  @Test
+  public void runLive_userContent_savedToSessionBeforeSendUnlessPartial() throws Exception {
+    TestLlm liveLlm = createTestLlm(Flowable::never);
+    BaseSessionService delayingSessionService =
+        new AppendDelayingSessionService(new InMemorySessionService(), 50);
+    Runner liveRunner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootAgent(createTestAgentBuilder(liveLlm).executor(Runnable::run).build())
+                    .build())
+            .sessionService(delayingSessionService)
+            .build();
+    Session liveSession = delayingSessionService.createSession("test", "user").blockingGet();
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    TestSubscriber<Event> testSubscriber =
+        liveRunner.runLive(liveSession, liveRequestQueue, RunConfig.builder().build()).test();
+
+    try {
+      liveRequestQueue.content(createContent("partial"), /* partial= */ true);
+      liveRequestQueue.content(createContent("whole"));
+      assertThat(
+              liveLlm.waitForLiveRequests(
+                  request -> request.content().isPresent(), 2, Duration.ofSeconds(5)))
+          .isTrue();
+
+      // Read as soon as the model got the content: the session must already hold it.
+      ImmutableList<Event> history =
+          delayingSessionService
+              .listEvents("test", "user", liveSession.id())
+              .blockingGet()
+              .events();
+      Content partial = Content.builder().role("user").parts(Part.fromText("partial")).build();
+      Content whole = Content.builder().role("user").parts(Part.fromText("whole")).build();
+      assertThat(liveLlm.getLiveRequestHistory().get(0).content()).hasValue(partial);
+      assertThat(liveLlm.getLiveRequestHistory().get(1).content()).hasValue(whole);
+      assertThat(history.stream().map(event -> event.author())).containsExactly("user");
+      assertThat(history.get(0).content()).hasValue(whole);
+      testSubscriber.assertNoErrors();
+    } finally {
+      liveRequestQueue.close();
+      testSubscriber.cancel();
+    }
   }
 
   @Test
@@ -3549,6 +4739,47 @@ public final class RunnerTest {
     // managed services (e.g. VertexAiSessionService) cannot persist duplicates.
     assertThat(sessionService.appendedEvents.stream().anyMatch(e -> e.partial().orElse(false)))
         .isFalse();
+  }
+
+  @Test
+  public void runLive_partialEvent_streamedButNotPassedToSessionService() throws Exception {
+    // The live model streams a partial text chunk followed by the full text.
+    LlmResponse partialResponse =
+        LlmResponse.builder()
+            .content(Content.builder().role("model").parts(Part.fromText("partial")).build())
+            .partial(true)
+            .build();
+    LlmResponse finalResponse =
+        LlmResponse.builder()
+            .content(Content.builder().role("model").parts(Part.fromText("final")).build())
+            .build();
+    TestLlm testLlm = new TestLlm(() -> Flowable.just(partialResponse, finalResponse));
+    RecordingSessionService sessionService = new RecordingSessionService();
+    Runner runner =
+        Runner.builder()
+            .app(App.builder().name("test").rootAgent(createTestAgent(testLlm)).build())
+            .sessionService(sessionService)
+            .build();
+    Session session = sessionService.createSession("test", "user").blockingGet();
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+
+    TestSubscriber<Event> testSubscriber =
+        runner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+    liveRequestQueue.content(createContent("hi"));
+    liveRequestQueue.close();
+    testSubscriber.await();
+
+    testSubscriber.assertComplete();
+    // The partial event is still streamed to the caller.
+    assertThat(testSubscriber.values().stream().anyMatch(event -> event.partial().orElse(false)))
+        .isTrue();
+    // As in runAsync, only the final model event is handed to the session service.
+    assertThat(
+            sessionService.appendedEvents.stream()
+                .filter(e -> !e.author().equals("user"))
+                .map(e -> e.content().get().text())
+                .toList())
+        .containsExactly("final");
   }
 
   /** A session service that records every event passed to {@code appendEvent} for assertions. */

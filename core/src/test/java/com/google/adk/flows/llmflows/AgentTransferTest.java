@@ -23,6 +23,8 @@ import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.adk.testing.TestUtils.simplifyEvents;
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
@@ -31,26 +33,40 @@ import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.LoopAgent;
 import com.google.adk.agents.RunConfig;
+import com.google.adk.agents.RunConfig.StreamingMode;
 import com.google.adk.agents.SequentialAgent;
 import com.google.adk.events.Event;
+import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestLlm;
+import com.google.adk.testing.TestUtils.EchoTool;
 import com.google.adk.tools.BaseTool;
+import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.plugins.RxJavaPlugins;
+import io.reactivex.rxjava3.processors.PublishProcessor;
+import io.reactivex.rxjava3.processors.UnicastProcessor;
+import io.reactivex.rxjava3.schedulers.TestScheduler;
+import io.reactivex.rxjava3.subjects.CompletableSubject;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -166,10 +182,11 @@ public final class AgentTransferTest {
     Content transferCallContent = Content.fromParts(createTransferCallPart("sub_agent_1"));
     Content response1 = Content.fromParts(Part.fromText("response1"));
 
+    CompletableSubject subAgentDone = CompletableSubject.create();
     TestLlm testLlm =
         createTestLlm(
             Flowable.just(createLlmResponse(transferCallContent)),
-            Flowable.just(createLlmResponse(response1)));
+            Flowable.just(createLlmResponse(response1)).concatWith(subAgentDone.toFlowable()));
 
     LlmAgent subAgent1 = createTestAgentBuilder(testLlm).name("sub_agent_1").build();
     LlmAgent rootAgent =
@@ -188,6 +205,11 @@ public final class AgentTransferTest {
             .runLive(invocationContext.session(), liveRequestQueue, RunConfig.builder().build())
             .test();
     liveRequestQueue.content(Content.fromParts(Part.fromText("hi")));
+    testSubscriber.awaitCount(3).assertValueCount(3);
+    // Counted while the sub-agent's call is still up, so only the transfer has closed one.
+    long closedConnectionsCount =
+        testLlm.getLiveRequestHistory().stream().filter(LiveRequest::shouldClose).count();
+    subAgentDone.onComplete();
     testSubscriber.await();
 
     // Assert
@@ -198,10 +220,326 @@ public final class AgentTransferTest {
             "root_agent: FunctionResponse(name=transfer_to_agent, response={})",
             "sub_agent_1: response1")
         .inOrder();
-
-    long closedConnectionsCount =
-        testLlm.getLiveRequestHistory().stream().filter(LiveRequest::shouldClose).count();
     assertThat(closedConnectionsCount).isEqualTo(1);
+    // The sub-agent's call closes when its model stream ends.
+    assertThat(testLlm.getLiveRequestHistory().stream().filter(LiveRequest::shouldClose).count())
+        .isEqualTo(2);
+  }
+
+  @Test
+  public void runLive_transferToAgent_nextAgentHistoryIncludesUserContent() throws Exception {
+    UnicastProcessor<LlmResponse> rootResponses = UnicastProcessor.create();
+    TestLlm testLlm =
+        createTestLlm(
+            rootResponses,
+            Flowable.just(createLlmResponse(Content.fromParts(Part.fromText("response1")))));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm).name("sub_agent_1").executor(Runnable::run).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .executor(Runnable::run)
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    InvocationContext invocationContext = createInvocationContext(rootAgent);
+    Runner runner = getRunnerAndCreateSession(rootAgent, invocationContext.session());
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+
+    TestSubscriber<Event> testSubscriber =
+        runner
+            .runLive(invocationContext.session(), liveRequestQueue, RunConfig.builder().build())
+            .test();
+    liveRequestQueue.content(Content.fromParts(Part.fromText("hi")));
+    rootResponses.onNext(
+        createLlmResponse(Content.fromParts(createTransferCallPart("sub_agent_1"))));
+    rootResponses.onComplete();
+    testSubscriber.await();
+
+    testSubscriber.assertComplete();
+    Content userContent = Content.builder().role("user").parts(Part.fromText("hi")).build();
+    assertThat(testLlm.getRequests().get(1).contents()).contains(userContent);
+    Session session =
+        runner
+            .sessionService()
+            .getSession(
+                invocationContext.session().appName(),
+                invocationContext.session().userId(),
+                invocationContext.session().id(),
+                Optional.empty())
+            .blockingGet();
+    assertThat(
+            session.immutableEvents().stream()
+                .filter(event -> event.author().equals("user"))
+                .map(event -> event.content().get()))
+        .containsExactly(userContent);
+  }
+
+  @Test
+  public void runLive_transferToAgentAndBack_sendsEachFunctionResponseOnce() throws Exception {
+    TestLlm testLlm =
+        createTestLlm(
+            Flowable.just(
+                createLlmResponse(Content.fromParts(createTransferCallPart("sub_agent_1")))),
+            Flowable.just(
+                createLlmResponse(
+                    Content.fromParts(Part.fromFunctionCall("echo_tool", ImmutableMap.of()))),
+                createLlmResponse(Content.fromParts(createTransferCallPart("root_agent")))),
+            Flowable.just(createLlmResponse(Content.fromParts(Part.fromText("response1")))));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm)
+            .name("sub_agent_1")
+            .executor(Runnable::run)
+            .tools(new EchoTool())
+            .build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .executor(Runnable::run)
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    InvocationContext invocationContext = createInvocationContext(rootAgent);
+    Runner runner = getRunnerAndCreateSession(rootAgent, invocationContext.session());
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+
+    TestSubscriber<Event> testSubscriber =
+        runner
+            .runLive(invocationContext.session(), liveRequestQueue, RunConfig.builder().build())
+            .test();
+    liveRequestQueue.content(Content.fromParts(Part.fromText("hi")));
+    testSubscriber.await();
+
+    testSubscriber.assertComplete();
+    assertThat(
+            testLlm.getLiveRequestHistory().stream()
+                .flatMap(request -> request.content().stream())
+                .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+                .flatMap(part -> part.functionResponse().stream())
+                .map(response -> response.name().get()))
+        .containsExactly("transfer_to_agent", "echo_tool", "transfer_to_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void runLive_transferWhileSendsRunOnWorker_sendsTransferResponseBeforeClosing()
+      throws Exception {
+    ScheduledExecutorService sender = Executors.newSingleThreadScheduledExecutor();
+    // Prevent the close timeout from firing so only sending the response ends the wait.
+    TestScheduler frozenClock = new TestScheduler();
+    RxJavaPlugins.setComputationSchedulerHandler(unused -> frozenClock);
+    try {
+      TestLlm testLlm =
+          createTestLlm(
+              Flowable.just(
+                  createLlmResponse(Content.fromParts(createTransferCallPart("sub_agent_1")))),
+              Flowable.just(createLlmResponse(Content.fromParts(Part.fromText("response1")))));
+      LlmAgent subAgent1 =
+          createTestAgentBuilder(testLlm).name("sub_agent_1").executor(Runnable::run).build();
+      LlmAgent rootAgent =
+          createTestAgentBuilder(testLlm)
+              .name("root_agent")
+              // Sends lag on a worker, so a close that does not wait for them comes first.
+              .executor(command -> {
+                ScheduledFuture<?> unused = sender.schedule(command, 100, MILLISECONDS);
+              })
+              .subAgents(ImmutableList.of(subAgent1))
+              .build();
+      InvocationContext invocationContext = createInvocationContext(rootAgent);
+      Runner runner = getRunnerAndCreateSession(rootAgent, invocationContext.session());
+
+      TestSubscriber<Event> testSubscriber =
+          runner
+              .runLive(
+                  invocationContext.session(), new LiveRequestQueue(), RunConfig.builder().build())
+              .test();
+      assertThat(testSubscriber.await(5, SECONDS)).isTrue();
+
+      testSubscriber.assertComplete();
+      List<LiveRequest> history = testLlm.getLiveRequestHistory();
+      int transferResponse =
+          Iterables.indexOf(
+              history,
+              request ->
+                  request.content().stream()
+                      .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+                      .flatMap(part -> part.functionResponse().stream())
+                      .anyMatch(response -> response.name().get().equals("transfer_to_agent")));
+      // The root agent's connection gets the response before it closes.
+      assertThat(transferResponse).isAtLeast(0);
+      assertThat(transferResponse).isLessThan(Iterables.indexOf(history, LiveRequest::shouldClose));
+    } finally {
+      RxJavaPlugins.setComputationSchedulerHandler(null);
+      sender.shutdownNow();
+    }
+  }
+
+  /** A streaming tool whose updates are sent by the test. */
+  public static final class StreamingSource {
+    final PublishProcessor<ImmutableMap<String, Object>> updates = PublishProcessor.create();
+    final AtomicBoolean started = new AtomicBoolean();
+
+    public Flowable<ImmutableMap<String, Object>> monitor() {
+      return updates.doOnSubscribe(unused -> started.set(true));
+    }
+  }
+
+  @Test
+  public void runLive_transfer_stopsStreamingToolsOfPreviousAgent() throws Exception {
+    StreamingSource source = new StreamingSource();
+    TestLlm testLlm =
+        createTestLlm(
+            Flowable.just(
+                createLlmResponse(
+                    Content.fromParts(Part.fromFunctionCall("monitor", ImmutableMap.of()))),
+                createLlmResponse(Content.fromParts(createTransferCallPart("sub_agent_1")))),
+            Flowable.just(createTextLlmResponse("response1")).concatWith(Flowable.never()));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm).name("sub_agent_1").executor(Runnable::run).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .executor(Runnable::run)
+            .tools(FunctionTool.create(source, "monitor"))
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    InvocationContext invocationContext = createInvocationContext(rootAgent);
+    Runner runner = getRunnerAndCreateSession(rootAgent, invocationContext.session());
+
+    TestSubscriber<Event> testSubscriber =
+        runner
+            .runLive(
+                invocationContext.session(),
+                new LiveRequestQueue(),
+                RunConfig.builder().setStreamingMode(StreamingMode.BIDI).build())
+            .test();
+    testSubscriber.awaitCount(5);
+    assertThat(simplifyEvents(testSubscriber.values())).contains("sub_agent_1: response1");
+    source.updates.onNext(ImmutableMap.of("update", "after transfer"));
+
+    assertThat(
+            testLlm.getLiveRequestHistory().stream()
+                .flatMap(request -> request.content().stream())
+                .map(Content::text)
+                .anyMatch(text -> text != null && text.startsWith("Function monitor returned:")))
+        .isFalse();
+    assertThat(source.started.get()).isTrue();
+    assertThat(source.updates.hasSubscribers()).isFalse();
+    testSubscriber.cancel();
+  }
+
+  @Test
+  public void runLive_streamingToolAndTransferInOneResponse_stopsTheTool() throws Exception {
+    StreamingSource source = new StreamingSource();
+    TestLlm testLlm =
+        createTestLlm(
+            Flowable.just(
+                createLlmResponse(
+                    Content.fromParts(
+                        Part.fromFunctionCall("monitor", ImmutableMap.of()),
+                        createTransferCallPart("sub_agent_1")))),
+            Flowable.just(createTextLlmResponse("response1")).concatWith(Flowable.never()));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm).name("sub_agent_1").executor(Runnable::run).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .executor(Runnable::run)
+            .tools(FunctionTool.create(source, "monitor"))
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    InvocationContext invocationContext = createInvocationContext(rootAgent);
+    Runner runner = getRunnerAndCreateSession(rootAgent, invocationContext.session());
+
+    TestSubscriber<Event> testSubscriber =
+        runner
+            .runLive(
+                invocationContext.session(),
+                new LiveRequestQueue(),
+                RunConfig.builder().setStreamingMode(StreamingMode.BIDI).build())
+            .test();
+    testSubscriber.awaitCount(3);
+    assertThat(simplifyEvents(testSubscriber.values())).contains("sub_agent_1: response1");
+    source.updates.onNext(ImmutableMap.of("update", "after transfer"));
+
+    assertThat(
+            testLlm.getLiveRequestHistory().stream()
+                .flatMap(request -> request.content().stream())
+                .map(Content::text)
+                .anyMatch(text -> text != null && text.startsWith("Function monitor returned:")))
+        .isFalse();
+    assertThat(source.started.get()).isTrue();
+    assertThat(source.updates.hasSubscribers()).isFalse();
+    testSubscriber.cancel();
+  }
+
+  @Test
+  public void runLive_transfer_stopsReadingOldConnection() throws Exception {
+    TestLlm testLlm =
+        createTestLlm(
+            Flowable.just(
+                createLlmResponse(Content.fromParts(createTransferCallPart("sub_agent_1"))),
+                createLlmResponse(Content.fromParts(Part.fromText("after transfer")))),
+            Flowable.just(createLlmResponse(Content.fromParts(Part.fromText("response1")))));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm).name("sub_agent_1").executor(Runnable::run).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .executor(Runnable::run)
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    InvocationContext invocationContext = createInvocationContext(rootAgent);
+    Runner runner = getRunnerAndCreateSession(rootAgent, invocationContext.session());
+
+    TestSubscriber<Event> testSubscriber =
+        runner
+            .runLive(
+                invocationContext.session(), new LiveRequestQueue(), RunConfig.builder().build())
+            .test();
+
+    assertThat(testSubscriber.await(5, SECONDS)).isTrue();
+    testSubscriber.assertComplete();
+    ImmutableList<String> events = simplifyEvents(testSubscriber.values());
+    // Anything sent by the old connection after the transfer is not read.
+    assertThat(events).doesNotContain("root_agent: after transfer");
+    assertThat(events).contains("sub_agent_1: response1");
+  }
+
+  @Test
+  public void runLive_transferAfterCallerHungUp_closesWithoutWaiting() throws Exception {
+    TestLlm testLlm =
+        createTestLlm(
+            Flowable.just(
+                createLlmResponse(Content.fromParts(createTransferCallPart("sub_agent_1")))),
+            Flowable.just(createLlmResponse(Content.fromParts(Part.fromText("response1")))));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm).name("sub_agent_1").executor(Runnable::run).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .executor(Runnable::run)
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    InvocationContext invocationContext = createInvocationContext(rootAgent);
+    Runner runner = getRunnerAndCreateSession(rootAgent, invocationContext.session());
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    // The caller hangs up first, so the transfer's response is never sent.
+    liveRequestQueue.close();
+
+    // Prevent the close timeout from firing so only the caller's hang-up ends the wait.
+    TestScheduler frozenClock = new TestScheduler();
+    RxJavaPlugins.setComputationSchedulerHandler(unused -> frozenClock);
+    try {
+      TestSubscriber<Event> testSubscriber =
+          runner
+              .runLive(invocationContext.session(), liveRequestQueue, RunConfig.builder().build())
+              .test();
+
+      assertThat(testSubscriber.await(5, SECONDS)).isTrue();
+      testSubscriber.assertComplete();
+      assertThat(simplifyEvents(testSubscriber.values())).contains("sub_agent_1: response1");
+    } finally {
+      RxJavaPlugins.setComputationSchedulerHandler(null);
+    }
   }
 
   @Test

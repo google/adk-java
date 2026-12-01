@@ -25,6 +25,7 @@ import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.adk.testing.TestUtils.simplifyEvents;
+import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertEquals;
@@ -70,7 +71,9 @@ import io.opentelemetry.sdk.trace.data.SpanData;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.After;
@@ -142,6 +145,110 @@ public final class LlmAgentTest {
   }
 
   @Test
+  public void testRun_withOutputKeyAndArrayOutputSchema_savesTheList() {
+    Schema outputSchema =
+        Schema.builder().type("ARRAY").items(Schema.builder().type("STRING").build()).build();
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("[\"a\",\"b\"]"));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).outputSchema(outputSchema).outputKey("answer").build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(getOnlyElement(events).actions().stateDelta())
+        .containsEntry("answer", ImmutableList.of("a", "b"));
+  }
+
+  @Test
+  public void testRun_withOutputKeyAndIntegerOutputSchema_savesTheNumber() {
+    Schema outputSchema = Schema.builder().type("INTEGER").build();
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("7"));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).outputSchema(outputSchema).outputKey("answer").build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(getOnlyElement(events).actions().stateDelta()).containsEntry("answer", 7);
+  }
+
+  @Test
+  public void testRun_withOutputKeyAndNullForANullableArrayOutputSchema_savesAnEmptyString() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("ARRAY")
+            .items(Schema.builder().type("STRING").build())
+            .nullable(true)
+            .build();
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("null"));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).outputSchema(outputSchema).outputKey("answer").build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(getOnlyElement(events).actions().stateDelta()).containsEntry("answer", "");
+  }
+
+  @Test
+  public void testRun_withOutputKeyAndFreeFormOutputSchema_savesParsedState() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "city",
+                    Schema.builder().type("STRING").build(),
+                    "details",
+                    Schema.builder().type("OBJECT").build(),
+                    "tags",
+                    Schema.builder().type("ARRAY").build(),
+                    "extra",
+                    Schema.builder().build()))
+            .build();
+    TestLlm testLlm =
+        createTestLlm(
+            createTextLlmResponse(
+                "{\"city\":\"Paris\",\"details\":{\"population\":2100000},"
+                    + "\"tags\":[\"a\",1],\"extra\":null}"));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).outputSchema(outputSchema).outputKey("answer").build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Map<String, Object> expected = new HashMap<>();
+    expected.put("city", "Paris");
+    expected.put("details", ImmutableMap.of("population", 2100000));
+    expected.put("tags", ImmutableList.of("a", 1));
+    expected.put("extra", null);
+    assertThat(getOnlyElement(events).actions().stateDelta()).containsEntry("answer", expected);
+  }
+
+  @Test
+  public void testRun_withOutputKeyAndOutputSchema_savesTheDefaultsOfOmittedProperties() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "city",
+                    Schema.builder().type("STRING").build(),
+                    "country",
+                    Schema.builder().type("STRING").default_("France").build()))
+            .build();
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("{\"city\":\"Paris\"}"));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).outputSchema(outputSchema).outputKey("answer").build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(getOnlyElement(events).actions().stateDelta())
+        .containsEntry("answer", ImmutableMap.of("city", "Paris", "country", "France"));
+  }
+
+  @Test
   public void testRun_withOutputKey_savesMultiPartState() {
     Content modelContent = Content.fromParts(Part.fromText("Part 1."), Part.fromText(" Part 2."));
     TestLlm testLlm = createTestLlm(createLlmResponse(modelContent));
@@ -175,6 +282,33 @@ public final class LlmAgentTest {
     assertThat(events.get(0).finalResponse()).isTrue();
 
     assertThat(events.get(0).actions().stateDelta()).containsEntry("myOutput", "Saved output");
+  }
+
+  @Test
+  public void testRun_withOutputKey_doesNotSaveTheOutputOfATransferredToAgent() {
+    LlmAgent subAgent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("Sub-agent answer")))
+            .name("sub_agent")
+            .outputKey("subAgentOutput")
+            .build();
+    Content transferCall =
+        Content.fromParts(
+            Part.fromFunctionCall("transfer_to_agent", ImmutableMap.of("agent_name", "sub_agent")));
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(createLlmResponse(transferCall)))
+            .outputKey("myOutput")
+            .subAgents(subAgent)
+            .build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Event subAgentAnswer = getLast(events);
+    assertThat(subAgentAnswer.author()).isEqualTo("sub_agent");
+    assertThat(subAgentAnswer.finalResponse()).isTrue();
+    assertThat(subAgentAnswer.actions().stateDelta()).doesNotContainKey("myOutput");
+    assertThat(subAgentAnswer.actions().stateDelta())
+        .containsEntry("subAgentOutput", "Sub-agent answer");
   }
 
   @Test
@@ -825,6 +959,65 @@ public final class LlmAgentTest {
                     .invocationId("inv")
                     .author("user")
                     .content(Content.fromParts(Part.fromText("carry on")))
+                    .build())
+            .blockingGet();
+    context.setAgentState("root", ImmutableMap.of(), /* endOfAgent= */ false);
+
+    List<Event> events = root.runAsync(context).toList().blockingGet();
+
+    assertThat(simplifyEvents(events)).contains("sub: sub resumes");
+    assertThat(rootLlm.getRequests()).isEmpty();
+  }
+
+  // A sub-agent's transfer to its own sub-agent is not a transfer back to the root.
+  @Test
+  public void runAsync_resumeAfterSubAgentTransfersToItsSubAgent_resumesThatAgent() {
+    LlmAgent grandchild =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("grandchild resumes")))
+            .name("grandchild")
+            .build();
+    TestLlm subLlm = createTestLlm(createTextLlmResponse("sub should not run"));
+    LlmAgent sub = createTestAgentBuilder(subLlm).name("sub").subAgents(grandchild).build();
+    TestLlm rootLlm = createTestLlm(createTextLlmResponse("root should not run"));
+    LlmAgent root = createTestAgentBuilder(rootLlm).name("root").subAgents(sub).build();
+    InvocationContext context = resumableContextWithSeededEvent(root, transferEvent("root", "sub"));
+    var unused =
+        context
+            .sessionService()
+            .appendEvent(
+                context.session(), transferEvent("sub", "grandchild").toBuilder().id("t2").build())
+            .blockingGet();
+    context.setAgentState("root", ImmutableMap.of(), /* endOfAgent= */ false);
+    context.setAgentState("sub", ImmutableMap.of(), /* endOfAgent= */ false);
+
+    List<Event> events = root.runAsync(context).toList().blockingGet();
+
+    assertThat(simplifyEvents(events)).contains("grandchild: grandchild resumes");
+    assertThat(rootLlm.getRequests()).isEmpty();
+    assertThat(subLlm.getRequests()).isEmpty();
+  }
+
+  // A transfer-back action with no transfer_to_agent response leaves the turn with the sub-agent.
+  @Test
+  public void runAsync_resumeTransferBackActionWithoutTransferResponse_resumesSubAgent() {
+    LlmAgent sub =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("sub resumes")))
+            .name("sub")
+            .build();
+    TestLlm rootLlm = createTestLlm(createTextLlmResponse("root should not run"));
+    LlmAgent root = createTestAgentBuilder(rootLlm).name("root").subAgents(sub).build();
+    InvocationContext context = resumableContextWithSeededEvent(root, transferEvent("root", "sub"));
+    var unused =
+        context
+            .sessionService()
+            .appendEvent(
+                context.session(),
+                Event.builder()
+                    .id("t2")
+                    .invocationId("inv")
+                    .author("sub")
+                    .actions(EventActions.builder().transferToAgent("root").build())
+                    .content(Content.fromParts(Part.fromText("just text")))
                     .build())
             .blockingGet();
     context.setAgentState("root", ImmutableMap.of(), /* endOfAgent= */ false);

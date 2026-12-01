@@ -19,6 +19,7 @@ package com.google.adk.workflow;
 import com.google.adk.agents.Context;
 import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
+import com.google.adk.sessions.StateSchemaException;
 import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Flowable;
 import java.util.Optional;
@@ -62,7 +63,15 @@ public interface Node {
     return NodeConfig.builder().build();
   }
 
-  /** Returns the schema the node's input must match. */
+  /**
+   * Returns the schema the node's input must match. An edge into the node fails at build when its
+   * source's output schema lists a key or type this one rejects, so an open producer such as a map
+   * builds, and a {@link FunctionNode} on a {@code Content} port checks the edge against the {@code
+   * Content} schema. A node that requires all predecessors applies it to each predecessor's output,
+   * not the joined map. A run checks a node's schemas only for type, {@code nullable}, {@code
+   * enum}, {@code anyOf}, {@code properties}, {@code required} and {@code items}; it ignores {@code
+   * minimum}, {@code maximum}, {@code pattern}, lengths and {@code format}.
+   */
   @Experimental
   default Optional<Schema> inputSchema() {
     return Optional.empty();
@@ -70,7 +79,8 @@ public interface Node {
 
   /**
    * Returns the schema that the node's output value must match. The content of a message-as-output
-   * event is not checked against this schema.
+   * event is not checked against this schema. A run checks a record, POJO or enum input or output
+   * in its JSON form and hands on that form: a map for a record, the name for an enum.
    */
   @Experimental
   default Optional<Schema> outputSchema() {
@@ -78,8 +88,14 @@ public interface Node {
   }
 
   /**
-   * Returns the schema declaring the state keys the node uses. Child nodes inherit it unless they
-   * declare their own.
+   * Returns the schema of the state keys that the node and its children may write; a child inherits
+   * it unless it declares its own. The runtime converts writes through {@link Context#state()} in a
+   * node or in a tool node's tool, emitted events' state deltas and tool nodes' deltas to the
+   * declared type, throwing {@link StateSchemaException} on a mismatch or undeclared key; a {@link
+   * com.google.adk.tools.FunctionTool} lets it through, so it fails the node. Keys with a colon and
+   * a node's direct writes to its own {@link Context#eventActions()}'s state delta pass unchecked.
+   * A stored value reads back in the form a stored session gives: lists and maps unmodifiable, a
+   * record as a map, an enum by its name, a small whole number as an {@code Integer}.
    */
   @Experimental
   default Optional<Schema> stateSchema() {
@@ -96,7 +112,9 @@ public interface Node {
   }
 
   /**
-   * Runs the node on {@code nodeInput}, the output it receives from its predecessors.
+   * Runs the node on {@code nodeInput}, the output it receives from its predecessors. The workflow
+   * runner calls this method; to run a node from another node's body, call {@link
+   * Context#runNode(Node, Object)}.
    *
    * <p>An emitted {@link Event} passes through, an emitted {@link RequestInput} pauses the workflow
    * until the user answers it, and any other emitted value becomes the node's output (at most one

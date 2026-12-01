@@ -19,18 +19,24 @@ package com.google.adk.workflow;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.telemetry.Tracing;
 import com.google.adk.workflow.ResumeScan.Interception;
 import com.google.adk.workflow.ResumeScan.RecoveredNode;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.genai.types.Content;
+import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Completable;
+import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.CompositeDisposable;
 import io.reactivex.rxjava3.disposables.Disposable;
 import io.reactivex.rxjava3.processors.FlowableProcessor;
@@ -67,8 +73,10 @@ final class Scheduler {
   private final ImmutableMap<String, RecoveredNode> recovered;
   // The nodes replayed from history whose completion is not handled yet.
   private final Set<String> replayed = new HashSet<>();
-  // The nodes whose latest output was replayed, so no event in this turn carried it in outputFor.
-  private final Set<String> replayedOutputs = new HashSet<>();
+  // Task nodes that replayed as waiting in this turn, which Python reruns rather than replays.
+  private final Set<String> replayedWaits = new HashSet<>();
+  // The nodes whose latest output no event in this turn carried for the workflow.
+  private final Set<String> outputsNotCarried = new HashSet<>();
 
   Scheduler(Workflow workflow, Graph graph, Context context) {
     this.workflow = workflow;
@@ -118,6 +126,9 @@ final class Scheduler {
     private final Queue<Completion> completions = new ConcurrentLinkedQueue<>();
     private final FlowableProcessor<Boolean> wakeUps =
         UnicastProcessor.<Boolean>create().toSerialized();
+    // Nodes start on other threads, so each run restores the loop's trace context.
+    private final io.opentelemetry.context.Context traceContext =
+        io.opentelemetry.context.Context.current();
     private boolean failed;
 
     Completable drive() {
@@ -181,6 +192,10 @@ final class Scheduler {
     }
 
     private void scheduleReady() {
+      // As in Python ADK, no other node starts while a task node waits on the user.
+      if (hasWaitingTaskNode()) {
+        return;
+      }
       Optional<Integer> maxConcurrency = workflow.maxConcurrency();
       for (String nodeName : triggerQueue.queuedNodeNames()) {
         // A cancel can arrive while a node blocks as it starts.
@@ -204,9 +219,24 @@ final class Scheduler {
       }
     }
 
+    /**
+     * Returns whether a task node waits on the user. One that only replayed its wait from an
+     * earlier turn does not count, as Python reruns it, so a reply to another branch gets through.
+     */
+    private boolean hasWaitingTaskNode() {
+      return nodeStates.entrySet().stream()
+          .anyMatch(entry ->
+              entry.getValue().status == NodeStatus.WAITING
+                  && !replayedWaits.contains(entry.getKey())
+                  && graph.node(entry.getKey()) instanceof LlmAgent agent
+                  && agent.hasMode(AgentMode.TASK));
+    }
+
     private void start(String nodeName, Trigger trigger) {
       String runId = workflowState.nextChildRunId(nodeName);
       nodeStates.put(nodeName, new NodeState(NodeStatus.RUNNING));
+      // A new run's wait counts again; a replay adds the node back when it completes.
+      replayedWaits.remove(nodeName);
       Node node = graph.node(nodeName);
       boolean useAsOutput = graph.terminalNodeNames().contains(nodeName);
       String childKey = NodeRunner.segment(nodeName, runId);
@@ -218,17 +248,10 @@ final class Scheduler {
               /* dynamic= */ false,
               workflowState.childCanceledMidRun(childKey),
               workflowState.childFailedThisTurn(childKey));
+      Single<Context> nodeRun;
+      // Only a run, or a replay that completes an answered transfer, marks a step.
+      boolean marksStep = true;
       if (recoveredNode != null && !interception.shouldRun()) {
-        // Only a replay that completes an answered transfer marks a new step, as a run does.
-        boolean completesTransfer =
-            interception.transferToAgent() != null
-                && !recoveredNode.interruptIds.isEmpty()
-                && recoveredNode.unresolved().isEmpty();
-        if (completesTransfer) {
-          emitCheckpoint();
-        } else {
-          replayed.add(nodeName);
-        }
         InvocationContext scheduled =
             NodeRunner.scheduledContext(
                 context.invocationContext(),
@@ -237,38 +260,69 @@ final class Scheduler {
                 nodeName,
                 runId);
         Context replayContext =
-            ResumeScan.replayContext(context, scheduled, node, runId, useAsOutput, interception);
-        // A replay counts as running until its completion is handled, as a run does.
-        running.put(nodeName, Disposable.empty());
-        completions.add(new Completion(nodeName, replayContext));
-        wakeUps.onNext(true);
-        return;
+            ResumeScan.replayContext(
+                context, scheduled, node, runId, useAsOutput, recoveredNode, interception);
+        marksStep =
+            interception.transferToAgent() != null
+                && !recoveredNode.interruptIds.isEmpty()
+                && recoveredNode.unresolved().isEmpty();
+        if (!marksStep) {
+          replayed.add(nodeName);
+        }
+        if (interception.transferToAgent() == null || !TransferTarget.handsOff(node)) {
+          if (marksStep) {
+            emitCheckpoint();
+          }
+          // A replay counts as running until its completion is handled, as a run does.
+          running.put(nodeName, Disposable.empty());
+          completions.add(new Completion(nodeName, replayContext));
+          wakeUps.onNext(true);
+          return;
+        }
+        // As in Kotlin, a recorded handoff goes on: its target resumes, reruns or replays.
+        nodeRun = Single.just(replayContext);
+      } else {
+        nodeRun =
+            NodeRunner.builder()
+                .node(node)
+                .parent(context)
+                .runId(runId)
+                .useAsOutput(useAsOutput)
+                .useSubBranch(trigger.useSubBranch())
+                .overrideBranch(trigger.branch())
+                .resumeInputs(interception.resumeInputs())
+                .openInterrupts(interception.interrupts())
+                .build()
+                .run(trigger.input())
+                .compose(Tracing.withContext(traceContext));
       }
-      Completable checkpointed = checkpoint();
+      Completable checkpointed = marksStep ? checkpoint() : Completable.complete();
       // Processing the checkpoint can end the run, as when the caller stops after that event.
       if (childRuns.isDisposed()) {
         return;
       }
+      RunNodeConfig handoffConfig =
+          RunNodeConfig.builder()
+              .useAsOutput(useAsOutput)
+              .useSubBranch(trigger.useSubBranch())
+              .overrideBranch(trigger.branch())
+              .build();
       // The node starts once its checkpoint is processed, as each of its own events is.
       Disposable run =
           checkpointed
-              .andThen(
-                  NodeRunner.builder()
-                      .node(node)
-                      .parent(context)
-                      .runId(runId)
-                      .useAsOutput(useAsOutput)
-                      .useSubBranch(trigger.useSubBranch())
-                      .overrideBranch(trigger.branch())
-                      .resumeInputs(interception.resumeInputs())
-                      .build()
-                      .run(trigger.input()))
+              // Off the loop thread, so a node that blocks its thread cannot hold up the others.
+              .andThen(NodeRunner.completeOn(context.invocationContext().scheduler()))
+              .andThen(nodeRun)
+              // A resumed handoff runs its target here too, so the trace context covers it.
+              .flatMap(first ->
+                  NodeRunner.followHandoffs(context, node, first, handoffConfig)
+                      .compose(Tracing.withContext(traceContext)))
               .subscribe(
                   childContext -> {
                     completions.add(new Completion(nodeName, childContext));
                     wakeUps.onNext(true);
                   },
-                  // A node's exception fails only that node, so this is an Error.
+                  // An Error, or a handoff that cannot be followed, fails the workflow.
                   wakeUps::onError,
                   // Added before it subscribes, so a cancel reaches a node blocked as it starts.
                   childRuns);
@@ -279,12 +333,16 @@ final class Scheduler {
   private void handleCompletion(String nodeName, Context childContext) {
     NodeState progress = nodeStates.get(nodeName);
     NodeExecutionState childState = childContext.requireNodeState();
-    boolean wasReplayed = replayed.remove(nodeName);
+    // A replay whose handoff ran its last hop again completes as a run.
+    boolean wasReplayed = replayed.remove(nodeName) && childState.isReplay();
     ImmutableSet<String> childInterruptIds = childState.interruptIds();
     if (!childInterruptIds.isEmpty()) {
       progress.status = NodeStatus.WAITING;
       progress.interrupts = childInterruptIds.asList();
       interruptIds.addAll(childInterruptIds);
+      if (wasReplayed) {
+        replayedWaits.add(nodeName);
+      }
       emitCheckpoint();
       return;
     }
@@ -292,6 +350,9 @@ final class Scheduler {
         && childState.output().isEmpty()
         && childState.selectedRoutes().isEmpty()) {
       progress.status = NodeStatus.WAITING;
+      if (wasReplayed) {
+        replayedWaits.add(nodeName);
+      }
       emitCheckpoint();
       return;
     }
@@ -300,10 +361,11 @@ final class Scheduler {
     Optional<Object> output = childState.output();
     if (output.isPresent()) {
       nodeOutputs.put(nodeName, output.get());
-      if (wasReplayed) {
-        replayedOutputs.add(nodeName);
+      // A replay, or a handoff target below another node, emits no output for the workflow.
+      if (wasReplayed || !childState.outputFor().contains(workflowState.nodePath())) {
+        outputsNotCarried.add(nodeName);
       } else {
-        replayedOutputs.remove(nodeName);
+        outputsNotCarried.remove(nodeName);
       }
     }
     if (wasReplayed) {
@@ -340,11 +402,17 @@ final class Scheduler {
 
   /**
    * On a resumable invocation, re-emits the output of a node replayed from history on the node's
-   * branch, without the paths that the output counts for.
+   * branch, without the paths that the output counts for. A replayed message is marked as one, so a
+   * later resume reads it back as a message; sent as content, it would appear twice in a later
+   * agent's history.
    */
   private void reemitReplayedOutput(Context childContext) {
-    Optional<Object> output = childContext.requireNodeState().output();
-    if (!context.invocationContext().isResumable() || output.isEmpty()) {
+    NodeExecutionState childState = childContext.requireNodeState();
+    Optional<Object> output = childState.output();
+    // A replayed top-level handoff target has already sent its output.
+    if (!context.invocationContext().isResumable()
+        || output.isEmpty()
+        || childState.outputEmitted()) {
       return;
     }
     Completable unused =
@@ -352,7 +420,10 @@ final class Scheduler {
             workflowEvent(childContext.invocationContext().branch().orElse(null))
                 .output(output.get())
                 .nodeInfo(
-                    NodeInfo.builder().path(childContext.requireNodeState().nodePath()).build()));
+                    NodeInfo.builder()
+                        .path(childContext.requireNodeState().nodePath())
+                        .messageAsOutput(output.get() instanceof Content)
+                        .build()));
   }
 
   /** Returns the start of an event that the workflow itself emits on {@code branch}. */
@@ -423,7 +494,12 @@ final class Scheduler {
 
   /**
    * Surfaces the interrupts of the nodes still waiting on the workflow, or, when there are none,
-   * records the output of the sole terminal node that produced one as the workflow's output.
+   * makes the sole terminal output the workflow's output, checked against the workflow's output
+   * schema if it has one. With a schema, the terminal node's output counts only for the workflow,
+   * so when a node takes the workflow's output through {@code useAsOutput}, an output event carries
+   * the checked value to it before the end-of-agent event. A null or rejected value never reaches
+   * that node. If the output does not match the schema, the returned {@code Completable} fails with
+   * {@link IllegalArgumentException}.
    */
   private Completable finalizeRun() {
     // A child run from the workflow's own context records its interrupts on the workflow.
@@ -443,21 +519,63 @@ final class Scheduler {
                       + " have at most one terminal output.",
                   workflow.name(), terminalOutputs.size())));
     }
+    Completable outputSent = Completable.complete();
     if (terminalOutputs.size() == 1) {
       String terminalNode = terminalOutputs.get(0);
-      workflowState.produceOutput(nodeOutputs.get(terminalNode));
-      // Unmarked so NodeRunner sends a replayed terminal node's output for the delegating node.
-      if (!replayedOutputs.contains(terminalNode) || !workflowState.isDelegatedToANode()) {
-        workflowState.markOutputEmitted();
+      Object output = nodeOutputs.get(terminalNode);
+      Optional<Schema> schema = workflow.outputSchema();
+      if (schema.isEmpty()) {
+        workflowState.produceOutput(output);
+        // Unmarked so NodeRunner sends an output no node event carried for the delegating node.
+        if (!outputsNotCarried.contains(terminalNode) || !workflowState.isDelegatedToANode()) {
+          workflowState.markOutputEmitted();
+        }
+      } else {
+        String what = "output of workflow '" + workflow.name() + "'";
+        Object checked;
+        try {
+          // Checked as node outputs are, so a live and a resumed run hand on the same value.
+          checked = SchemaValues.check(output, schema.get(), what);
+        } catch (IllegalArgumentException e) {
+          return Completable.error(e);
+        }
+        // A schema can read a message as JSON null, which is no output.
+        if (checked != null) {
+          workflowState.produceOutput(checked);
+          // A node that delegated to this workflow gets, and replays, the output from this event.
+          if (workflowState.isDelegatedToANode()) {
+            outputSent =
+                Completable.defer(() -> send(checkedOutputEvent(checked)))
+                    .doOnComplete(workflowState::markOutputEmitted);
+          } else {
+            workflowState.markOutputEmitted();
+          }
+        }
       }
     }
     // On a resumable invocation, a clean finish is marked so a later turn can see it.
     if (!context.invocationContext().isResumable()) {
-      return Completable.complete();
+      return outputSent;
     }
-    return send(
-        workflowEvent(context.invocationContext().branch().orElse(null))
-            .actions(EventActions.builder().endOfAgent(true).build()));
+    return outputSent.andThen(
+        Completable.defer(() ->
+            send(
+                workflowEvent(context.invocationContext().branch().orElse(null))
+                    .actions(EventActions.builder().endOfAgent(true).build()))));
+  }
+
+  /**
+   * Returns a builder of the event carrying the workflow's checked output for the workflow and for
+   * each node in its {@code outputFor}.
+   */
+  private Event.Builder checkedOutputEvent(Object checked) {
+    return workflowEvent(context.invocationContext().branch().orElse(null))
+        .output(checked)
+        .nodeInfo(
+            NodeInfo.builder()
+                .path(workflowState.nodePath())
+                .outputFor(workflowState.outputFor())
+                .build());
   }
 
   /** Returns the longest segment prefix that the dot-separated {@code branches} share, if any. */

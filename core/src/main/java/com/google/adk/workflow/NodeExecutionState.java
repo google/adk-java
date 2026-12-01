@@ -16,16 +16,24 @@
 
 package com.google.adk.workflow;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Strings.isNullOrEmpty;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.annotations.Experimental;
+import com.google.adk.events.Event;
+import com.google.adk.sessions.State;
+import com.google.adk.sessions.StateSchemaException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.genai.types.Schema;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -63,6 +71,9 @@ public final class NodeExecutionState {
   private final int attemptCount;
   private final String nodePath;
   private final ImmutableList<String> outputFor;
+  private final @Nullable String isolationScope;
+  // This node's state schema, or else the nearest ancestor's.
+  private final @Nullable Schema stateSchema;
   private final Map<String, @Nullable Object> resumeInputs;
   private final ConcurrentMap<String, Integer> childRunCounts;
   private final ConcurrentMap<String, NodeRunner.SharedChildRun> childRuns;
@@ -70,16 +81,21 @@ public final class NodeExecutionState {
   private final Set<String> unfinishedNodePaths;
   // Paths of runs that failed this turn and have not finished cleanly since, shared the same way.
   private final Set<String> failedNodePaths;
+  // Run counts of the nodes that run beside this run's root, shared under the root.
+  private final ConcurrentMap<String, Integer> topLevelRunCounts;
   private final Set<String> interruptIds = new CopyOnWriteArraySet<>();
   private final AtomicReference<OutputState> outputState = new AtomicReference<>(NO_OUTPUT);
   // Set once the node drops its own output because a useAsOutput child holds the output.
   private final AtomicBoolean droppedOwnOutput = new AtomicBoolean();
+  private final ActivationScope scope;
   private String eventAuthor;
   private @Nullable ImmutableList<Route> selectedRoutes;
   private boolean routesEmitted;
+  private boolean replay;
   private @Nullable Exception failure;
   private @Nullable String failureNodePath;
   private @Nullable ImmutableMap<String, ResumeScan.RecoveredNode> recoveredChildren;
+  private final AtomicReference<FunctionNode.@Nullable BodyRun> bodyRun = new AtomicReference<>();
 
   private NodeExecutionState(Builder builder) {
     checkState(builder.node != null, "A node state needs a node.");
@@ -91,24 +107,55 @@ public final class NodeExecutionState {
     this.runId = builder.runId;
     NodeExecutionState parentState = parent == null ? null : parent.requireNodeState();
     this.outputParent = builder.useAsOutput ? parentState : null;
+    this.scope =
+        new ActivationScope(
+            builder.enclosingScope != null
+                ? builder.enclosingScope
+                : parentState == null ? null : parentState.scope);
     this.nodePath =
         NodeRunner.appendSegment(
             parentState == null ? null : parentState.nodePath,
             node.name(),
             runId,
             /* separator= */ '/');
-    this.outputFor =
-        outputParent != null
-            ? ImmutableList.<String>builder().add(nodePath).addAll(outputParent.outputFor).build()
-            : ImmutableList.of(nodePath);
+    if (outputParent == null) {
+      this.outputFor = ImmutableList.of(nodePath);
+    } else if (outputParent.checksItsOutput()) {
+      // Past a workflow that checks its output, only the workflow's own event carries it on.
+      this.outputFor = ImmutableList.of(nodePath, outputParent.nodePath);
+    } else {
+      this.outputFor =
+          ImmutableList.<String>builder().add(nodePath).addAll(outputParent.outputFor).build();
+    }
     this.eventAuthor = parentState == null ? "" : parentState.eventAuthor;
+    if (builder.isolationScope != null) {
+      this.isolationScope = builder.isolationScope;
+    } else if (node instanceof LlmAgent agent && agent.hasMode(AgentMode.TASK)) {
+      // A task works in a scope of its own, named by its node path.
+      this.isolationScope = nodePath;
+    } else {
+      this.isolationScope = parentState == null ? null : parentState.isolationScope;
+    }
+    this.stateSchema =
+        node.stateSchema().orElse(parentState == null ? null : parentState.stateSchema);
     NodeExecutionState previousAttempt = builder.previousAttempt;
     this.attemptCount = previousAttempt == null ? 1 : previousAttempt.attemptCount + 1;
-    NodeExecutionState turnRecords = parentState != null ? parentState : previousAttempt;
+    // A hop at the top shares the root's records, so its run IDs and paths cannot collide.
+    NodeExecutionState turnRecords =
+        parentState != null
+            ? parentState
+            : previousAttempt != null ? previousAttempt : builder.topLevelPeer;
     this.unfinishedNodePaths =
         turnRecords == null ? ConcurrentHashMap.newKeySet() : turnRecords.unfinishedNodePaths;
     this.failedNodePaths =
         turnRecords == null ? ConcurrentHashMap.newKeySet() : turnRecords.failedNodePaths;
+    boolean restartsTopLevelRuns =
+        parentState == null && previousAttempt != null && node instanceof Workflow;
+    // Seeded with the root's own run, so a top-level hop named like the root gets the next ID.
+    this.topLevelRunCounts =
+        turnRecords == null || restartsTopLevelRuns
+            ? new ConcurrentHashMap<>(ImmutableMap.of(node.name(), 1))
+            : turnRecords.topLevelRunCounts;
     this.resumeInputs = Collections.unmodifiableMap(new LinkedHashMap<>(builder.resumeInputs));
     // A retried workflow restarts its node numbering, so its finished nodes replay.
     boolean continuesChildRuns = previousAttempt != null && !(node instanceof Workflow);
@@ -145,9 +192,20 @@ public final class NodeExecutionState {
     return attemptCount;
   }
 
-  /** Returns the context of the node that ran this node, or empty if this is a root node. */
+  /**
+   * Returns the context of the node that ran this node, or empty for a run at the top of the
+   * invocation: a root node or a handoff target that runs beside it.
+   */
   public Optional<Context> parent() {
     return Optional.ofNullable(parent);
+  }
+
+  /**
+   * Returns the isolation scope this run's events carry unless they set their own, or empty when
+   * unscoped. A run takes its parent's scope unless it was started with its own.
+   */
+  public Optional<String> isolationScope() {
+    return Optional.ofNullable(isolationScope);
   }
 
   /**
@@ -245,8 +303,120 @@ public final class NodeExecutionState {
     return resumeInputs;
   }
 
+  /** Returns the state schema in force for this run: its node's own or the nearest ancestor's. */
+  public Optional<Schema> stateSchema() {
+    return Optional.ofNullable(stateSchema);
+  }
+
+  /** Returns {@code value} as this run's state schema reads {@code key}. */
+  Object checkStateValue(String key, Object value) {
+    return checkStateValue(stateSchema, key, value);
+  }
+
+  /**
+   * Returns {@code value} checked against {@code stateSchema} for {@code key}, in the form a stored
+   * session reads back, as for node outputs; public only for {@link Context}. Keys with a colon,
+   * {@link State#REMOVED} and writes under no schema pass unchecked.
+   *
+   * @throws StateSchemaException if the schema does not declare {@code key}, or if the value does
+   *     not match or converts to null
+   */
+  public static Object checkStateValue(@Nullable Schema stateSchema, String key, Object value) {
+    checkNotNull(key, "null key");
+    checkNotNull(value, "null value");
+    if (stateSchema == null || key.contains(":") || value == State.REMOVED) {
+      return value;
+    }
+    Schema propertySchema = stateSchema.properties().map(p -> p.get(key)).orElse(null);
+    if (propertySchema == null) {
+      throw new StateSchemaException(
+          String.format(
+              "validation error: state key '%s' is not declared in the state schema.", key));
+    }
+    String what = "state key '" + key + "'";
+    Object checked;
+    try {
+      checked = SchemaValues.check(value, propertySchema, what);
+    } catch (IllegalArgumentException e) {
+      throw new StateSchemaException(e.getMessage(), e);
+    }
+    if (checked == null) {
+      throw new StateSchemaException(
+          String.format("validation error: state key '%s' is null.", key));
+    }
+    return checked;
+  }
+
+  /** Returns {@code delta} with each value passed through {@link #checkStateValue}. */
+  Map<String, Object> checkStateDelta(Map<String, Object> delta) {
+    if (stateSchema == null) {
+      return delta;
+    }
+    Map<String, Object> checked = new LinkedHashMap<>();
+    delta.forEach((key, value) -> checked.put(key, checkStateValue(key, value)));
+    return checked;
+  }
+
+  /** Returns {@code event} with its state delta converted to the state schema's types. */
+  Event withCheckedStateDelta(Event event) {
+    Map<String, Object> delta = event.actions().stateDelta();
+    Map<String, Object> checked = checkStateDelta(delta);
+    // By identity: a mutable list equals its checked, unmodifiable copy.
+    if (delta.keySet().stream().allMatch(key -> checked.get(key) == delta.get(key))) {
+      return event;
+    }
+    return event.toBuilder()
+        .actions(event.actions().toBuilder().stateDelta(checked).build())
+        .build();
+  }
+
   NodeRunner.EventSink eventSink() {
     return eventSink;
+  }
+
+  /**
+   * Sends {@code event}, which needs an ID, on behalf of {@link Context#emit(Event)}; false if no
+   * body runs.
+   */
+  public boolean emitFromBody(Event event) {
+    checkArgument(!isNullOrEmpty(checkNotNull(event).id()), "Context.emit needs an event ID.");
+    FunctionNode.BodyRun run = bodyRun.get();
+    // Checked here too so the body's emit throws a rejection, as Kotlin's flow emit does.
+    return run != null && run.emit(event, this::withCheckedStateDelta);
+  }
+
+  /**
+   * Makes {@code run} the body run that {@link #emitFromBody} sends to; false if another run
+   * claimed this state first.
+   */
+  boolean claimBodyRun(FunctionNode.BodyRun run) {
+    return bodyRun.compareAndSet(null, run);
+  }
+
+  /** Throws the state-schema rejection that the body run's {@code emit} recorded, if any. */
+  void throwIfBodyRejected() {
+    FunctionNode.BodyRun run = bodyRun.get();
+    if (run != null) {
+      run.throwIfRejected();
+    }
+  }
+
+  /**
+   * Returns the state-schema rejection that the body run's {@code emit} recorded, with {@code
+   * failure} suppressed, else {@code failure}.
+   */
+  Throwable bodyRejectionOr(Throwable failure) {
+    FunctionNode.BodyRun run = bodyRun.get();
+    return run != null ? run.rejectionOr(failure) : failure;
+  }
+
+  /** Releases the {@link #emitFromBody} call that waits for {@code event}, if any. */
+  void markProcessed(Event event) {
+    FunctionNode.BodyRun run = bodyRun.get();
+    // A partial event never waits, so it must not release a later event with the same ID.
+    if (run != null && !event.partial().orElse(false)) {
+      run.markProcessed(event.id());
+    }
   }
 
   /**
@@ -259,20 +429,40 @@ public final class NodeExecutionState {
 
   /**
    * Returns whether a non-workflow node takes this run's output, directly or through enclosing
-   * workflows, as with {@code useAsOutput}.
+   * workflows, as with {@code useAsOutput}. An enclosing workflow that checks its output passes on
+   * its own output instead, so the search stops there.
    */
   boolean isDelegatedToANode() {
     for (NodeExecutionState parent = outputParent; parent != null; parent = parent.outputParent) {
       if (!(parent.node instanceof Workflow)) {
         return true;
       }
+      if (parent.checksItsOutput()) {
+        return false;
+      }
     }
     return false;
+  }
+
+  /**
+   * Returns whether this run is of a workflow with an output schema, whose descendants' output
+   * reaches the workflow's own delegating ancestors only once the workflow has checked it.
+   */
+  private boolean checksItsOutput() {
+    return node instanceof Workflow && node.outputSchema().isPresent();
   }
 
   /** Returns the next run ID for a child node named {@code name}, counting from {@code "1"}. */
   String nextChildRunId(String name) {
     return String.valueOf(childRunCounts.merge(name, 1, Integer::sum));
+  }
+
+  /**
+   * Returns the next run ID for a node named {@code name} that runs at the top of the invocation,
+   * beside this run's root.
+   */
+  String nextTopLevelRunId(String name) {
+    return String.valueOf(topLevelRunCounts.merge(name, 1, Integer::sum));
   }
 
   /**
@@ -298,6 +488,11 @@ public final class NodeExecutionState {
     }
   }
 
+  /** Returns the scope of the work this attempt started. */
+  ActivationScope scope() {
+    return scope;
+  }
+
   /**
    * Returns whether this run's child {@code childKey}, a {@code name@runId} segment, started in
    * this turn and has not finished. When read before the child runs again, this means a failing
@@ -313,6 +508,27 @@ public final class NodeExecutionState {
    */
   boolean childFailedThisTurn(String childKey) {
     return failedNodePaths.contains(nodePath + "/" + childKey);
+  }
+
+  /**
+   * Returns whether another run at {@code path}, under the same root, started in this turn and has
+   * not finished, such as a delegator whose task handed off to this run.
+   */
+  public boolean otherRunInProgress(String path) {
+    return !path.equals(nodePath) && unfinishedNodePaths.contains(path);
+  }
+
+  /**
+   * Returns whether the run at {@code path}, under the same root, started in this turn and has not
+   * finished; read before it runs again, this means it was canceled mid-run.
+   */
+  boolean runCanceledMidRun(String path) {
+    return unfinishedNodePaths.contains(path);
+  }
+
+  /** Returns whether the run at {@code path}, under the same root, failed in this turn. */
+  boolean runFailedThisTurn(String path) {
+    return failedNodePaths.contains(path);
   }
 
   /**
@@ -340,7 +556,7 @@ public final class NodeExecutionState {
 
   /**
    * Records that an event carried the output the node produced, which also makes it the output of
-   * each ancestor that delegated its output to this run.
+   * each ancestor that delegated its output to this run, up to a workflow that checks its output.
    *
    * @throws IllegalStateException if the node has no unsent output.
    */
@@ -366,6 +582,9 @@ public final class NodeExecutionState {
         ancestor != null;
         ancestor = ancestor.outputParent) {
       ancestor.recordDelegatedOutput(emitted);
+      if (ancestor.checksItsOutput()) {
+        break;
+      }
     }
   }
 
@@ -421,6 +640,48 @@ public final class NodeExecutionState {
             new OutputState(OutputStatus.DELEGATE_PRODUCED, checkNotNull(output))),
         "Node '%s' adopted a replayed output without a pending delegation.",
         node.name());
+  }
+
+  /** Returns whether a {@code useAsOutput} child holds the run's output, so its own is dropped. */
+  boolean hasOutputDelegate() {
+    return outputState.get().status().isDelegated();
+  }
+
+  /**
+   * Returns the output a {@code useAsOutput} descendant gave this run, or that the run adopted on
+   * replay, or empty if the run did not delegate its output or holds no output yet.
+   */
+  Optional<Object> delegatedOutput() {
+    OutputState current = outputState.get();
+    return current.status().isDelegated() ? Optional.ofNullable(current.value()) : Optional.empty();
+  }
+
+  /**
+   * Replaces the run's delegated output with {@code output}, not yet sent, so the run's final event
+   * carries it as the run's own output.
+   *
+   * @throws IllegalStateException if the run holds no delegated output
+   */
+  void replaceDelegatedOutput(Object output) {
+    checkNotNull(output);
+    outputState.updateAndGet(
+        current -> {
+          checkState(
+              current.status() == OutputStatus.DELEGATE_EMITTED
+                  || current.status() == OutputStatus.DELEGATE_PRODUCED,
+              "Node '%s' has no delegated output to replace.",
+              node.name());
+          return new OutputState(OutputStatus.DELEGATE_PRODUCED, output);
+        });
+  }
+
+  /** Returns whether this run replays an outcome recorded in an earlier turn instead of running. */
+  boolean isReplay() {
+    return replay;
+  }
+
+  void markReplay() {
+    replay = true;
   }
 
   /** Returns whether an event has carried the node's current route selection. */
@@ -494,8 +755,11 @@ public final class NodeExecutionState {
     private @Nullable Context parent;
     private @Nullable String runId;
     private boolean useAsOutput;
+    private @Nullable String isolationScope;
     private Map<String, @Nullable Object> resumeInputs = ImmutableMap.of();
     private @Nullable NodeExecutionState previousAttempt;
+    private @Nullable NodeExecutionState topLevelPeer;
+    private @Nullable ActivationScope enclosingScope;
 
     private Builder() {}
 
@@ -537,6 +801,13 @@ public final class NodeExecutionState {
       return this;
     }
 
+    /** Sets the isolation scope of the run, or null to take the parent's. */
+    @CanIgnoreReturnValue
+    Builder isolationScope(@Nullable String isolationScope) {
+      this.isolationScope = isolationScope;
+      return this;
+    }
+
     /** Sets the answers the node resumes with, keyed by interrupt ID. */
     @CanIgnoreReturnValue
     Builder resumeInputs(Map<String, @Nullable Object> resumeInputs) {
@@ -552,6 +823,26 @@ public final class NodeExecutionState {
     @CanIgnoreReturnValue
     Builder previousAttempt(@Nullable NodeExecutionState previousAttempt) {
       this.previousAttempt = previousAttempt;
+      return this;
+    }
+
+    /**
+     * Sets the state of the root run that this parentless run starts beside, whose records of
+     * top-level run IDs and of unfinished and failed runs it shares, or null for a root run.
+     */
+    @CanIgnoreReturnValue
+    Builder topLevelPeer(@Nullable NodeExecutionState topLevelPeer) {
+      this.topLevelPeer = topLevelPeer;
+      return this;
+    }
+
+    /**
+     * Sets the scope whose attempt waits for this run's attempts, when it is not the parent's, or
+     * null for the parent's.
+     */
+    @CanIgnoreReturnValue
+    Builder enclosingScope(@Nullable ActivationScope enclosingScope) {
+      this.enclosingScope = enclosingScope;
       return this;
     }
 

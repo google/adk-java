@@ -24,6 +24,10 @@ import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Flowable;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
@@ -118,28 +122,93 @@ public abstract class BaseNode implements Node {
   }
 
   /**
+   * Throws {@link GraphValidationException} if this node cannot serve the {@code edges} that leave
+   * it, such as an edge for a route it never emits. The default accepts any edges. Building the
+   * workflow graph calls it after its own checks.
+   */
+  protected void validateOutgoingEdges(Collection<Edge> edges) {}
+
+  /**
    * Runs the node and emits its events. Each emission of {@link #runNode} that is an {@link Event}
    * passes through, a {@link RequestInput} becomes the event that asks for it, and any other value
-   * becomes the output of a new event.
+   * becomes the output of a new event. Each output, emitted or carried by an event, and the input
+   * when {@code checkInput} is set, must match the node's schemas; the node receives and hands on
+   * the value converted to the schema's types.
    */
-  final Flowable<Event> run(Context context, @Nullable Object nodeInput) {
+  final Flowable<Event> run(Context context, @Nullable Object nodeInput, boolean checkInput) {
     InvocationContext invocationContext = checkNotNull(context).invocationContext();
     // The node runner fills in the author, as only it knows the node's place in the graph.
-    return Flowable.<Object>defer(() -> runNode(context, nodeInput))
-        .map(
-            item -> {
-              if (item instanceof Event event) {
-                return event;
-              }
-              if (item instanceof RequestInput request) {
-                return request.toEvent(invocationContext);
-              }
-              return Event.builder()
-                  .id(invocationContext.newUuid())
-                  .timestamp(invocationContext.now().toEpochMilli())
-                  .author("")
-                  .output(item)
-                  .build();
-            });
+    return Flowable.<Object>defer(
+            () -> runNode(context, checkInput ? checkedInput(nodeInput) : nodeInput))
+        .map(item -> {
+          if (item instanceof Event event) {
+            return event.output().isEmpty()
+                ? event
+                : event.toBuilder().output(checkedOutput(event.output().get())).build();
+          }
+          if (item instanceof RequestInput request) {
+            return request.toEvent(invocationContext);
+          }
+          return newEventBuilder(invocationContext).output(checkedOutput(item)).build();
+        });
+  }
+
+  /**
+   * Returns a builder of an event with a new ID and the current time. The node runner fills in the
+   * author, as only it knows the node's place in the graph.
+   */
+  static Event.Builder newEventBuilder(InvocationContext invocationContext) {
+    return Event.builder()
+        .id(invocationContext.newUuid())
+        .timestamp(invocationContext.now().toEpochMilli())
+        .author("");
+  }
+
+  /**
+   * Returns {@code nodeInput} converted to the types of {@link #inputSchema}, which it must match.
+   * A node that requires all predecessors receives their outputs keyed by name, so each output must
+   * match on its own.
+   *
+   * @throws IllegalArgumentException if the input does not match
+   */
+  @Nullable Object checkedInput(@Nullable Object nodeInput) {
+    Schema schema = inputSchema().orElse(null);
+    if (schema == null || nodeInput == null) {
+      return nodeInput;
+    }
+    if (requiresAllPredecessors() && nodeInput instanceof Map<?, ?> outputs) {
+      Map<String, @Nullable Object> checked = new LinkedHashMap<>();
+      outputs.forEach((predecessor, output) -> {
+        String what = "output of '" + predecessor + "' into node '" + name() + "'";
+        // A null output is no output, so there is nothing to check.
+        checked.put(
+            String.valueOf(predecessor),
+            output == null ? null : SchemaValues.check(output, schema, what));
+      });
+      return Collections.unmodifiableMap(checked);
+    }
+    return SchemaValues.check(nodeInput, schema, "input of node '" + name() + "'");
+  }
+
+  /**
+   * Returns {@code nodeInput} as the node receives it when a caller runs it with {@code
+   * ctx.runNode}, which calls this before the node starts: {@link #checkedInput} by default.
+   *
+   * @throws IllegalArgumentException if the input does not match
+   */
+  @Nullable Object childInput(@Nullable Object nodeInput) {
+    return checkedInput(nodeInput);
+  }
+
+  /**
+   * Returns {@code output} converted to the types of {@link #outputSchema}, which it must match.
+   *
+   * @throws IllegalArgumentException if the output does not match
+   */
+  @Nullable Object checkedOutput(Object output) {
+    Schema schema = outputSchema().orElse(null);
+    return schema == null
+        ? output
+        : SchemaValues.check(output, schema, "output of node '" + name() + "'");
   }
 }

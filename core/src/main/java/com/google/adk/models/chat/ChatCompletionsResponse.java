@@ -102,6 +102,9 @@ public final class ChatCompletionsResponse {
                   .tokenCount(usage.completionTokensDetails.audioTokens)
                   .build()));
     }
+    if (usage.promptTokensDetails != null && usage.promptTokensDetails.cachedTokens != null) {
+      builder.cachedContentTokenCount(usage.promptTokensDetails.cachedTokens);
+    }
     return builder.build();
   }
 

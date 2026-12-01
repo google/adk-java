@@ -15,16 +15,24 @@
  */
 package com.google.adk.models.langchain4j;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.*;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.RunConfig;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.runner.InMemoryRunner;
+import com.google.adk.sessions.Session;
 import com.google.adk.tools.FunctionTool;
+import com.google.adk.tools.SetModelResponseTool;
 import com.google.genai.types.*;
+import com.sun.net.httpserver.HttpServer;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.UserMessage;
@@ -33,16 +41,26 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.request.ChatRequestParameters;
+import dev.langchain4j.model.chat.request.json.JsonAnyOfSchema;
+import dev.langchain4j.model.chat.request.json.JsonArraySchema;
+import dev.langchain4j.model.chat.request.json.JsonIntegerSchema;
 import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
+import dev.langchain4j.model.chat.request.json.JsonSchemaElement;
 import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
+import dev.langchain4j.model.googleai.GoogleAiGeminiChatModel;
 import dev.langchain4j.model.output.TokenUsage;
 import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.subscribers.TestSubscriber;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -51,6 +69,25 @@ import org.mockito.ArgumentCaptor;
 class LangChain4jTest {
 
   private static final String MODEL_NAME = "test-model";
+
+  /**
+   * An output schema with an untyped property, an array without items, and an untyped object with
+   * properties.
+   */
+  private static final Schema FREE_FORM_SCHEMA =
+      Schema.builder()
+          .type("OBJECT")
+          .properties(
+              Map.of(
+                  "extra",
+                  Schema.builder().description("Anything").build(),
+                  "tags",
+                  Schema.builder().type("ARRAY").build(),
+                  "nested",
+                  Schema.builder()
+                      .properties(Map.of("a", Schema.builder().type("STRING").build()))
+                      .build()))
+          .build();
 
   private ChatModel chatModel;
   private StreamingChatModel streamingChatModel;
@@ -340,14 +377,20 @@ class LangChain4jTest {
     final AiMessage aiMessage =
         AiMessage.builder().text("").toolExecutionRequests(List.of(toolExecutionRequest)).build();
 
-    final ChatResponse chatResponse = mock(ChatResponse.class);
-    when(chatResponse.aiMessage()).thenReturn(aiMessage);
-
     // Simulate completion with a function call
-    handler.onCompleteResponse(chatResponse);
+    handler.onCompleteResponse(ChatResponse.builder().aiMessage(aiMessage).build());
 
     // Then
     assertThat(responses).hasSize(5); // 4 partial responses + 1 function call
+
+    // Every response has the model role; the chunks are partial and the final response is not
+    assertThat(responses)
+        .allSatisfy(
+            response -> assertThat(response.content().orElseThrow().role()).hasValue("model"));
+    assertThat(responses.subList(0, 4).stream().map(LlmResponse::partial))
+        .containsExactly(
+            Optional.of(true), Optional.of(true), Optional.of(true), Optional.of(true));
+    assertThat(responses.get(4).partial()).isEmpty();
 
     // Verify the partial responses
     assertThat(responses.get(0).content().orElseThrow().text()).isEqualTo("Hello");
@@ -373,6 +416,136 @@ class LangChain4jTest {
     assertThat(functionCall.args().orElseThrow()).containsEntry("city", "Paris");
 
     disposable.dispose();
+  }
+
+  @Test
+  @DisplayName("Should end a streamed text turn with its full text")
+  void testGenerateContentWithStreamingChatModel_endsWithTheFullText() {
+    final StreamedTurn turn = startStreamedTurn();
+
+    turn.handler().onPartialResponse("Par");
+    turn.handler().onPartialResponse("is");
+    turn.handler()
+        .onCompleteResponse(
+            ChatResponse.builder()
+                .aiMessage(AiMessage.from("Paris"))
+                .tokenUsage(new TokenUsage(10, 5))
+                .build());
+
+    turn.subscriber().assertComplete();
+    final List<LlmResponse> responses = turn.subscriber().values();
+    assertThat(responses).hasSize(3);
+    final LlmResponse last = responses.get(2);
+    assertThat(last.partial()).isEmpty();
+    assertThat(last.content().orElseThrow().role()).hasValue("model");
+    assertThat(last.content().orElseThrow().text()).isEqualTo("Paris");
+    assertThat(last.usageMetadata().orElseThrow().promptTokenCount()).hasValue(10);
+  }
+
+  @Test
+  @DisplayName("Should end a streamed turn that has no text or calls with an empty response")
+  void testGenerateContentWithStreamingChatModel_endsAnEmptyTurnWithAResponse() {
+    final StreamedTurn turn = startStreamedTurn();
+
+    turn.handler()
+        .onCompleteResponse(ChatResponse.builder().aiMessage(AiMessage.builder().build()).build());
+
+    turn.subscriber().assertComplete();
+    final List<LlmResponse> responses = turn.subscriber().values();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).partial()).isEmpty();
+    assertThat(responses.get(0).content().orElseThrow().parts().orElseThrow()).isEmpty();
+  }
+
+  @Test
+  @DisplayName("Should end a streamed turn with an error when its calls can't be read")
+  void testGenerateContentWithStreamingChatModel_endsWithAnErrorForUnreadableCallArguments() {
+    final StreamedTurn turn = startStreamedTurn();
+
+    turn.handler()
+        .onCompleteResponse(
+            ChatResponse.builder()
+                .aiMessage(
+                    AiMessage.from(
+                        ToolExecutionRequest.builder()
+                            .id("c1")
+                            .name("getWeather")
+                            .arguments("not json")
+                            .build()))
+                .build());
+
+    turn.subscriber().assertError(RuntimeException.class);
+  }
+
+  @Test
+  @DisplayName("Should save the whole streamed answer to the agent's outputKey")
+  void testStreamingAgentRun_savesTheWholeAnswerToItsOutputKey() {
+    doAnswer(
+            invocation -> {
+              StreamingChatResponseHandler handler = invocation.getArgument(1);
+              handler.onPartialResponse("Par");
+              handler.onPartialResponse("is");
+              handler.onCompleteResponse(
+                  ChatResponse.builder().aiMessage(AiMessage.from("Paris")).build());
+              return null;
+            })
+        .when(streamingChatModel)
+        .chat(any(ChatRequest.class), any(StreamingChatResponseHandler.class));
+    final LlmAgent agent =
+        LlmAgent.builder().name("agent").model(streamingLangChain4j).outputKey("answer").build();
+    final InMemoryRunner runner = new InMemoryRunner(agent);
+    final Session session =
+        runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    runner
+        .runAsync(
+            "user",
+            session.id(),
+            Content.fromParts(Part.fromText("What is the capital of France?")),
+            RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+        .blockingSubscribe();
+
+    final Session updated =
+        runner
+            .sessionService()
+            .getSession(runner.appName(), "user", session.id(), Optional.empty())
+            .blockingGet();
+    assertThat(updated.state()).containsEntry("answer", "Paris");
+  }
+
+  @Test
+  @DisplayName("Should end a streamed turn with its text and calls in one response")
+  void testGenerateContentWithStreamingChatModel_endsWithTextAndCallsInOneResponse() {
+    final StreamedTurn turn = startStreamedTurn();
+
+    turn.handler().onPartialResponse("Let me check.");
+    final AiMessage aiMessage =
+        AiMessage.builder()
+            .text("Let me check.")
+            .toolExecutionRequests(
+                List.of(
+                    ToolExecutionRequest.builder()
+                        .id("c1")
+                        .name("getWeather")
+                        .arguments("{\"city\":\"Paris\"}")
+                        .build(),
+                    ToolExecutionRequest.builder()
+                        .id("c2")
+                        .name("getWeather")
+                        .arguments("{\"city\":\"Rome\"}")
+                        .build()))
+            .build();
+    turn.handler().onCompleteResponse(ChatResponse.builder().aiMessage(aiMessage).build());
+
+    final List<LlmResponse> responses = turn.subscriber().values();
+    assertThat(responses).hasSize(2);
+    final LlmResponse last = responses.get(1);
+    assertThat(last.partial()).isEmpty();
+    final List<Part> parts = last.content().orElseThrow().parts().orElseThrow();
+    assertThat(parts).hasSize(3);
+    assertThat(parts.get(0).text()).hasValue("Let me check.");
+    assertThat(parts.subList(1, 3).stream().map(part -> part.functionCall().orElseThrow().id()))
+        .containsExactly(Optional.of("c1"), Optional.of("c2"));
   }
 
   @Test
@@ -837,6 +1010,398 @@ class LangChain4jTest {
   }
 
   @Test
+  @DisplayName("Should send an empty MCP input schema as an open object")
+  void testGenerateContentWithMcpToolEmptyInputSchema() {
+    // When
+    final JsonObjectSchema parameters = sentToolParameters(Map.of(), null);
+
+    // Then
+    assertThat(parameters.properties()).isEmpty();
+    assertThat(parameters.required()).isEmpty();
+  }
+
+  @Test
+  @DisplayName("Should send untyped parameters with only required fields as an object")
+  void testGenerateContentWithUntypedRequiredOnlyParameters() {
+    // When
+    final JsonObjectSchema parameters =
+        sentToolParameters(null, Schema.builder().required(List.of("id")).build());
+
+    // Then
+    assertThat(parameters.properties()).isEmpty();
+    assertThat(parameters.required()).containsExactly("id");
+  }
+
+  @Test
+  @DisplayName("Should send an optional MCP string parameter as a string")
+  void testGenerateContentWithMcpToolOptionalStringParameter() {
+    // Given
+    final Map<String, Object> inputSchema =
+        Map.of(
+            "type",
+            "object",
+            "properties",
+            Map.of(
+                "city",
+                Map.of(
+                    "description",
+                    "City name",
+                    "anyOf",
+                    List.of(Map.of("type", "string"), Map.of("type", "null")))));
+
+    // When
+    final JsonObjectSchema parameters = sentToolParameters(inputSchema, null);
+
+    // Then
+    assertThat(parameters.properties().get("city"))
+        .isEqualTo(JsonStringSchema.builder().description("City name").build());
+  }
+
+  @Test
+  @DisplayName("Should send an untyped anyOf of two types as anyOf")
+  void testGenerateContentWithUntypedAnyOfParameter() {
+    // Given
+    final Schema parameters =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                Map.of(
+                    "id",
+                    Schema.builder()
+                        .anyOf(
+                            List.of(
+                                Schema.builder().type("STRING").build(),
+                                Schema.builder().type("INTEGER").build()))
+                        .build()))
+            .build();
+
+    // When
+    final JsonObjectSchema sent = sentToolParameters(null, parameters);
+
+    // Then
+    assertThat(sent.properties().get("id"))
+        .isEqualTo(
+            JsonAnyOfSchema.builder()
+                .anyOf(List.of(new JsonStringSchema(), new JsonIntegerSchema()))
+                .build());
+  }
+
+  @Test
+  @DisplayName("Should keep the description of a nested object parameter")
+  void testGenerateContentWithNestedObjectDescription() {
+    // Given
+    final Schema parameters =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                Map.of(
+                    "address",
+                    Schema.builder()
+                        .type("OBJECT")
+                        .description("Where to deliver")
+                        .properties(Map.of("street", Schema.builder().type("STRING").build()))
+                        .build()))
+            .build();
+
+    // When
+    final JsonObjectSchema sent = sentToolParameters(null, parameters);
+
+    // Then
+    assertThat(((JsonObjectSchema) sent.properties().get("address")).description())
+        .isEqualTo("Where to deliver");
+  }
+
+  @Test
+  @DisplayName("Should reject an untyped root schema with anyOf")
+  void testGenerateContentWithUntypedAnyOfRootThrows() {
+    // Given
+    final Schema parameters =
+        Schema.builder()
+            .anyOf(
+                List.of(
+                    Schema.builder().type("STRING").build(),
+                    Schema.builder().type("INTEGER").build()))
+            .build();
+
+    // When / Then
+    assertThrows(UnsupportedOperationException.class, () -> sentToolParameters(null, parameters));
+  }
+
+  @Test
+  @DisplayName("Should reject an untyped root schema with items")
+  void testGenerateContentWithUntypedItemsRootThrows() {
+    // Given
+    final Schema parameters =
+        Schema.builder().items(Schema.builder().type("STRING").build()).build();
+
+    // When / Then
+    assertThrows(UnsupportedOperationException.class, () -> sentToolParameters(null, parameters));
+  }
+
+  @Test
+  @DisplayName("Should reject a parametersJsonSchema with $ref")
+  void testGenerateContentWithRefInParametersJsonSchemaThrows() {
+    // Given
+    final Map<String, Object> jsonSchema =
+        Map.of(
+            "type",
+            "object",
+            "properties",
+            Map.of("address", Map.of("$ref", "#/$defs/Address")),
+            "$defs",
+            Map.of("Address", Map.of("type", "object")));
+
+    // When / Then
+    assertThrows(UnsupportedOperationException.class, () -> sentToolParameters(jsonSchema, null));
+  }
+
+  @Test
+  @DisplayName("Should reject a parametersJsonSchema with oneOf")
+  void testGenerateContentWithOneOfInParametersJsonSchemaThrows() {
+    // Given
+    final Map<String, Object> jsonSchema =
+        Map.of(
+            "type",
+            "object",
+            "properties",
+            Map.of(
+                "value",
+                Map.of("oneOf", List.of(Map.of("type", "string"), Map.of("type", "integer")))));
+
+    // When / Then
+    assertThrows(UnsupportedOperationException.class, () -> sentToolParameters(jsonSchema, null));
+  }
+
+  @Test
+  @DisplayName("Should reject a parametersJsonSchema with $ref in an anyOf branch")
+  void testGenerateContentWithRefInAnyOfBranchThrows() {
+    // Given
+    final Map<String, Object> jsonSchema =
+        Map.of(
+            "type",
+            "object",
+            "properties",
+            Map.of(
+                "address",
+                Map.of(
+                    "anyOf", List.of(Map.of("$ref", "#/$defs/Address"), Map.of("type", "null")))));
+
+    // When / Then
+    assertThrows(UnsupportedOperationException.class, () -> sentToolParameters(jsonSchema, null));
+  }
+
+  @Test
+  @DisplayName("Should accept oneOf in a typed schema and as a property name")
+  void testGenerateContentWithTypedOneOfAndOneOfPropertyName() {
+    // Given
+    final Map<String, Object> jsonSchema =
+        Map.of(
+            "type",
+            "object",
+            "properties",
+            Map.of(
+                "oneOf",
+                Map.of("type", "string"),
+                "size",
+                Map.of("type", "string", "oneOf", List.of(Map.of("const", "s")))));
+
+    // When
+    final JsonObjectSchema sent = sentToolParameters(jsonSchema, null);
+
+    // Then
+    assertThat(sent.properties().keySet()).containsExactlyInAnyOrder("oneOf", "size");
+  }
+
+  @Test
+  @DisplayName("Should send a nested untyped schema with required keys and items as an object")
+  void testGenerateContentWithNestedUntypedRequiredAndItemsParameter() {
+    // Given
+    final Schema parameters =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                Map.of(
+                    "filter",
+                    Schema.builder()
+                        .required(List.of("field"))
+                        .items(Schema.builder().type("STRING").build())
+                        .build()))
+            .build();
+
+    // When
+    final JsonObjectSchema sent = sentToolParameters(null, parameters);
+
+    // Then
+    assertThat(sent.properties().get("filter")).isInstanceOf(JsonObjectSchema.class);
+  }
+
+  @Test
+  @DisplayName("Should send a nested untyped schema with only required keys as an object")
+  void testGenerateContentWithNestedUntypedRequiredOnlyParameter() {
+    // Given
+    final Schema parameters =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(Map.of("item", Schema.builder().required(List.of("id")).build()))
+            .build();
+
+    // When
+    final JsonObjectSchema sent = sentToolParameters(null, parameters);
+
+    // Then
+    assertThat(sent.properties().get("item"))
+        .isEqualTo(JsonObjectSchema.builder().required(List.of("id")).build());
+  }
+
+  @Test
+  @DisplayName("Should send a nested untyped schema with only items as an array")
+  void testGenerateContentWithNestedUntypedItemsOnlyParameter() {
+    // Given
+    final Schema parameters =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                Map.of(
+                    "tags",
+                    Schema.builder()
+                        .description("Tags")
+                        .items(Schema.builder().type("STRING").build())
+                        .build()))
+            .build();
+
+    // When
+    final JsonObjectSchema sent = sentToolParameters(null, parameters);
+
+    // Then
+    assertThat(sent.properties().get("tags"))
+        .isEqualTo(
+            JsonArraySchema.builder().description("Tags").items(new JsonStringSchema()).build());
+  }
+
+  /**
+   * Returns the parameters sent for a tool declared with {@code parametersJsonSchema} or, when that
+   * is null, with {@code parameters}.
+   */
+  private JsonObjectSchema sentToolParameters(Object parametersJsonSchema, Schema parameters) {
+    final com.google.adk.tools.BaseTool tool = mock(com.google.adk.tools.BaseTool.class);
+    when(tool.name()).thenReturn("lookup");
+    when(tool.description()).thenReturn("Looks something up");
+    final FunctionDeclaration functionDeclaration = mock(FunctionDeclaration.class);
+    when(tool.declaration()).thenReturn(Optional.of(functionDeclaration));
+    when(functionDeclaration.parametersJsonSchema())
+        .thenReturn(Optional.ofNullable(parametersJsonSchema));
+    when(functionDeclaration.parameters()).thenReturn(Optional.ofNullable(parameters));
+    final ChatResponse chatResponse = mock(ChatResponse.class);
+    when(chatResponse.aiMessage()).thenReturn(AiMessage.from("Done"));
+    when(chatModel.chat(any(ChatRequest.class))).thenReturn(chatResponse);
+    final LlmRequest llmRequest =
+        LlmRequest.builder()
+            .contents(List.of(Content.fromParts(Part.fromText("Look it up"))))
+            .tools(Map.of("lookup", tool))
+            .build();
+
+    langChain4j.generateContent(llmRequest, false).blockingFirst();
+
+    final ArgumentCaptor<ChatRequest> requestCaptor = ArgumentCaptor.forClass(ChatRequest.class);
+    verify(chatModel).chat(requestCaptor.capture());
+    return requestCaptor.getValue().toolSpecifications().get(0).parameters();
+  }
+
+  @Test
+  @DisplayName("Should convert free-form schemas in tool parameters")
+  void testGenerateContentWithFreeFormToolParameters() {
+    // Given
+    final ChatResponse chatResponse = mock(ChatResponse.class);
+    when(chatResponse.aiMessage()).thenReturn(AiMessage.from("Done"));
+    when(chatModel.chat(any(ChatRequest.class))).thenReturn(chatResponse);
+
+    // When
+    final LlmResponse response =
+        langChain4j.generateContent(freeFormSetModelResponseRequest(), false).blockingFirst();
+
+    // Then
+    assertThat(response.content().get().text()).isEqualTo("Done");
+    final ArgumentCaptor<ChatRequest> requestCaptor = ArgumentCaptor.forClass(ChatRequest.class);
+    verify(chatModel).chat(requestCaptor.capture());
+    final Map<String, JsonSchemaElement> properties =
+        requestCaptor.getValue().toolSpecifications().get(0).parameters().properties();
+    final JsonAnyOfSchema extra = (JsonAnyOfSchema) properties.get("extra");
+    assertThat(extra.description()).isEqualTo("Anything");
+    assertThat(extra.anyOf()).hasSize(5);
+    assertThat(((JsonArraySchema) properties.get("tags")).items())
+        .isInstanceOf(JsonAnyOfSchema.class);
+    assertThat(((JsonObjectSchema) properties.get("nested")).properties().get("a"))
+        .isInstanceOf(JsonStringSchema.class);
+  }
+
+  @Test
+  @DisplayName("Should send free-form tool parameters through the Gemini provider")
+  void testGenerateContentWithFreeFormToolParameters_geminiProvider() throws Exception {
+    // Given
+    final AtomicReference<String> requestBody = new AtomicReference<>();
+    final HttpServer server =
+        HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    server.createContext(
+        "/",
+        exchange -> {
+          requestBody.set(new String(exchange.getRequestBody().readAllBytes(), UTF_8));
+          final byte[] reply =
+              ("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done\"}]},"
+                      + "\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,"
+                      + "\"candidatesTokenCount\":1,\"totalTokenCount\":2}}")
+                  .getBytes(UTF_8);
+          exchange.getResponseHeaders().add("Content-Type", "application/json");
+          exchange.sendResponseHeaders(200, reply.length);
+          try (OutputStream body = exchange.getResponseBody()) {
+            body.write(reply);
+          }
+        });
+
+    // When
+    final LlmResponse response;
+    server.start();
+    try {
+      final LangChain4j gemini =
+          LangChain4j.builder()
+              .chatModel(
+                  GoogleAiGeminiChatModel.builder()
+                      .apiKey("test-key")
+                      .modelName("gemini-2.5-flash")
+                      .baseUrl("http://127.0.0.1:" + server.getAddress().getPort())
+                      .maxRetries(0)
+                      .build())
+              .build();
+      response = gemini.generateContent(freeFormSetModelResponseRequest(), false).blockingFirst();
+    } finally {
+      server.stop(0);
+    }
+
+    // Then
+    assertThat(response.content().get().text()).isEqualTo("Done");
+    // LangChain4j 1.12 sends "tools" as one object, later versions as a list of them.
+    final JsonNode tools = new ObjectMapper().readTree(requestBody.get()).path("tools");
+    final JsonNode properties =
+        (tools.isArray() ? tools.path(0) : tools)
+            .at("/functionDeclarations/0/parameters/properties");
+    assertThat(properties.isObject()).isTrue();
+    assertThat(properties.at("/extra/anyOf").size()).isEqualTo(5);
+    assertThat(properties.at("/nested/properties/a/type").asText()).isEqualToIgnoringCase("string");
+    // Gemini rejects an array schema without items.
+    assertThat(
+            properties.findParents("type").stream()
+                .filter(node -> node.get("type").asText().equalsIgnoreCase("array")))
+        .isNotEmpty()
+        .allMatch(node -> node.has("items"));
+  }
+
+  private static LlmRequest freeFormSetModelResponseRequest() {
+    return LlmRequest.builder()
+        .contents(List.of(Content.fromParts(Part.fromText("Answer"))))
+        .tools(Map.of(SetModelResponseTool.NAME, new SetModelResponseTool(FREE_FORM_SCHEMA)))
+        .build();
+  }
+
+  @Test
   @DisplayName(
       "Should use TokenCountEstimator to estimate token usage when TokenUsage is not available")
   void testTokenCountEstimatorFallback() {
@@ -936,6 +1501,76 @@ class LangChain4jTest {
     // Verify the estimator was called (it takes priority)
     verify(tokenCountEstimator).estimateTokenCountInMessages(any());
     verify(tokenCountEstimator).estimateTokenCountInText("The weather is sunny today.");
+  }
+
+  @Test
+  @DisplayName("Should use the provider's TokenUsage when the estimator fails")
+  void testTokenCountEstimatorFailure_fallsBackToTokenUsage() {
+    final TokenCountEstimator tokenCountEstimator = mock(TokenCountEstimator.class);
+    when(tokenCountEstimator.estimateTokenCountInMessages(any()))
+        .thenThrow(new IllegalStateException("estimator failed"));
+    final LangChain4j langChain4jWithEstimator =
+        LangChain4j.builder()
+            .chatModel(chatModel)
+            .modelName(MODEL_NAME)
+            .tokenCountEstimator(tokenCountEstimator)
+            .build();
+    final LlmRequest llmRequest =
+        LlmRequest.builder().contents(List.of(Content.fromParts(Part.fromText("Hi")))).build();
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(
+            ChatResponse.builder()
+                .aiMessage(AiMessage.from("Hello"))
+                .tokenUsage(new TokenUsage(30, 15, 45))
+                .build());
+
+    final LlmResponse response =
+        langChain4jWithEstimator.generateContent(llmRequest, false).blockingFirst();
+
+    final GenerateContentResponseUsageMetadata usageMetadata =
+        response.usageMetadata().orElseThrow();
+    assertThat(usageMetadata.promptTokenCount()).hasValue(30);
+    assertThat(usageMetadata.candidatesTokenCount()).hasValue(15);
+    assertThat(usageMetadata.totalTokenCount()).hasValue(45);
+  }
+
+  @Test
+  @DisplayName("Should estimate the output of a turn with only calls from empty text")
+  void testTokenCountEstimator_estimatesACallOnlyTurnFromEmptyText() {
+    final TokenCountEstimator tokenCountEstimator = mock(TokenCountEstimator.class);
+    when(tokenCountEstimator.estimateTokenCountInMessages(any())).thenReturn(50);
+    when(tokenCountEstimator.estimateTokenCountInText("")).thenReturn(3);
+    final LangChain4j langChain4jWithEstimator =
+        LangChain4j.builder()
+            .chatModel(chatModel)
+            .modelName(MODEL_NAME)
+            .tokenCountEstimator(tokenCountEstimator)
+            .build();
+    final LlmRequest llmRequest =
+        LlmRequest.builder()
+            .contents(List.of(Content.fromParts(Part.fromText("Weather in Paris?"))))
+            .build();
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(
+            ChatResponse.builder()
+                .aiMessage(
+                    AiMessage.from(
+                        ToolExecutionRequest.builder()
+                            .id("c1")
+                            .name("getWeather")
+                            .arguments("{\"city\":\"Paris\"}")
+                            .build()))
+                .tokenUsage(new TokenUsage(30, 15, 45))
+                .build());
+
+    final LlmResponse response =
+        langChain4jWithEstimator.generateContent(llmRequest, false).blockingFirst();
+
+    final GenerateContentResponseUsageMetadata usageMetadata =
+        response.usageMetadata().orElseThrow();
+    assertThat(usageMetadata.promptTokenCount()).hasValue(50);
+    assertThat(usageMetadata.candidatesTokenCount()).hasValue(3);
+    assertThat(usageMetadata.totalTokenCount()).hasValue(53);
   }
 
   @Test
@@ -1231,5 +1866,30 @@ class LangChain4jTest {
                 .streamingChatModel(streamingChatModel)
                 .build());
     assertThrows(IllegalStateException.class, () -> LangChain4j.builder().build());
+  }
+
+  /** A streamed turn: its subscriber and the handler the test drives, as the model would. */
+  private record StreamedTurn(
+      TestSubscriber<LlmResponse> subscriber, StreamingChatResponseHandler handler) {}
+
+  /** Starts a streamed turn and returns it before the model answers. */
+  private StreamedTurn startStreamedTurn() {
+    final StreamingChatResponseHandler[] handler = new StreamingChatResponseHandler[1];
+    doAnswer(
+            invocation -> {
+              handler[0] = invocation.getArgument(1);
+              return null;
+            })
+        .when(streamingChatModel)
+        .chat(any(ChatRequest.class), any(StreamingChatResponseHandler.class));
+    final TestSubscriber<LlmResponse> subscriber =
+        streamingLangChain4j
+            .generateContent(
+                LlmRequest.builder()
+                    .contents(List.of(Content.fromParts(Part.fromText("Hello"))))
+                    .build(),
+                true)
+            .test();
+    return new StreamedTurn(subscriber, handler[0]);
   }
 }

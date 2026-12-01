@@ -18,15 +18,18 @@ package com.google.adk.flows.llmflows;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.adk.JsonBaseModel;
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventCompaction;
 import com.google.adk.models.LlmRequest;
+import com.google.adk.workflow.NodeInfo;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -47,12 +50,17 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import org.jspecify.annotations.Nullable;
 
 /** {@link RequestProcessor} that populates content in request for LLM flows. */
 public final class Contents implements RequestProcessor {
+  private static final String SINGLE_TURN_NUDGE =
+      "Important: You will not receive any user replies or clarifications."
+          + " Complete the task using only the information provided above.";
+
   public Contents() {}
 
   @Override
@@ -79,32 +87,182 @@ public final class Contents implements RequestProcessor {
             .groupFunctionResponsesInHistoryOverride()
             .orElse(modelName.contains("gemini-3"));
 
-    ImmutableList<Event> sessionEvents = context.session().immutableEvents();
-
-    if (llmAgent.includeContents() == LlmAgent.IncludeContents.NONE) {
-      return Single.just(
-          RequestProcessor.RequestProcessingResult.create(
-              request.toBuilder()
-                  .contents(
-                      getCurrentTurnContents(
-                          context.branch().orElse(null),
-                          sessionEvents,
-                          context.agent().name(),
-                          groupFunctionResponses))
-                  .build(),
-              ImmutableList.of()));
+    @Nullable String nodePath = context.nodePath().orElse(null);
+    @Nullable String isolationScope = context.isolationScope().orElse(null);
+    // An agent sees a tool that ran a node on its own branch only through the tool's response.
+    ImmutableSet<String> recordedCallIds =
+        context.session().immutableEvents().stream()
+            .flatMap(event -> callIds(event).stream())
+            .collect(toImmutableSet());
+    ImmutableList<Event> sessionEvents =
+        context.session().immutableEvents().stream()
+            .filter(event -> Objects.equals(event.isolationScope().orElse(null), isolationScope))
+            .filter(event -> !context.isOtherNodeInput(event))
+            .filter(event ->
+                !isOnToolBranch(
+                    event, context.branch().orElse(null), context.agent().name(), recordedCallIds))
+            .collect(toImmutableList());
+    LlmAgent.IncludeContents includeContents = includeContents(llmAgent, context);
+    boolean singleTurn =
+        context.agentMode(llmAgent).filter(AgentMode.SINGLE_TURN::equals).isPresent();
+    if (nodePath != null && singleTurn) {
+      boolean keepAncestors = includeContents != LlmAgent.IncludeContents.NONE;
+      // Filtered by branch first, so an answer to another branch's call counts as orphaned.
+      sessionEvents =
+          withoutOrphanedFunctionResponses(
+              sessionEvents.stream()
+                  .filter(event -> isEventBelongsToBranch(context.branch().orElse(null), event))
+                  .filter(event -> isOnNodePath(event, nodePath, keepAncestors))
+                  .collect(toImmutableList()));
     }
 
     ImmutableList<Content> contents =
-        getContents(
-            context.branch().orElse(null),
-            sessionEvents,
-            context.agent().name(),
-            groupFunctionResponses);
+        includeContents == LlmAgent.IncludeContents.NONE
+            ? getCurrentTurnContents(
+                context.branch().orElse(null),
+                sessionEvents,
+                context.agent().name(),
+                groupFunctionResponses)
+            : getContents(
+                context.branch().orElse(null),
+                sessionEvents,
+                context.agent().name(),
+                groupFunctionResponses);
+    boolean hasTurnInScope = !contents.isEmpty();
+    if (isolationScope != null && !hasTurnInScope) {
+      // With no turn in its scope, everything there is this agent's task, such as its own tool
+      // calls and their responses.
+      contents =
+          getContents(
+              context.branch().orElse(null),
+              sessionEvents,
+              context.agent().name(),
+              groupFunctionResponses);
+    }
+    if (isolationScope != null) {
+      // Without history, a turn in the scope comes after the delegating call, so only an agent
+      // with no turn there yet opens with that call's arguments.
+      Optional<Content> task =
+          taskInput(
+              context,
+              isolationScope,
+              includeContents != LlmAgent.IncludeContents.NONE || !hasTurnInScope,
+              singleTurn);
+      if (task.isPresent()) {
+        contents = ImmutableList.<Content>builder().add(task.get()).addAll(contents).build();
+      }
+    }
 
     return Single.just(
         RequestProcessor.RequestProcessingResult.create(
             request.toBuilder().contents(contents).build(), ImmutableList.of()));
+  }
+
+  /**
+   * Returns {@code agent}'s history setting in {@code context}: {@link
+   * LlmAgent.IncludeContents#NONE} for a single-turn workflow node unless {@code includeContents}
+   * was set.
+   */
+  private static LlmAgent.IncludeContents includeContents(
+      LlmAgent agent, InvocationContext context) {
+    boolean singleTurnNode =
+        context.agentMode(agent).filter(AgentMode.SINGLE_TURN::equals).isPresent();
+    return singleTurnNode && !agent.includeContentsExplicit()
+        ? LlmAgent.IncludeContents.NONE
+        : agent.includeContents();
+  }
+
+  /**
+   * Returns the task of an agent in {@code isolationScope} as a user turn, since the scope hides
+   * the unscoped call that delegated it: with {@code searchCalls}, the arguments of the call whose
+   * ID is the scope, else the user's message, except for a single-turn agent, whose input is
+   * already in its scope. A single-turn agent is also told that no reply will come.
+   */
+  private static Optional<Content> taskInput(
+      InvocationContext context, String isolationScope, boolean searchCalls, boolean singleTurn) {
+    ImmutableList<Event> events =
+        searchCalls ? context.session().immutableEvents() : ImmutableList.of();
+    List<Part> task =
+        events.stream()
+            .flatMap(event -> event.functionCalls().stream())
+            .filter(call -> call.id().filter(isolationScope::equals).isPresent())
+            .flatMap(call -> call.args().filter(args -> !args.isEmpty()).stream())
+            .findFirst()
+            .<List<Part>>map(args -> ImmutableList.of(Part.fromText(argsText(args))))
+            .or(() -> singleTurn ? Optional.empty() : context.userContent().flatMap(Content::parts))
+            .orElse(ImmutableList.of());
+    if (task.isEmpty()) {
+      return Optional.empty();
+    }
+    List<Part> parts = new ArrayList<>(task);
+    if (singleTurn) {
+      parts.add(Part.fromText(SINGLE_TURN_NUDGE));
+    }
+    return Optional.of(Content.builder().role(Role.USER).parts(parts).build());
+  }
+
+  /** Writes call arguments as JSON, or as their text when a value has no JSON form. */
+  private static String argsText(Map<String, Object> args) {
+    try {
+      return JsonBaseModel.getMapper().writeValueAsString(args);
+    } catch (JsonProcessingException e) {
+      return args.toString();
+    }
+  }
+
+  /**
+   * Returns whether {@code event} sits below {@code currentBranch} on a {@code <tool>@<call id>}
+   * branch for a call in {@code callIds}, as in Python ADK, since the caller sees only the tool's
+   * response. A segment that names {@code agentName} is the agent's own branch when it runs as a
+   * tool, so it does not count.
+   */
+  private static boolean isOnToolBranch(
+      Event event, @Nullable String currentBranch, String agentName, Set<String> callIds) {
+    return !callIds.isEmpty()
+        && BranchSegments.below(event.branch().orElse(null), currentBranch).stream()
+            .anyMatch(segment ->
+                BranchSegments.runId(segment).filter(callIds::contains).isPresent()
+                    && !BranchSegments.name(segment).filter(agentName::equals).isPresent());
+  }
+
+  /**
+   * Returns whether a single-turn node at {@code nodePath} sees {@code event}: a root event, one of
+   * its own path or below, or with {@code keepAncestors} one of its ancestors.
+   */
+  private static boolean isOnNodePath(Event event, String nodePath, boolean keepAncestors) {
+    String path = event.nodeInfo().map(NodeInfo::path).orElse("");
+    return path.isEmpty()
+        || path.equals(nodePath)
+        || path.startsWith(nodePath + "/")
+        || (keepAncestors && nodePath.startsWith(path + "/"));
+  }
+
+  /**
+   * Returns {@code events} without the function responses that answer no earlier call among them,
+   * since the branch or path filter can hide a call and a response without its call fails the
+   * request.
+   */
+  private static ImmutableList<Event> withoutOrphanedFunctionResponses(List<Event> events) {
+    Set<String> earlierCallIds = new HashSet<>();
+    ImmutableList.Builder<Event> kept = ImmutableList.builder();
+    for (Event event : events) {
+      List<Part> parts = event.content().flatMap(Content::parts).orElse(ImmutableList.of());
+      ImmutableList<Part> keptParts =
+          parts.stream()
+              .filter(part ->
+                  part.functionResponse()
+                      .map(response -> response.id().filter(earlierCallIds::contains).isPresent())
+                      .orElse(true))
+              .collect(toImmutableList());
+      if (keptParts.size() == parts.size()) {
+        kept.add(event);
+      } else if (!keptParts.isEmpty()) {
+        Content content = event.content().get().toBuilder().parts(keptParts).build();
+        kept.add(event.toBuilder().content(content).build());
+      }
+      earlierCallIds.addAll(callIds(event));
+    }
+    return kept.build();
   }
 
   /** Gets contents for the current turn only (no conversation history). */
@@ -113,9 +271,29 @@ public final class Contents implements RequestProcessor {
       List<Event> events,
       String agentName,
       boolean groupFunctionResponses) {
+    Set<String> visibleCallIds = new HashSet<>();
+    for (Event event : events) {
+      if (shouldIncludeEventInContext(currentBranch, event)) {
+        visibleCallIds.addAll(callIds(event));
+      }
+    }
+    // A user's answer to a visible call continues that call's turn instead of starting one.
+    Set<String> unmatchedAnswerIds = new HashSet<>();
     // Find the latest event that starts the current turn and process from there.
     for (int i = events.size() - 1; i >= 0; i--) {
       Event event = events.get(i);
+      if (shouldIncludeEventInContext(currentBranch, event)) {
+        callIds(event).forEach(unmatchedAnswerIds::remove);
+        if (event.author().equals(Role.USER)) {
+          event.functionResponses().stream()
+              .flatMap(response -> response.id().stream())
+              .filter(visibleCallIds::contains)
+              .forEach(unmatchedAnswerIds::add);
+        }
+      }
+      if (!unmatchedAnswerIds.isEmpty()) {
+        continue;
+      }
       TranscriptionKind kind = transcriptionKind(event);
       int start = -1;
       if (kind != null) {
@@ -185,14 +363,19 @@ public final class Contents implements RequestProcessor {
     }
 
     // Merge after compaction, which may end mid-run, and before other agents are narrated.
+    Set<String> narratedCallIds = new HashSet<>();
     List<Event> resultEvents = new ArrayList<>();
     for (Event event : mergeTranscriptions(filteredEvents)) {
-      if (isOtherAgentReply(agentName, event)) {
+      // The user's answer to another agent's call is narrated with that call.
+      if (isOtherAgentReply(agentName, event) || respondsToAny(event, narratedCallIds)) {
+        narratedCallIds.addAll(callIds(event));
         Event foreignEvent = convertForeignEvent(event);
         if (foreignEvent != null) {
           resultEvents.add(foreignEvent);
         }
       } else {
+        // The agent's own call keeps its answer, even if it reuses another agent's call ID.
+        callIds(event).forEach(narratedCallIds::remove);
         resultEvents.add(event);
       }
     }
@@ -610,6 +793,20 @@ public final class Contents implements RequestProcessor {
       result.add(event);
     }
     return result;
+  }
+
+  /** The non-empty IDs of {@code event}'s function calls. */
+  private static ImmutableList<String> callIds(Event event) {
+    return event.functionCalls().stream()
+        .flatMap(call -> call.id().stream())
+        .filter(id -> !id.isEmpty())
+        .collect(toImmutableList());
+  }
+
+  /** Whether {@code event} has a function response whose ID is in {@code callIds}. */
+  private static boolean respondsToAny(Event event, Set<String> callIds) {
+    return event.functionResponses().stream()
+        .anyMatch(response -> response.id().map(callIds::contains).orElse(false));
   }
 
   /** Whether the event is a reply from another agent. */

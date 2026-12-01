@@ -22,13 +22,16 @@ import static com.google.adk.testing.TestUtils.createTestAgent;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.common.truth.Truth.assertThat;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.RunConfig;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.flows.llmflows.RequestProcessor.RequestProcessingResult;
 import com.google.adk.models.BaseLlm;
 import com.google.adk.models.BaseLlmConnection;
+import com.google.adk.models.LlmCapabilities;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.InMemoryRunner;
@@ -39,19 +42,24 @@ import com.google.adk.tools.SetModelResponseTool;
 import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Content;
+import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
+import com.google.genai.types.Type;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
 import java.time.Instant;
 import java.time.InstantSource;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -67,6 +75,9 @@ public final class OutputSchemaTest {
           .required(ImmutableList.of("field1"))
           .build();
 
+  /** A Gemini 2 model name, which answers through set_model_response. */
+  private static final String GEMINI_2_MODEL = "gemini-2.5-flash";
+
   private OutputSchema outputSchemaProcessor;
   private TestLlm testLlm;
   private LlmRequest initialRequest;
@@ -78,24 +89,15 @@ public final class OutputSchemaTest {
     initialRequest = LlmRequest.builder().model("gemini-2.5-pro").build();
   }
 
-  /** A model named like Gemini 2, which cannot take a response schema alongside tools. */
-  private static BaseLlm gemini2Llm() {
-    return new BaseLlm("gemini-2.0-pro") {
-      @Override
-      public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
-        return Flowable.empty();
-      }
-
-      @Override
-      public BaseLlmConnection connect(LlmRequest llmRequest) {
-        throw new UnsupportedOperationException();
-      }
-    };
-  }
-
   public static class TestTool extends BaseTool {
     public TestTool() {
       super("test_tool", "test description");
+    }
+
+    @Override
+    public Optional<FunctionDeclaration> declaration() {
+      return Optional.of(
+          FunctionDeclaration.builder().name(name()).description(description()).build());
     }
 
     @Override
@@ -156,7 +158,7 @@ public final class OutputSchemaTest {
     LlmAgent agent =
         LlmAgent.builder()
             .name("agent")
-            .model(testLlm)
+            .model(new RenamedLlm("gemini-2.0-pro", testLlm))
             .outputSchema(TEST_OUTPUT_SCHEMA)
             .subAgents(LlmAgent.builder().name("helper").model(testLlm).build())
             .build();
@@ -172,7 +174,11 @@ public final class OutputSchemaTest {
   public void processRequest_withOutputSchemaUnderAnLlmAgentParent_addsSetModelResponseTool() {
     // A sub-agent can transfer back to its parent, so its requests declare transfer_to_agent.
     LlmAgent leaf =
-        LlmAgent.builder().name("leaf").model(testLlm).outputSchema(TEST_OUTPUT_SCHEMA).build();
+        LlmAgent.builder()
+            .name("leaf")
+            .model(new RenamedLlm("gemini-2.0-pro", testLlm))
+            .outputSchema(TEST_OUTPUT_SCHEMA)
+            .build();
     LlmAgent unused = LlmAgent.builder().name("root").model(testLlm).subAgents(leaf).build();
     InvocationContext context = createInvocationContext(leaf);
 
@@ -188,7 +194,7 @@ public final class OutputSchemaTest {
     LlmAgent leaf =
         LlmAgent.builder()
             .name("leaf")
-            .model(gemini2Llm())
+            .model(new RenamedLlm("gemini-2.0-pro", testLlm))
             .outputSchema(TEST_OUTPUT_SCHEMA)
             .disallowTransferToParent(true)
             .disallowTransferToPeers(true)
@@ -207,11 +213,48 @@ public final class OutputSchemaTest {
   }
 
   @Test
+  public void processRequest_taskAgentWithoutToolsOutsideATaskNode_doesNothing() {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(new RenamedLlm("gemini-2.0-pro", testLlm))
+            .mode(AgentMode.TASK)
+            .outputSchema(TEST_OUTPUT_SCHEMA)
+            .build();
+    InvocationContext context = createInvocationContext(agent);
+    LlmRequest request = LlmRequest.builder().model("gemini-2.0-pro").build();
+
+    RequestProcessingResult result =
+        outputSchemaProcessor.processRequest(context, request).blockingGet();
+
+    assertThat(result.updatedRequest()).isEqualTo(request);
+  }
+
+  @Test
+  public void processRequest_taskAgentWithToolsOutsideATaskNode_addsSetModelResponseTool() {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(new RenamedLlm("gemini-2.0-pro", testLlm))
+            .mode(AgentMode.TASK)
+            .outputSchema(TEST_OUTPUT_SCHEMA)
+            .tools(ImmutableList.of(new TestTool()))
+            .build();
+    InvocationContext context = createInvocationContext(agent);
+    LlmRequest request = LlmRequest.builder().model("gemini-2.0-pro").build();
+
+    RequestProcessingResult result =
+        outputSchemaProcessor.processRequest(context, request).blockingGet();
+
+    assertThat(result.updatedRequest().tools()).containsKey(SetModelResponseTool.NAME);
+  }
+
+  @Test
   public void processRequest_withOutputSchemaAndTools_addsSetModelResponseTool() {
     LlmAgent agent =
         LlmAgent.builder()
             .name("agent")
-            .model(testLlm)
+            .model(new RenamedLlm("gemini-2.5-pro", testLlm))
             .outputSchema(TEST_OUTPUT_SCHEMA)
             .tools(ImmutableList.of(new TestTool()))
             .build();
@@ -425,18 +468,7 @@ public final class OutputSchemaTest {
         createTestLlm(createLlmResponse(invalidCall), createLlmResponse(validCall));
     // The output-schema workaround only activates for models that cannot combine tools with an
     // output schema, so the scripted TestLlm is wrapped under a gemini-2 model name.
-    BaseLlm gemini2NamedLlm =
-        new BaseLlm("gemini-2.0-flash") {
-          @Override
-          public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
-            return scriptedLlm.generateContent(llmRequest, stream);
-          }
-
-          @Override
-          public BaseLlmConnection connect(LlmRequest llmRequest) {
-            return scriptedLlm.connect(llmRequest);
-          }
-        };
+    BaseLlm gemini2NamedLlm = new RenamedLlm("gemini-2.0-flash", scriptedLlm);
     LlmAgent agent =
         LlmAgent.builder()
             .name("agent")
@@ -474,5 +506,374 @@ public final class OutputSchemaTest {
     Event finalEvent = events.get(events.size() - 1);
     assertThat(finalEvent.content().get().parts().get().get(0).text())
         .hasValue("{\"field1\":\"value1\"}");
+  }
+
+  @Test
+  public void setModelResponseWithARequiredNullableNull_keepsItInTheAnswerAndOutputKey() {
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                ImmutableMap.of(
+                    "city",
+                    Schema.builder().type("STRING").build(),
+                    "note",
+                    Schema.builder().type("STRING").nullable(true).build()))
+            .required(ImmutableList.of("city", "note"))
+            .build();
+    Map<String, Object> args = new LinkedHashMap<>();
+    args.put("city", "Paris");
+    args.put("note", null);
+    TestLlm scriptedLlm =
+        createTestLlm(
+            createLlmResponse(
+                Content.fromParts(Part.fromFunctionCall(SetModelResponseTool.NAME, args))));
+    // Only a model that can't combine tools with an output schema answers via set_model_response.
+    BaseLlm gemini2NamedLlm = new RenamedLlm("gemini-2.0-flash", scriptedLlm);
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(gemini2NamedLlm)
+            .outputSchema(schema)
+            .tools(ImmutableList.of(new TestTool()))
+            .outputKey("answer")
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("hello")))
+            .toList()
+            .blockingGet();
+
+    Event finalEvent = events.get(events.size() - 1);
+    assertThat(finalEvent.content().get().parts().get().get(0).text())
+        .hasValue("{\"city\":\"Paris\",\"note\":null}");
+    assertThat(finalEvent.actions().stateDelta()).containsEntry("answer", args);
+  }
+
+  @Test
+  public void capabilities_customModelDefaultFollowsGemini2Name() {
+    assertThat(new RenamedLlm("gemini-2.5-flash", testLlm).capabilities().outputSchemaAndTools())
+        .isFalse();
+    assertThat(
+            new RenamedLlm("models/gemini-2.5-flash", testLlm)
+                .capabilities()
+                .outputSchemaAndTools())
+        .isTrue();
+    assertThat(new RenamedLlm("my-model", testLlm).capabilities().outputSchemaAndTools()).isTrue();
+  }
+
+  @Test
+  public void processRequest_modelReportingNoOutputSchemaWithTools_addsSetModelResponseTool() {
+    LlmRequest request =
+        basicThenOutputSchema(
+            withCapabilities("my-model", testLlm, LlmCapabilities.builder().build()));
+
+    assertThat(request.tools()).containsKey(SetModelResponseTool.NAME);
+    assertThat(request.config().flatMap(GenerateContentConfig::responseSchema)).isEmpty();
+  }
+
+  @Test
+  public void processRequest_modelReportingOutputSchemaWithTools_keepsTheResponseSchema() {
+    LlmRequest request =
+        basicThenOutputSchema(
+            withCapabilities(
+                "my-model", testLlm, LlmCapabilities.builder().outputSchemaAndTools(true).build()));
+
+    assertThat(request.tools()).doesNotContainKey(SetModelResponseTool.NAME);
+    assertThat(request.config().flatMap(GenerateContentConfig::responseSchema))
+        .hasValue(TEST_OUTPUT_SCHEMA);
+  }
+
+  @Test
+  public void processRequest_gemini2ModelReportingOutputSchemaWithTools_keepsTheResponseSchema() {
+    LlmRequest request =
+        basicThenOutputSchema(
+            withCapabilities(
+                "gemini-2.5-flash",
+                testLlm,
+                LlmCapabilities.builder().outputSchemaAndTools(true).build()));
+
+    assertThat(request.tools()).doesNotContainKey(SetModelResponseTool.NAME);
+    assertThat(request.config().flatMap(GenerateContentConfig::responseSchema))
+        .hasValue(TEST_OUTPUT_SCHEMA);
+  }
+
+  @Test
+  public void processRequest_modelWithNullCapabilities_followsTheRequestName() {
+    LlmRequest gemini2Request =
+        basicThenOutputSchema(
+            withCapabilities("gemini-2.5-flash", testLlm, /* capabilities= */ null));
+    LlmRequest otherRequest =
+        basicThenOutputSchema(withCapabilities("my-model", testLlm, /* capabilities= */ null));
+
+    assertThat(gemini2Request.tools()).containsKey(SetModelResponseTool.NAME);
+    assertThat(otherRequest.tools()).doesNotContainKey(SetModelResponseTool.NAME);
+  }
+
+  @Test
+  public void runner_untypedSchemaWithProperties_getsSetModelResponseWithObjectParameters() {
+    Schema untypedSchema =
+        Schema.builder()
+            .properties(ImmutableMap.of("field1", Schema.builder().type("STRING").build()))
+            .build();
+
+    LlmRequest request = firstRequest(GEMINI_2_MODEL, untypedSchema, new TestTool());
+
+    assertUsesSetModelResponse(request);
+    assertThat(
+            request
+                .tools()
+                .get(SetModelResponseTool.NAME)
+                .declaration()
+                .flatMap(FunctionDeclaration::parameters))
+        .hasValue(untypedSchema.toBuilder().type(Type.Known.OBJECT).build());
+  }
+
+  @Test
+  public void runner_arrayOutputSchemaWithTools_endsWithTheArray() {
+    Schema arraySchema =
+        Schema.builder().type("ARRAY").items(Schema.builder().type("STRING").build()).build();
+    TestLlm scriptedLlm =
+        createTestLlm(
+            createLlmResponse(
+                Content.fromParts(
+                    Part.fromFunctionCall(
+                        SetModelResponseTool.NAME,
+                        ImmutableMap.of("response", ImmutableList.of("a", "b"))))));
+    LlmAgent agent =
+        agentBuilder(new RenamedLlm(GEMINI_2_MODEL, scriptedLlm), arraySchema, new TestTool())
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync(
+                "user",
+                session.id(),
+                Content.fromParts(Part.fromText("hello")),
+                // A rejected answer would make the model retry; stop instead of looping.
+                RunConfig.builder().maxLlmCalls(2).build())
+            .toList()
+            .blockingGet();
+
+    Event finalEvent = events.get(events.size() - 1);
+    assertThat(finalEvent.content().get().parts().get().get(0).text()).hasValue("[\"a\",\"b\"]");
+  }
+
+  @Test
+  public void runner_arrayOutputSchemaWithToolsAndOutputKey_savesTheList() {
+    Schema arraySchema =
+        Schema.builder().type("ARRAY").items(Schema.builder().type("STRING").build()).build();
+    TestLlm scriptedLlm =
+        createTestLlm(
+            createLlmResponse(
+                Content.fromParts(
+                    Part.fromFunctionCall(
+                        SetModelResponseTool.NAME,
+                        ImmutableMap.of("response", ImmutableList.of("a", "b"))))));
+    LlmAgent agent =
+        agentBuilder(new RenamedLlm(GEMINI_2_MODEL, scriptedLlm), arraySchema, new TestTool())
+            .outputKey("answer")
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("hello")))
+            .toList()
+            .blockingGet();
+
+    Event finalEvent = events.get(events.size() - 1);
+    assertThat(finalEvent.actions().stateDelta())
+        .containsEntry("answer", ImmutableList.of("a", "b"));
+  }
+
+  @Test
+  public void runner_nullForNullableArrayOutputSchema_retriesUntilAnArray() {
+    Schema nullableArraySchema =
+        Schema.builder()
+            .type("ARRAY")
+            .items(Schema.builder().type("STRING").build())
+            .nullable(true)
+            .build();
+    Map<String, Object> nullAnswer = new LinkedHashMap<>();
+    nullAnswer.put("response", null);
+    TestLlm scriptedLlm =
+        createTestLlm(
+            createLlmResponse(
+                Content.fromParts(Part.fromFunctionCall(SetModelResponseTool.NAME, nullAnswer))),
+            createLlmResponse(
+                Content.fromParts(
+                    Part.fromFunctionCall(
+                        SetModelResponseTool.NAME,
+                        ImmutableMap.of("response", ImmutableList.of("a", "b"))))));
+    LlmAgent agent =
+        agentBuilder(
+                new RenamedLlm(GEMINI_2_MODEL, scriptedLlm), nullableArraySchema, new TestTool())
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync(
+                "user",
+                session.id(),
+                Content.fromParts(Part.fromText("hello")),
+                RunConfig.builder().maxLlmCalls(3).build())
+            .toList()
+            .blockingGet();
+
+    Event finalEvent = events.get(events.size() - 1);
+    assertThat(finalEvent.content().get().parts().get().get(0).text()).hasValue("[\"a\",\"b\"]");
+    assertThat(scriptedLlm.getRequests()).hasSize(2);
+  }
+
+  /**
+   * Forwards generateContent and connect to {@code delegate} under the model name {@code name}. It
+   * does not forward capabilities(), which follows {@code name}.
+   */
+  private static class RenamedLlm extends BaseLlm {
+    private final BaseLlm delegate;
+
+    RenamedLlm(String name, BaseLlm delegate) {
+      super(name);
+      this.delegate = delegate;
+    }
+
+    @Override
+    public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
+      return delegate.generateContent(llmRequest, stream);
+    }
+
+    @Override
+    public BaseLlmConnection connect(LlmRequest llmRequest) {
+      return delegate.connect(llmRequest);
+    }
+  }
+
+  /** {@code delegate} under {@code name}, reporting {@code capabilities}. */
+  private static BaseLlm withCapabilities(
+      String name, BaseLlm delegate, @Nullable LlmCapabilities capabilities) {
+    return new RenamedLlm(name, delegate) {
+      @Override
+      public LlmCapabilities capabilities() {
+        return capabilities;
+      }
+    };
+  }
+
+  /** Runs Basic, then OutputSchema, for an agent on {@code model} with a tool and a schema. */
+  private LlmRequest basicThenOutputSchema(BaseLlm model) {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .outputSchema(TEST_OUTPUT_SCHEMA)
+            .tools(ImmutableList.of(new TestTool()))
+            .build();
+    InvocationContext context = createInvocationContext(agent);
+    LlmRequest basicRequest =
+        new Basic().processRequest(context, initialRequest).blockingGet().updatedRequest();
+    return outputSchemaProcessor
+        .processRequest(context, basicRequest)
+        .blockingGet()
+        .updatedRequest();
+  }
+
+  @Test
+  public void setModelResponseWithARequiredUntypedNull_keepsItInTheOutputKey() {
+    Schema schema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("extra", Schema.builder().build()))
+            .required(ImmutableList.of("extra"))
+            .build();
+    Map<String, Object> args = new LinkedHashMap<>();
+    args.put("extra", null);
+    TestLlm scriptedLlm =
+        createTestLlm(
+            createLlmResponse(
+                Content.fromParts(Part.fromFunctionCall(SetModelResponseTool.NAME, args))));
+    BaseLlm gemini2NamedLlm =
+        new BaseLlm("gemini-2.0-flash") {
+          @Override
+          public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
+            return scriptedLlm.generateContent(llmRequest, stream);
+          }
+
+          @Override
+          public BaseLlmConnection connect(LlmRequest llmRequest) {
+            return scriptedLlm.connect(llmRequest);
+          }
+        };
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(gemini2NamedLlm)
+            .outputSchema(schema)
+            .tools(ImmutableList.of(new TestTool()))
+            .outputKey("answer")
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync(
+                "user",
+                session.id(),
+                Content.fromParts(Part.fromText("hello")),
+                // A rejected answer would make the model retry; stop instead of looping.
+                RunConfig.builder().maxLlmCalls(2).build())
+            .toList()
+            .blockingGet();
+
+    Event finalEvent = events.get(events.size() - 1);
+    assertThat(finalEvent.content().get().parts().get().get(0).text()).hasValue("{\"extra\":null}");
+    assertThat(finalEvent.actions().stateDelta()).containsEntry("answer", args);
+  }
+
+  private static LlmAgent.Builder agentBuilder(
+      BaseLlm model, Schema outputSchema, BaseTool... tools) {
+    return LlmAgent.builder()
+        .name("agent")
+        .model(model)
+        .outputSchema(outputSchema)
+        .tools(ImmutableList.copyOf(tools));
+  }
+
+  /** Runs {@code agent} once in an {@link InMemoryRunner} and returns its events. */
+  @CanIgnoreReturnValue
+  private static List<Event> runAgent(LlmAgent agent) {
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+    return runner
+        .runAsync("user", session.id(), Content.fromParts(Part.fromText("hello")))
+        .toList()
+        .blockingGet();
+  }
+
+  /**
+   * Returns the first request an agent with {@code outputSchema} and {@code tools} sends to a model
+   * named {@code modelName}.
+   */
+  private static LlmRequest firstRequest(String modelName, Schema outputSchema, BaseTool... tools) {
+    TestLlm scriptedLlm = createTestLlm(createLlmResponse(Content.fromParts(Part.fromText("{}"))));
+    runAgent(agentBuilder(new RenamedLlm(modelName, scriptedLlm), outputSchema, tools).build());
+    return scriptedLlm.getRequests().get(0);
+  }
+
+  private static void assertUsesSetModelResponse(LlmRequest request) {
+    assertThat(request.tools()).containsKey(SetModelResponseTool.NAME);
+    assertThat(request.tools()).containsKey("test_tool");
+    assertThat(String.join("\n", request.getSystemInstructions()))
+        .contains("you must provide your final response using the set_model_response tool");
+    assertThat(request.config().flatMap(GenerateContentConfig::responseSchema)).isEmpty();
   }
 }
