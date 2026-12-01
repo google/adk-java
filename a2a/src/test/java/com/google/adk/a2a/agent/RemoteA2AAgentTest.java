@@ -341,7 +341,8 @@ public final class RemoteA2AAgentTest {
 
   @Test
   public void runAsync_passesAllowedPeerFileUriToModel() {
-    RemoteA2AAgent agent = createAgent();
+    RemoteA2AAgent agent =
+        getAgentBuilder().streaming(true).fileUriPolicy(FileUriPolicy.allowAll()).build();
     mockStreamResponse(consumer -> {
       consumer.accept(
           createPartialFileEvent("http://example.com/file.txt", "text/plain"), agentCard);
@@ -356,12 +357,38 @@ public final class RemoteA2AAgentTest {
 
   @Test
   public void runAsync_replacesNeverSafePeerFileUriWithPlaceholder() {
-    RemoteA2AAgent agent = createAgent();
+    // Under allowAll(), so this checks never-safe filtering rather than the deny-all default.
+    RemoteA2AAgent agent =
+        getAgentBuilder().streaming(true).fileUriPolicy(FileUriPolicy.allowAll()).build();
     mockStreamResponse(consumer -> {
       consumer.accept(
           createPartialFileEvent(
               "http://metadata.google.internal/computeMetadata/v1/token", "text/plain"),
           agentCard);
+      consumer.accept(createFinalEvent("Done"), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    String placeholder = "[A2A file reference not loaded: name=\"file\", mime=\"text/plain\"]";
+    List<Part> parts =
+        events.stream()
+            .flatMap(event ->
+                event.content().flatMap(Content::parts).orElse(ImmutableList.of()).stream())
+            .toList();
+    assertThat(parts.stream().filter(part -> part.fileData().isPresent())).isEmpty();
+    assertText(events.get(0), placeholder);
+    assertNotAggregated(events.get(0));
+    // A peer placeholder is buffered like streamed text and flushed before the final event.
+    assertAggregated(events.get(1));
+    assertText(events.get(1), placeholder);
+  }
+
+  @Test
+  public void runAsync_replacesPeerFileUriWithPlaceholderByDefault() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(createPartialFileEvent("gs://victim/secret.txt", "text/plain"), agentCard);
       consumer.accept(createFinalEvent("Done"), agentCard);
     });
 
@@ -392,7 +419,7 @@ public final class RemoteA2AAgentTest {
       consumer.accept(
           createPartialFileEvent("gs://peer-artifacts/app/report.pdf", "application/pdf"),
           agentCard);
-      // Admitted by the default policy, so only a policy that is applied keeps it out.
+      // Outside the allowed prefix, so the applied policy keeps it out.
       consumer.accept(
           createPartialFileEvent("gs://elsewhere/app/report.pdf", "application/pdf"), agentCard);
       consumer.accept(createFinalEvent("Done"), agentCard);

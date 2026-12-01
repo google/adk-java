@@ -119,7 +119,7 @@ public final class ResponseConverterTest {
   }
 
   private static final String PEER_URI = "gs://peer-artifacts/app/report.pdf";
-  // Admitted by the default policy but not by ALLOW_PEER, so the two paths differ.
+  // Outside ALLOW_PEER's prefix, so only PEER_URI distinguishes it from the default policy.
   private static final String OTHER_URI = "gs://elsewhere/app/report.pdf";
   private static final A2APartConverter ALLOW_PEER =
       PartConverter.defaultConverter(FileUriPolicy.allowPrefixes("gs://peer-artifacts/"));
@@ -189,7 +189,7 @@ public final class ResponseConverterTest {
 
       assertWithMessage("default, %s", clientEvent.getClass().getSimpleName())
           .that(fileUris(withDefault))
-          .containsExactly(PEER_URI, OTHER_URI);
+          .isEmpty();
       assertWithMessage("converter, %s", clientEvent.getClass().getSimpleName())
           .that(fileUris(withConverter))
           .containsExactly(PEER_URI);

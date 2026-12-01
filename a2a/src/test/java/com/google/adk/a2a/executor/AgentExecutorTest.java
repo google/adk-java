@@ -462,7 +462,9 @@ public final class AgentExecutorTest {
   @Test
   public void execute_withNeverSafeCallerFileUri_doesNotPassUriToAgent() {
     testAgent.setEventsToEmit(Flowable.empty());
-    AgentExecutor executor = executorWith(new InMemorySessionService());
+    // Under allowAll(), so this checks never-safe filtering rather than the deny-all default.
+    AgentExecutor executor =
+        executorWith(AgentExecutorConfig.builder().fileUriPolicy(FileUriPolicy.allowAll()).build());
     Message message =
         new Message.Builder()
             .messageId("msg-1")
@@ -492,7 +494,8 @@ public final class AgentExecutorTest {
   @Test
   public void execute_withAllowedCallerFileUri_passesUriToAgent() {
     testAgent.setEventsToEmit(Flowable.empty());
-    AgentExecutor executor = executorWith(new InMemorySessionService());
+    AgentExecutor executor =
+        executorWith(AgentExecutorConfig.builder().fileUriPolicy(FileUriPolicy.allowAll()).build());
     Message message =
         new Message.Builder()
             .messageId("msg-1")
@@ -516,6 +519,33 @@ public final class AgentExecutorTest {
   }
 
   @Test
+  public void execute_withCallerFileUri_replacesItWithPlaceholderByDefault() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor = executorWith(new InMemorySessionService());
+    Message message =
+        new Message.Builder()
+            .messageId("msg-1")
+            .role(Message.Role.USER)
+            .parts(
+                ImmutableList.of(
+                    new TextPart("Summarize this"),
+                    new FilePart(
+                        new FileWithUri("text/plain", "secret.txt", "gs://victim/secret.txt"))))
+            .build();
+    RequestContext ctx = mock(RequestContext.class);
+    when(ctx.getMessage()).thenReturn(message);
+    when(ctx.getTaskId()).thenReturn("task-1");
+    when(ctx.getContextId()).thenReturn(CONTEXT_ID);
+
+    executor.execute(ctx, eventQueue);
+
+    List<Part> parts = testAgent.lastInvocationContext.userContent().get().parts().get();
+    assertThat(parts.stream().filter(part -> part.fileData().isPresent())).isEmpty();
+    assertThat(parts.get(1).text())
+        .hasValue("[A2A file reference not loaded: name=\"secret.txt\", mime=\"text/plain\"]");
+  }
+
+  @Test
   public void execute_withFileUriPolicy_passesAllowedUriToAgent() {
     testAgent.setEventsToEmit(Flowable.empty());
     AgentExecutor executor =
@@ -527,7 +557,7 @@ public final class AgentExecutorTest {
     executor.execute(
         requestWithFileUri("gs://shared/inbox/report.pdf", "task-allowed"), eventQueue);
     Part allowed = testAgent.lastInvocationContext.userContent().get().parts().get().get(1);
-    // Admitted by the default policy, so only a policy that is applied keeps it out.
+    // Outside the allowed prefix, so the applied policy keeps it out.
     executor.execute(requestWithFileUri("gs://elsewhere/report.pdf", "task-other"), eventQueue);
     Part other = testAgent.lastInvocationContext.userContent().get().parts().get().get(1);
 

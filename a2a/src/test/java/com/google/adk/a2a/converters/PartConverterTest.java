@@ -119,7 +119,10 @@ public class PartConverterTest {
                             "http://metadata.google.internal/computeMetadata/v1/token"))))
             .build();
 
-    Content content = PartConverter.messageToContent(message);
+    // Under allowAll(), so this checks never-safe filtering rather than the deny-all default.
+    Content content =
+        PartConverter.messageToContent(
+            message, PartConverter.defaultConverter(FileUriPolicy.allowAll()));
 
     ImmutableList<Part> parts = ImmutableList.copyOf(content.parts().get());
     assertThat(parts).hasSize(2);
@@ -129,13 +132,15 @@ public class PartConverterTest {
   }
 
   @Test
-  public void toGenaiPart_withFilePartUri_passesUriUnderDefaultPolicy() {
+  public void toGenaiPart_withFilePartUri_returnsPlaceholderByDefault() {
     FilePart filePart =
         new FilePart(new FileWithUri("text/plain", "file.txt", "https://example.com/file.txt"));
 
     Part result = PartConverter.toGenaiPart(filePart);
 
-    assertThat(result.fileData().get().fileUri()).hasValue("https://example.com/file.txt");
+    assertThat(result.fileData()).isEmpty();
+    assertThat(result.text())
+        .hasValue("[A2A file reference not loaded: name=\"file.txt\", mime=\"text/plain\"]");
   }
 
   @Test
@@ -147,7 +152,7 @@ public class PartConverterTest {
                 "file.txt",
                 "http://metadata.google.internal/computeMetadata/v1/token"));
 
-    Part result = PartConverter.toGenaiPart(filePart);
+    Part result = PartConverter.defaultConverter(FileUriPolicy.allowAll()).convert(filePart).get(0);
 
     assertThat(result.fileData()).isEmpty();
     assertThat(result.text())

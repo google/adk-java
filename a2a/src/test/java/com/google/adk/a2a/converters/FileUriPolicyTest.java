@@ -41,17 +41,8 @@ public class FileUriPolicyTest {
   }
 
   @Test
-  public void defaultPolicy_admitsEverythingButNeverSafeUris() {
-    FileUriPolicy policy = FileUriPolicy.defaultPolicy();
-
-    assertThat(policy.isAllowed(context("gs://bucket/f"))).isTrue();
-    assertThat(policy.isAllowed(context("https://example.com/f.png"))).isTrue();
-    // Unlike allowAll(), other schemes still pass until callers can configure a policy.
-    assertThat(policy.isAllowed(context("blobstore://test/file.pdf"))).isTrue();
-    assertThat(policy.isAllowed(context("files/abc-123"))).isTrue();
-    assertThat(policy.isAllowed(context("http://metadata.google.internal/x"))).isFalse();
-    assertThat(policy.isAllowed(context("file:///etc/passwd"))).isFalse();
-    assertThat(policy.onDisallowed()).isEqualTo(DisallowedAction.PLACEHOLDER);
+  public void defaultPolicy_deniesEveryUri() {
+    assertThat(FileUriPolicy.defaultPolicy()).isSameInstanceAs(FileUriPolicy.denyAll());
   }
 
   @Test

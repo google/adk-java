@@ -169,14 +169,6 @@ public final class FileUriPolicy {
   private static final FileUriPolicy ALLOW_ALL =
       new FileUriPolicy(
           true, ImmutableList.of(), ImmutableSet.of(), null, DisallowedAction.PLACEHOLDER);
-  // The default until it becomes denyAll(): what converters admitted before, minus never-safe URIs.
-  private static final FileUriPolicy LEGACY =
-      new FileUriPolicy(
-          false,
-          ImmutableList.of(),
-          ImmutableSet.of(),
-          context -> true,
-          DisallowedAction.PLACEHOLDER);
 
   private final boolean allowAll;
   private final ImmutableList<URI> allowedPrefixes;
@@ -210,13 +202,9 @@ public final class FileUriPolicy {
     this.boundSession = boundSession;
   }
 
-  /**
-   * The policy converters apply when none is configured. It currently admits every file URI except
-   * those that are never safe, including schemes {@link #allowAll()} leaves out, so that existing
-   * callers keep working until they can choose a policy.
-   */
+  /** The policy converters apply when none is configured: {@link #denyAll()}. */
   public static FileUriPolicy defaultPolicy() {
-    return LEGACY;
+    return DENY_ALL;
   }
 
   /** Admits no file URI and replaces each one with a placeholder. */

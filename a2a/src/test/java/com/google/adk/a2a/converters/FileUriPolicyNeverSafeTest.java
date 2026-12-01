@@ -25,10 +25,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameters;
 
-/**
- * URIs that no policy admits, not even the default, {@link FileUriPolicy#allowAll()} or a
- * predicate.
- */
+/** URIs that no policy admits, not even {@link FileUriPolicy#allowAll()} or a predicate. */
 @RunWith(Parameterized.class)
 public class FileUriPolicyNeverSafeTest {
 
