@@ -26,12 +26,14 @@ import com.google.adk.models.LlmRequest;
 import com.google.adk.skills.SkillSource;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.ToolContext;
+import com.google.common.base.Ascii;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.io.ByteSource;
+import com.google.common.io.Files;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.FunctionResponse;
@@ -42,6 +44,9 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -213,26 +218,48 @@ final class LoadSkillResourceTool extends BaseTool {
   private ImmutableMap<String, Object> createResult(
       String skillName, String resourcePath, ByteSource contentSource) throws IOException {
     byte[] bytes = contentSource.read();
-    // Special handling of shell script as the guessContentTypeFromName would return
-    // application/x-shar
-    String contentType =
-        resourcePath.endsWith(".sh") || resourcePath.endsWith(".bash")
-            ? "application/x-sh"
-            : guessContentTypeFromName(resourcePath);
+    String extension = Ascii.toLowerCase(Files.getFileExtension(resourcePath));
+    String contentType;
+    if (extension.equals("sh") || extension.equals("bash")) {
+      // guessContentTypeFromName would return application/x-shar
+      contentType = "application/x-sh";
+    } else if (extension.equals("yml") || extension.equals("yaml")) {
+      // The JDK has no MIME mapping for YAML.
+      contentType = "application/yaml";
+    } else {
+      contentType = guessContentTypeFromName(resourcePath);
+    }
     if (contentType == null) {
       contentType = guessContentTypeFromStream(new ByteArrayInputStream(bytes));
     }
+    String utf8Text = null;
     if (contentType == null) {
-      contentType = "application/octet-stream";
+      // Treat valid UTF-8 as text when the JDK has no MIME mapping for the extension.
+      utf8Text = decodeStrictUtf8(bytes);
+      contentType = utf8Text != null ? "text/plain" : "application/octet-stream";
     }
     ImmutableMap.Builder<String, Object> builder = ImmutableMap.builder();
     builder.put(SKILL_NAME, skillName).put(FILE_PATH, resourcePath).put(MIME_TYPE, contentType);
 
     if (contentType.startsWith("text/") || EXTRA_TEXT_MIME_TYPES.contains(contentType)) {
-      builder.put(CONTENT, new String(bytes, UTF_8));
+      builder.put(CONTENT, utf8Text != null ? utf8Text : new String(bytes, UTF_8));
     } else {
       builder.put(CONTENT, bytes);
     }
     return builder.buildOrThrow();
+  }
+
+  /** Returns the decoded string if {@code bytes} is strict UTF-8, or {@code null} otherwise. */
+  private static String decodeStrictUtf8(byte[] bytes) {
+    try {
+      return UTF_8
+          .newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(bytes))
+          .toString();
+    } catch (CharacterCodingException e) {
+      return null;
+    }
   }
 }

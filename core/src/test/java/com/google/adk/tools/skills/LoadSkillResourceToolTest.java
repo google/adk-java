@@ -102,6 +102,82 @@ public class LoadSkillResourceToolTest {
   }
 
   @Test
+  public void call_loadSkillResourceTool_ymlAsset_success() {
+    LoadSkillResourceTool loadSkillResourceTool =
+        new LoadSkillResourceTool(createTestSkillSource());
+    Map<String, Object> response =
+        loadSkillResourceTool
+            .runAsync(
+                ImmutableMap.of("skill_name", "test-skill", "file_path", "assets/config.yml"),
+                createToolContext())
+            .blockingGet();
+
+    assertThat(response)
+        .containsExactly(
+            "skill_name", "test-skill",
+            "file_path", "assets/config.yml",
+            "mime_type", "application/yaml",
+            "content", "id: a\nname: b\n");
+  }
+
+  @Test
+  public void call_loadSkillResourceTool_yamlAsset_success() {
+    LoadSkillResourceTool loadSkillResourceTool =
+        new LoadSkillResourceTool(createTestSkillSource());
+    Map<String, Object> response =
+        loadSkillResourceTool
+            .runAsync(
+                ImmutableMap.of("skill_name", "test-skill", "file_path", "assets/config.yaml"),
+                createToolContext())
+            .blockingGet();
+
+    assertThat(response)
+        .containsExactly(
+            "skill_name", "test-skill",
+            "file_path", "assets/config.yaml",
+            "mime_type", "application/yaml",
+            "content", "id: a\nname: b\n");
+  }
+
+  @Test
+  public void call_loadSkillResourceTool_uppercaseYamlAsset_success() {
+    LoadSkillResourceTool loadSkillResourceTool =
+        new LoadSkillResourceTool(createTestSkillSource());
+    Map<String, Object> response =
+        loadSkillResourceTool
+            .runAsync(
+                ImmutableMap.of("skill_name", "test-skill", "file_path", "assets/CONFIG.YAML"),
+                createToolContext())
+            .blockingGet();
+
+    assertThat(response)
+        .containsExactly(
+            "skill_name", "test-skill",
+            "file_path", "assets/CONFIG.YAML",
+            "mime_type", "application/yaml",
+            "content", "id: a\nname: b\n");
+  }
+
+  @Test
+  public void call_loadSkillResourceTool_unknownTextExtension_success() {
+    LoadSkillResourceTool loadSkillResourceTool =
+        new LoadSkillResourceTool(createTestSkillSource());
+    Map<String, Object> response =
+        loadSkillResourceTool
+            .runAsync(
+                ImmutableMap.of("skill_name", "test-skill", "file_path", "assets/config.toml"),
+                createToolContext())
+            .blockingGet();
+
+    assertThat(response)
+        .containsExactly(
+            "skill_name", "test-skill",
+            "file_path", "assets/config.toml",
+            "mime_type", "text/plain",
+            "content", "name = \"caf\u00e9\"\n");
+  }
+
+  @Test
   public void call_loadSkillResourceTool_streamDetection_success() {
     LoadSkillResourceTool loadSkillResourceTool =
         new LoadSkillResourceTool(createTestSkillSource());
@@ -168,7 +244,28 @@ public class LoadSkillResourceToolTest {
 
     Part binaryPart = parts.get(1);
     assertThat(binaryPart.inlineData().get().mimeType()).hasValue("application/octet-stream");
-    assertThat(binaryPart.inlineData().get().data().get()).isEqualTo(new byte[] {0, 1, 2, 3});
+    assertThat(binaryPart.inlineData().get().data().get())
+        .isEqualTo(new byte[] {(byte) 0xFF, (byte) 0xFE, (byte) 0x80});
+  }
+
+  @Test
+  public void call_loadSkillResourceTool_truncatedUtf8_detectedAsBinary() {
+    LoadSkillResourceTool loadSkillResourceTool =
+        new LoadSkillResourceTool(createTestSkillSource());
+    Map<String, Object> response =
+        loadSkillResourceTool
+            .runAsync(
+                ImmutableMap.of(
+                    "skill_name", "test-skill", "file_path", "references/truncated.dat"),
+                createToolContext())
+            .blockingGet();
+
+    assertThat(response)
+        .containsAtLeast(
+            "skill_name", "test-skill",
+            "file_path", "references/truncated.dat",
+            "mime_type", "application/octet-stream");
+    assertThat((byte[]) response.get("content")).isEqualTo(new byte[] {'a', (byte) 0xC3});
   }
 
   @Test
@@ -321,9 +418,14 @@ public class LoadSkillResourceToolTest {
         .frontmatter(Frontmatter.builder().name("test-skill").description("test skill").build())
         .instructions("Test instructions")
         .addResource("references/my_doc.md", "doc content".getBytes(UTF_8))
-        .addResource("references/binary.dat", new byte[] {0, 1, 2, 3})
+        .addResource("references/binary.dat", new byte[] {(byte) 0xFF, (byte) 0xFE, (byte) 0x80})
+        .addResource("references/truncated.dat", new byte[] {'a', (byte) 0xC3})
         .addResource("assets/template.txt", "asset content".getBytes(UTF_8))
         .addResource("scripts/setup.sh", "echo hello".getBytes(UTF_8))
+        .addResource("assets/config.yml", "id: a\nname: b\n".getBytes(UTF_8))
+        .addResource("assets/config.yaml", "id: a\nname: b\n".getBytes(UTF_8))
+        .addResource("assets/CONFIG.YAML", "id: a\nname: b\n".getBytes(UTF_8))
+        .addResource("assets/config.toml", "name = \"caf\u00e9\"\n".getBytes(UTF_8))
         .addResource("assets/data_no_ext", "<?xml version=\"1.0\"?><root/>".getBytes(UTF_8))
         .build();
   }
