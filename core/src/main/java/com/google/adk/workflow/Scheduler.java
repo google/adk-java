@@ -247,7 +247,8 @@ final class Scheduler {
               recoveredNode,
               /* dynamic= */ false,
               workflowState.childCanceledMidRun(childKey),
-              workflowState.childFailedThisTurn(childKey));
+              workflowState.childFailedThisTurn(childKey),
+              context.invocationContext());
       Single<Context> nodeRun;
       // Only a run, or a replay that completes an answered transfer, marks a step.
       boolean marksStep = true;
@@ -264,12 +265,13 @@ final class Scheduler {
                 context, scheduled, node, runId, useAsOutput, recoveredNode, interception);
         marksStep =
             interception.transferToAgent() != null
-                && !recoveredNode.interruptIds.isEmpty()
+                && !recoveredNode.resolvedResponses.isEmpty()
                 && recoveredNode.unresolved().isEmpty();
         if (!marksStep) {
           replayed.add(nodeName);
         }
-        if (interception.transferToAgent() == null || !TransferTarget.handsOff(node)) {
+        if (interception.transferToAgent() == null
+            || !TransferTarget.handsOff(node, context.invocationContext())) {
           if (marksStep) {
             emitCheckpoint();
           }

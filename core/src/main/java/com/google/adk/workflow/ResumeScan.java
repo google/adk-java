@@ -67,7 +67,11 @@ final class ResumeScan {
    * invocation of {@code context}, as {@link #scan(List, String, String)} does.
    */
   static ImmutableMap<String, RecoveredNode> scan(InvocationContext context, String basePath) {
-    return scan(context.session().immutableEvents(), basePath, context.invocationId());
+    return scan(
+        context.session().immutableEvents(),
+        basePath,
+        context.invocationId(),
+        context.agent().rootAgent());
   }
 
   /**
@@ -79,7 +83,13 @@ final class ResumeScan {
    */
   static ImmutableMap<String, RecoveredNode> scan(
       List<Event> events, String basePath, String invocationId) {
-    Reconstruction reconstruction = new Reconstruction(basePath);
+    return scan(events, basePath, invocationId, /* rootAgent= */ null);
+  }
+
+  /** As above; events of agents in {@code rootAgent}'s tree tell a node's own transfer apart. */
+  private static ImmutableMap<String, RecoveredNode> scan(
+      List<Event> events, String basePath, String invocationId, @Nullable BaseAgent rootAgent) {
+    Reconstruction reconstruction = new Reconstruction(basePath, rootAgent);
     for (Event event : events) {
       if (!invocationId.equals(event.invocationId()) || event.partial().orElse(false)) {
         continue;
@@ -95,14 +105,26 @@ final class ResumeScan {
   }
 
   /**
-   * Decides whether {@code node} runs again or replays its result from {@code recovered}. In order:
-   * a node with unanswered interrupts waits on them, unless it reruns on resume and has answers,
-   * when it replays a handoff whose target alone still waits and reruns otherwise; a node that
-   * failed, in {@code recovered} or {@code failedThisTurn}, reruns; a recorded output, route or
-   * transfer replays, though a reply to one of its tasks does not replay a transfer; a node {@code
-   * canceledMidRun} in this turn reruns; an answered node that does not rerun on resume completes
-   * with its answers. Otherwise a node that reruns on resume reruns unless it finished since its
-   * last answer or reply, and a {@code dynamic} node reruns while a graph node does not.
+   * Decides whether {@code node} runs again or replays its result from {@code recovered}. A node
+   * with nothing recovered runs, and so does a workflow, which replays its own children. Otherwise
+   * the first of these rules that applies decides:
+   *
+   * <ol>
+   *   <li>A node with unanswered interrupts waits on them, unless it reruns on resume and has
+   *       answers or a reply to one of its tasks: then it replays a handoff whose target alone
+   *       still waits, and reruns otherwise. A call that its tool answered in the same turn is not
+   *       unanswered.
+   *   <li>A node that failed, in {@code recovered} or {@code failedThisTurn}, reruns.
+   *   <li>A recorded output or route replays, and so does a recorded transfer, unless the node is
+   *       single-turn or got a reply to one of its tasks after handing off inline.
+   *   <li>A node {@code canceledMidRun} in this turn reruns.
+   *   <li>An answered node that does not rerun on resume completes with its answers.
+   *   <li>An {@link LlmAgent} that waits for an output and finished its turn stays done until an
+   *       answer to its calls or a user reply meant for it or one of its tasks.
+   *   <li>Any other node that waits for an output reruns.
+   *   <li>A node that reruns on resume reruns, unless it finished since its last answer or reply.
+   *   <li>Otherwise a {@code dynamic} node reruns, while a graph node does not.
+   * </ol>
    */
   static Interception intercept(
       Node node,
@@ -110,6 +132,19 @@ final class ResumeScan {
       boolean dynamic,
       boolean canceledMidRun,
       boolean failedThisTurn) {
+    return intercept(node, recovered, dynamic, canceledMidRun, failedThisTurn, /* context= */ null);
+  }
+
+  /**
+   * As above, where {@code node} runs in {@code context}, which may put its agent tree on nodes.
+   */
+  static Interception intercept(
+      Node node,
+      @Nullable RecoveredNode recovered,
+      boolean dynamic,
+      boolean canceledMidRun,
+      boolean failedThisTurn,
+      @Nullable InvocationContext context) {
     if (recovered == null) {
       return Interception.run(ImmutableMap.of());
     }
@@ -118,6 +153,9 @@ final class ResumeScan {
       // A workflow replays its own children, so it always runs.
       return Interception.run(resolved);
     }
+    // An agent in a mode tree, such as a sequence, goes on with its own steps after an answer.
+    boolean handsOff = TransferTarget.handsOff(node, context);
+    boolean rerunOnResume = node.rerunOnResume() || handsOff;
     // A single-turn agent ran its target itself, so it runs again to resume into that target.
     String transfer =
         node instanceof BaseAgent agent && TransferTarget.runsTargetInline(agent)
@@ -127,16 +165,19 @@ final class ResumeScan {
     ImmutableSet<String> unresolved = recovered.unresolved();
 
     if (!unresolved.isEmpty()) {
-      if (node.rerunOnResume() && !resolved.isEmpty()) {
+      // A reply to a task the node delegated reruns the node, so the task gets the reply; a
+      // message in the node's own scope waits for its open calls, as in Kotlin.
+      boolean progressed = !resolved.isEmpty() || recovered.repliedToNestedTask;
+      if (rerunOnResume && progressed) {
         // As in Kotlin, a handoff whose target alone still waits replays, so the target resumes.
         if (transfer != null
-            && TransferTarget.handsOff(node)
+            && handsOff
             && Collections.disjoint(unresolved, recovered.directInterruptIds)) {
           return Interception.replay(/* output= */ null, /* route= */ null, branch, transfer);
         }
         // Agents must wait on open calls; other nodes may proceed without them, as in Kotlin.
         return Interception.run(
-            resolved, node instanceof LlmAgent ? unresolved : ImmutableSet.of());
+            resolved, node instanceof BaseAgent ? unresolved : ImmutableSet.of());
       }
       return Interception.waitOn(branch, unresolved, transfer);
     }
@@ -146,8 +187,7 @@ final class ResumeScan {
     }
     Object output = recovered.output;
     // A reply reruns a node that handed off inline; a handoff the workflow follows replays.
-    boolean replaysTransfer =
-        transfer != null && (!recovered.repliedTo || TransferTarget.handsOff(node));
+    boolean replaysTransfer = transfer != null && (!recovered.repliedTo || handsOff);
     if (output != null || recovered.route != null || replaysTransfer) {
       return Interception.replay(
           recovered.outputFromContent && output instanceof Content content
@@ -161,23 +201,27 @@ final class ResumeScan {
     if (canceledMidRun) {
       return Interception.run(resolved);
     }
-    if (!recovered.interruptIds.isEmpty() && !node.rerunOnResume()) {
+    // A call its tool answered in its turn leaves no answer for the node to complete with.
+    if (!resolved.isEmpty() && !rerunOnResume) {
       Object answers = resolved.size() == 1 ? resolved.values().iterator().next() : resolved;
       return Interception.replay(answers, /* route= */ null, branch, /* transferToAgent= */ null);
     }
-    // An agent node that already replied in this invocation waits for the next turn, so a sibling's
-    // resume does not call its model again.
-    if (node instanceof LlmAgent && node.waitForOutput() && recovered.finishedAfterResume) {
-      return Interception.replay(
-          /* output= */ null, /* route= */ null, branch, /* transferToAgent= */ null);
-    }
-    // A rerun node that finished without an output stays done, so its side effects don't repeat.
-    boolean shouldRun =
-        node.waitForOutput() || (node.rerunOnResume() ? !recovered.finishedAfterResume : dynamic);
-    return shouldRun
-        ? Interception.run(resolved)
-        : Interception.replay(
+    // The node left no result, so staying done replays nothing.
+    Interception staysDone =
+        Interception.replay(
             /* output= */ null, /* route= */ null, branch, /* transferToAgent= */ null);
+    // A reply meant for the agent clears finishedAfterResume, so a sibling's resume does not.
+    if (node instanceof LlmAgent && node.waitForOutput() && recovered.finishedAfterResume) {
+      return staysDone;
+    }
+    if (node.waitForOutput()) {
+      return Interception.run(resolved);
+    }
+    // A rerun node that finished stays done, so its side effects don't repeat.
+    if (rerunOnResume) {
+      return recovered.finishedAfterResume ? staysDone : Interception.run(resolved);
+    }
+    return dynamic ? Interception.run(resolved) : staysDone;
   }
 
   /**
@@ -323,6 +367,18 @@ final class ResumeScan {
     final Set<String> taskScopes = new HashSet<>();
 
     /**
+     * The scopes of descendants' events, which may include the node's own scope through a
+     * single-turn helper that shares it.
+     */
+    final Set<String> nestedTaskScopes = new HashSet<>();
+
+    /**
+     * Whether {@link #repliedTo} came from a reply in one of {@link #nestedTaskScopes} other than
+     * the node's own scope, so a task the node delegated owns it.
+     */
+    boolean repliedToNestedTask;
+
+    /**
      * Whether a plain reply in one of {@link #taskScopes} came after the latest event of the node
      * or its descendants.
      */
@@ -333,14 +389,22 @@ final class ResumeScan {
     /** The interrupts that the node raised itself, not a descendant. */
     final Set<String> directInterruptIds = new HashSet<>();
 
+    /** The interrupts a node event answered, such as a long-running tool that returned in turn. */
+    final Set<String> answeredInTurnIds = new HashSet<>();
+
     final Map<String, @Nullable Object> resolvedResponses = new LinkedHashMap<>();
 
     /** Whether the node's last direct event, since its last answer or reply, shows it finished. */
     boolean finishedAfterResume;
 
-    /** Returns the IDs of the interrupts the node raised that are not answered yet. */
+    /**
+     * Returns the IDs of the interrupts the node raised that are not answered yet, by the user or
+     * by the tool itself in its turn.
+     */
     ImmutableSet<String> unresolved() {
-      return Sets.difference(interruptIds, resolvedResponses.keySet()).immutableCopy();
+      return Sets.difference(
+              Sets.difference(interruptIds, resolvedResponses.keySet()), answeredInTurnIds)
+          .immutableCopy();
     }
 
     /** Records {@code answer}; what the node emitted before it asked is not its result. */
@@ -437,6 +501,7 @@ final class ResumeScan {
   private static final class Reconstruction {
     private final String basePath;
     private final String childPrefix;
+    private final @Nullable BaseAgent rootAgent;
 
     /** Reconstructed nodes keyed by their owner, in the order they first appear. */
     final Map<String, RecoveredNode> recovered = new LinkedHashMap<>();
@@ -447,8 +512,9 @@ final class ResumeScan {
     /** The response schema of each request for input, to validate its answer. */
     private final Map<String, Schema> schemas = new HashMap<>();
 
-    Reconstruction(String basePath) {
+    Reconstruction(String basePath, @Nullable BaseAgent rootAgent) {
       this.basePath = basePath;
+      this.rootAgent = rootAgent;
       this.childPrefix = basePath.isEmpty() ? "" : basePath + "/";
     }
 
@@ -464,8 +530,15 @@ final class ResumeScan {
       boolean isDirect = eventPath.equals(ownerPath);
       RecoveredNode node = recovered.computeIfAbsent(key, unused -> new RecoveredNode());
       event.isolationScope().filter(scope -> !scope.isEmpty()).ifPresent(node.taskScopes::add);
+      if (!isDirect) {
+        event
+            .isolationScope()
+            .filter(scope -> !scope.isEmpty())
+            .ifPresent(node.nestedTaskScopes::add);
+      }
       // Any event of the node or a descendant after a reply shows the node already ran for it.
       node.repliedTo = false;
+      node.repliedToNestedTask = false;
       if (isDirect) {
         event
             .isolationScope()
@@ -476,6 +549,10 @@ final class ResumeScan {
       int at = key.lastIndexOf('@');
       recordOutcome(event, isDirect, ownerPath, at < 0 ? key : key.substring(0, at), node);
       boolean raisedAny = recordRaisedInterrupts(event, isDirect, node);
+      // A long-running tool that returned in its turn answered its own call.
+      for (FunctionResponse response : event.functionResponses()) {
+        response.id().filter(node.interruptIds::contains).ifPresent(node.answeredInTurnIds::add);
+      }
       if (isDirect && raisedAny && event.actions().transferToAgent().isEmpty()) {
         // A later interrupt means the run continued, so the earlier transfer is not its result.
         node.transferToAgent = null;
@@ -507,6 +584,8 @@ final class ResumeScan {
         if (node.taskScopes.contains(scope)) {
           node.finishedAfterResume = false;
           node.repliedTo = true;
+          node.repliedToNestedTask |=
+              node.nestedTaskScopes.contains(scope) && !scope.equals(node.isolationScope);
         }
       }
     }
@@ -573,7 +652,7 @@ final class ResumeScan {
      * {@code nodeName} at {@code ownerPath}. A descendant's event counts only if the descendant's
      * output is also the owner's, as with {@code useAsOutput}.
      */
-    private static void recordOutcome(
+    private void recordOutcome(
         Event event, boolean isDirect, String ownerPath, String nodeName, RecoveredNode node) {
       Object eventOutput = event.output().orElse(null);
       boolean fromContent = false;
@@ -602,6 +681,10 @@ final class ResumeScan {
       }
       Optional<ImmutableList<Route>> route = event.actions().route();
       Optional<String> transfer = event.actions().transferToAgent();
+      // A classic agent inside the node, such as a step of a sequence, hands off within it.
+      if (handsOffWithinNode(event)) {
+        transfer = Optional.empty();
+      }
       // Within the same node run, a sub-agent can return control to its agent node; that ends the
       // hand-off rather than recording a transfer.
       boolean handsOff = transfer.filter(agent -> !agent.equals(nodeName)).isPresent();
@@ -617,6 +700,21 @@ final class ResumeScan {
         node.transferToAgent = null;
         node.failed = true;
       }
+    }
+
+    /**
+     * Returns whether a classic agent that runs inside the node that {@code event} records, such as
+     * a step of a sequence, authored it, so its transfer is that agent's and not the node's.
+     */
+    private boolean handsOffWithinNode(Event event) {
+      String nodeName = event.nodeInfo().flatMap(NodeInfo::name).orElse(null);
+      String author = event.author();
+      return nodeName != null
+          && author != null
+          && !author.equals(nodeName)
+          && rootAgent != null
+          && rootAgent.findAgent(nodeName).isPresent()
+          && rootAgent.findAgent(author).isPresent();
     }
 
     /**
@@ -658,6 +756,7 @@ final class ResumeScan {
       for (String id : raised) {
         // An interrupt raised again waits for a new answer, as in Python.
         node.resolvedResponses.remove(id);
+        node.answeredInTurnIds.remove(id);
         node.interruptIds.add(id);
         if (isDirect) {
           node.directInterruptIds.add(id);
