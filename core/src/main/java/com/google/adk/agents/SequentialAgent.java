@@ -121,9 +121,13 @@ public class SequentialAgent extends BaseAgent {
     }
     return Flowable.fromIterable(subAgents)
         .concatMap(subAgent ->
-            subAgent
-                .runAsync(invocationContext)
-                .compose(completeAfterPersisted(invocationContext)));
+            Flowable.defer(
+                () ->
+                    invocationContext.isCancellationRequested()
+                        ? Flowable.<Event>empty()
+                        : subAgent
+                            .runAsync(invocationContext)
+                            .compose(completeAfterPersisted(invocationContext))));
   }
 
   /**
@@ -138,16 +142,18 @@ public class SequentialAgent extends BaseAgent {
     AtomicBoolean paused = new AtomicBoolean(false);
     return Flowable.fromIterable(subAgents.subList(startIndex, subAgents.size()))
         .concatMap(subAgent ->
-            paused.get()
-                ? Flowable.<Event>empty()
-                : subAgent
-                    .runAsync(invocationContext)
-                    .doOnNext(event -> {
-                      if (WorkflowAgentResumption.hasPendingLongRunningCall(event)) {
-                        paused.set(true);
-                      }
-                    })
-                    .compose(completeAfterPersisted(invocationContext)));
+            Flowable.defer(
+                () ->
+                    paused.get() || invocationContext.isCancellationRequested()
+                        ? Flowable.<Event>empty()
+                        : subAgent
+                            .runAsync(invocationContext)
+                            .doOnNext(event -> {
+                              if (WorkflowAgentResumption.hasPendingLongRunningCall(event)) {
+                                paused.set(true);
+                              }
+                            })
+                            .compose(completeAfterPersisted(invocationContext))));
   }
 
   /**
@@ -178,9 +184,14 @@ public class SequentialAgent extends BaseAgent {
                 // Catches a previous sub-agent that paused without emitting an event.
                 BaseAgent previous = ranLast.get();
                 if (paused.get()
+                    || invocationContext.isCancellationRequested()
                     || (previous != null
                         && invocationContext.hasUnansweredLongRunningCallIn(previous))) {
-                  paused.set(true);
+                  if (paused.get()
+                      || (previous != null
+                          && invocationContext.hasUnansweredLongRunningCallIn(previous))) {
+                    paused.set(true);
+                  }
                   return Flowable.<Event>empty();
                 }
                 ranLast.set(subAgent);
@@ -204,7 +215,9 @@ public class SequentialAgent extends BaseAgent {
               }))
           .concatWith(
               Flowable.defer(() -> {
-                if (paused.get() || invocationContext.hasUnansweredLongRunningCallIn(this)) {
+                if (paused.get()
+                    || invocationContext.isCancellationRequested()
+                    || invocationContext.hasUnansweredLongRunningCallIn(this)) {
                   return Flowable.<Event>empty();
                 }
                 return endOfAgentAndRecord(invocationContext);
@@ -221,7 +234,12 @@ public class SequentialAgent extends BaseAgent {
   @Override
   protected Flowable<Event> runLiveImpl(InvocationContext invocationContext) {
     return Flowable.fromIterable(subAgents())
-        .concatMap(subAgent -> subAgent.runLive(invocationContext));
+        .concatMap(subAgent ->
+            Flowable.defer(
+                () ->
+                    invocationContext.isCancellationRequested()
+                        ? Flowable.empty()
+                        : subAgent.runLive(invocationContext)));
   }
 
   /**

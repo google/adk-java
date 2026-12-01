@@ -25,6 +25,7 @@ import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.adk.agents.BaseAgent;
+import com.google.adk.agents.CancellationTokenSource;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
@@ -43,6 +44,7 @@ import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.observers.TestObserver;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.time.Instant;
 import java.time.InstantSource;
@@ -51,6 +53,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -817,6 +823,239 @@ public final class FunctionsTest {
     assertThat(mergedEvent.id()).isEqualTo("fixed-uuid");
     assertThat(mergedEvent.timestamp()).isEqualTo(0L);
     assertThat(mergedEvent.functionResponses()).hasSize(2);
+  }
+
+  @Test
+  public void handleFunctionCalls_cancelledWhileAsyncToolRunning_disposesToolAndCompletesEmpty()
+      throws Exception {
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    CountDownLatch toolSubscribed = new CountDownLatch(1);
+    CountDownLatch toolDisposed = new CountDownLatch(1);
+    AtomicBoolean afterToolCalled = new AtomicBoolean();
+    BaseTool asyncTool =
+        new BaseTool("async_tool", "async tool") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name(name()).build());
+          }
+
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext toolContext) {
+            return Single.<Map<String, Object>>never()
+                .doOnSubscribe(unused -> toolSubscribed.countDown())
+                .doOnDispose(toolDisposed::countDown);
+          }
+        };
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("unused")))
+            .afterToolCallback(
+                (unusedCtx, unusedTool, unusedArgs, unusedToolCtx, result) -> {
+                  afterToolCalled.set(true);
+                  return io.reactivex.rxjava3.core.Maybe.empty();
+                })
+            .build();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            agent, RunConfig.builder().cancellationToken(cancellation.token()).build());
+
+    TestObserver<Event> observer =
+        Functions.handleFunctionCalls(
+                invocationContext,
+                toolCallsEvent("async_tool"),
+                ImmutableMap.of("async_tool", asyncTool))
+            .test();
+    assertThat(toolSubscribed.await(5, TimeUnit.SECONDS)).isTrue();
+
+    cancellation.cancel();
+
+    assertThat(toolDisposed.await(5, TimeUnit.SECONDS)).isTrue();
+    observer.assertComplete().assertNoErrors().assertNoValues();
+    assertThat(afterToolCalled.get()).isFalse();
+  }
+
+  @Test
+  public void handleFunctionCalls_sequentialCancelledInFirstTool_skipsSecondTool() {
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    AtomicInteger secondToolCalls = new AtomicInteger();
+    BaseTool cancellingFirst =
+        new BaseTool("first_tool", "first") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name(name()).build());
+          }
+
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext toolContext) {
+            cancellation.cancel();
+            return Single.just(ImmutableMap.of("status", "ok"));
+          }
+        };
+    BaseTool secondTool =
+        new BaseTool("second_tool", "second") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name(name()).build());
+          }
+
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext toolContext) {
+            secondToolCalls.incrementAndGet();
+            return Single.just(ImmutableMap.of("status", "second"));
+          }
+        };
+    InvocationContext invocationContext =
+        createInvocationContext(
+            createRootAgent(),
+            RunConfig.builder()
+                .toolExecutionMode(ToolExecutionMode.SEQUENTIAL)
+                .cancellationToken(cancellation.token())
+                .build());
+
+    Functions.handleFunctionCalls(
+            invocationContext,
+            toolCallsEvent("first_tool", "second_tool"),
+            ImmutableMap.of("first_tool", cancellingFirst, "second_tool", secondTool))
+        .test()
+        .assertComplete()
+        .assertNoErrors()
+        .assertNoValues();
+
+    assertThat(secondToolCalls.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void handleFunctionCalls_parallelCancelledWhileRunning_disposesAllTools()
+      throws Exception {
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    CountDownLatch bothSubscribed = new CountDownLatch(2);
+    CountDownLatch bothDisposed = new CountDownLatch(2);
+    BaseTool asyncTool1 =
+        new BaseTool("tool_1", "tool 1") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name(name()).build());
+          }
+
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext toolContext) {
+            return Single.<Map<String, Object>>never()
+                .doOnSubscribe(unused -> bothSubscribed.countDown())
+                .doOnDispose(bothDisposed::countDown);
+          }
+        };
+    BaseTool asyncTool2 =
+        new BaseTool("tool_2", "tool 2") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name(name()).build());
+          }
+
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext toolContext) {
+            return Single.<Map<String, Object>>never()
+                .doOnSubscribe(unused -> bothSubscribed.countDown())
+                .doOnDispose(bothDisposed::countDown);
+          }
+        };
+    InvocationContext invocationContext =
+        createInvocationContext(
+            createRootAgent(),
+            RunConfig.builder()
+                .toolExecutionMode(ToolExecutionMode.PARALLEL_SUBSCRIBE)
+                .cancellationToken(cancellation.token())
+                .build());
+
+    TestObserver<Event> observer =
+        Functions.handleFunctionCalls(
+                invocationContext,
+                toolCallsEvent("tool_1", "tool_2"),
+                ImmutableMap.of("tool_1", asyncTool1, "tool_2", asyncTool2))
+            .test();
+    assertThat(bothSubscribed.await(5, TimeUnit.SECONDS)).isTrue();
+
+    cancellation.cancel();
+
+    assertThat(bothDisposed.await(5, TimeUnit.SECONDS)).isTrue();
+    observer.assertComplete().assertNoErrors().assertNoValues();
+  }
+
+  @Test
+  public void handleFunctionCalls_parallelOneCompletesOneCancelled_preservesCompletedAndDisposes()
+      throws Exception {
+    assertParallelMixedCompletionAndCancellation(ToolExecutionMode.PARALLEL);
+  }
+
+  @Test
+  public void
+      handleFunctionCalls_parallelSubscribeOneCompletesOneCancelled_preservesCompletedAndDisposes()
+          throws Exception {
+    assertParallelMixedCompletionAndCancellation(ToolExecutionMode.PARALLEL_SUBSCRIBE);
+  }
+
+  private static void assertParallelMixedCompletionAndCancellation(ToolExecutionMode mode)
+      throws Exception {
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    CountDownLatch fastCompleted = new CountDownLatch(1);
+    CountDownLatch slowSubscribed = new CountDownLatch(1);
+    CountDownLatch slowDisposed = new CountDownLatch(1);
+    BaseTool fastTool =
+        new BaseTool("fast_tool", "fast") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name(name()).build());
+          }
+
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext toolContext) {
+            return Single.<Map<String, Object>>just(ImmutableMap.of("result", "fast_done"))
+                .doOnSuccess(unused -> fastCompleted.countDown());
+          }
+        };
+    BaseTool slowTool =
+        new BaseTool("slow_tool", "slow") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name(name()).build());
+          }
+
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext toolContext) {
+            return Single.<Map<String, Object>>never()
+                .doOnSubscribe(unused -> slowSubscribed.countDown())
+                .doOnDispose(slowDisposed::countDown);
+          }
+        };
+    InvocationContext invocationContext =
+        createInvocationContext(
+            createRootAgent(),
+            RunConfig.builder()
+                .toolExecutionMode(mode)
+                .cancellationToken(cancellation.token())
+                .build());
+
+    TestObserver<Event> observer =
+        Functions.handleFunctionCalls(
+                invocationContext,
+                toolCallsEvent("fast_tool", "slow_tool"),
+                ImmutableMap.of("fast_tool", fastTool, "slow_tool", slowTool))
+            .test();
+    assertThat(fastCompleted.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(slowSubscribed.await(5, TimeUnit.SECONDS)).isTrue();
+
+    cancellation.cancel();
+
+    assertThat(slowDisposed.await(5, TimeUnit.SECONDS)).isTrue();
+    observer.await(5, TimeUnit.SECONDS);
+    observer.assertComplete().assertNoErrors().assertValueCount(1);
+    assertThat(observer.values().get(0).functionResponses()).hasSize(1);
+    assertThat(observer.values().get(0).functionResponses().get(0).name()).hasValue("fast_tool");
   }
 
   /** A context whose clock is fixed at the epoch and whose ids are all {@code fixed-uuid}. */

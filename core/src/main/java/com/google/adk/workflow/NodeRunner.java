@@ -175,6 +175,9 @@ public final class NodeRunner {
     checkNotNull(context);
     checkNotNull(processEvent);
     return Flowable.defer(() -> {
+      if (context.isCancellationRequested()) {
+        return Flowable.empty();
+      }
       FlowableProcessor<QueuedEvent> queue = UnicastProcessor.<QueuedEvent>create().toSerialized();
       Queue<Exception> unprocessedFailures = new ConcurrentLinkedQueue<>();
       EventSink sink =
@@ -188,12 +191,22 @@ public final class NodeRunner {
           };
       Completable nodeRun =
           runRootNode(node, context, sink)
+              .toMaybe()
+              .takeUntil(context.cancellationToken().onCancellation().toFlowable())
               .doOnSuccess(nodeContext ->
                   nodeContext
                       .requireNodeState()
                       .failure()
                       .ifPresentOrElse(queue::onError, queue::onComplete))
-              .doOnError(queue::onError)
+              .doOnError(
+                  error -> {
+                    if (context.isCancellationRequested()) {
+                      queue.onComplete();
+                    } else {
+                      queue.onError(error);
+                    }
+                  })
+              .doOnComplete(queue::onComplete)
               .ignoreElement()
               .onErrorComplete();
       return queue

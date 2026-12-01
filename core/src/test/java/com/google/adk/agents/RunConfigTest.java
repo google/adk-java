@@ -75,6 +75,20 @@ public final class RunConfigTest {
     assertThat(runConfig.dollarEscapedPlaceholders()).isFalse();
     assertThat(runConfig.groupFunctionResponsesInHistoryOverride()).isEmpty();
     assertThat(runConfig.groupFunctionResponsesInHistory()).isFalse();
+    assertThat(runConfig.cancellationToken().isCancellationRequested()).isFalse();
+  }
+
+  @Test
+  public void cancellationToken_isPropagatedByCopyBuilderAndToBuilder() {
+    CancellationTokenSource source = new CancellationTokenSource();
+    RunConfig runConfig = RunConfig.builder().cancellationToken(source.token()).build();
+
+    RunConfig copy = RunConfig.builder(runConfig).build();
+    RunConfig rebuilt = runConfig.toBuilder().build();
+    source.cancel();
+
+    assertThat(copy.cancellationToken().isCancellationRequested()).isTrue();
+    assertThat(rebuilt.cancellationToken().isCancellationRequested()).isTrue();
   }
 
   @Test

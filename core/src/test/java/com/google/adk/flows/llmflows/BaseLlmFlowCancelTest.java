@@ -24,6 +24,9 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 import com.google.adk.agents.BaseAgent;
+import com.google.adk.agents.Callbacks;
+import com.google.adk.agents.CancellationToken;
+import com.google.adk.agents.CancellationTokenSource;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LiveRequest;
 import com.google.adk.agents.LiveRequestQueue;
@@ -50,6 +53,7 @@ import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.Disposable;
 import io.reactivex.rxjava3.processors.PublishProcessor;
@@ -61,6 +65,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -350,6 +355,296 @@ public final class BaseLlmFlowCancelTest {
     subscriber.assertValueCount(1).assertComplete();
     assertThat(subscriber.values().get(0).actions().escalate()).hasValue(true);
     assertThat(model.cancelled.await(2, SECONDS)).isTrue();
+  }
+
+  @Test
+  public void token_cancelledBeforeSubscription_completesWithoutCallingModel() {
+    NeverEndingModel model = new NeverEndingModel();
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    cancellation.cancel();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            createTestAgentBuilder(model.llm).build(),
+            RunConfig.builder().cancellationToken(cancellation.token()).build());
+
+    createBaseLlmFlow().run(invocationContext).test().assertComplete().assertNoErrors().assertNoValues();
+
+    assertThat(model.subscribed.getCount()).isEqualTo(1);
+  }
+
+  @Test
+  public void token_cancelledDuringStreamedModelOutput_stopsRemainingChunksAndCompletes()
+      throws Exception {
+    PublishProcessor<LlmResponse> responses = PublishProcessor.create();
+    CountDownLatch cancelled = new CountDownLatch(1);
+    TestLlm testLlm = createTestLlm(() -> responses.doOnCancel(cancelled::countDown));
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            createTestAgentBuilder(testLlm).build(),
+            RunConfig.builder()
+                .streamingMode(RunConfig.StreamingMode.SSE)
+                .cancellationToken(cancellation.token())
+                .build());
+
+    TestSubscriber<Event> subscriber = createBaseLlmFlow().run(invocationContext).test();
+    LlmResponse chunk1 =
+        createLlmResponse(Content.fromParts(Part.fromText("partial"))).toBuilder()
+            .partial(true)
+            .build();
+    responses.onNext(chunk1);
+    subscriber.assertValueCount(1).assertNotComplete();
+
+    cancellation.cancel();
+
+    assertThat(cancelled.await(2, SECONDS)).isTrue();
+    subscriber.assertComplete().assertNoErrors().assertValueCount(1);
+    // Late chunk after cancellation must not be emitted.
+    responses.onNext(createLlmResponse(TEXT));
+    subscriber.assertValueCount(1);
+  }
+
+  @Test
+  public void token_cancelledWhileModelErrorsOnDispose_doesNotInvokeOnModelErrorCallback() {
+    AtomicBoolean errorCallbackInvoked = new AtomicBoolean();
+    AtomicBoolean cancelled = new AtomicBoolean();
+    // Polling-only token forces the model's onError to race directly into onErrorResumeNext.
+    CancellationToken pollingToken = cancelled::get;
+    TestLlm testLlm =
+        createTestLlm(
+            () ->
+                Flowable.defer(
+                    () -> {
+                      cancelled.set(true);
+                      return Flowable.error(new IllegalStateException("transport aborted"));
+                    }));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm)
+            .onModelErrorCallback(
+                (ctx, req, err) -> {
+                  errorCallbackInvoked.set(true);
+                  return Maybe.just(createLlmResponse(TEXT));
+                })
+            .build();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            agent, RunConfig.builder().cancellationToken(pollingToken).build());
+
+    createBaseLlmFlow()
+        .run(invocationContext)
+        .test()
+        .assertComplete()
+        .assertNoErrors()
+        .assertNoValues();
+
+    assertThat(errorCallbackInvoked.get()).isFalse();
+  }
+
+  @Test
+  public void token_cancelledDuringAsyncRequestProcessor_disposesProcessorAndSkipsModel()
+      throws Exception {
+    CountDownLatch processorSubscribed = new CountDownLatch(1);
+    CountDownLatch processorDisposed = new CountDownLatch(1);
+    AtomicInteger modelCalls = new AtomicInteger();
+    TestLlm testLlm =
+        createTestLlm(
+            () -> {
+              modelCalls.incrementAndGet();
+              return Flowable.just(createLlmResponse(TEXT));
+            });
+    RequestProcessor hangingProcessor =
+        (ctx, req) ->
+            Single.<RequestProcessor.RequestProcessingResult>never()
+                .doOnSubscribe(unused -> processorSubscribed.countDown())
+                .doOnDispose(processorDisposed::countDown);
+    BaseLlmFlow flow =
+        new BaseLlmFlow(ImmutableList.of(hangingProcessor), ImmutableList.of(), Optional.empty()) {};
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            createTestAgentBuilder(testLlm).build(),
+            RunConfig.builder().cancellationToken(cancellation.token()).build());
+
+    TestSubscriber<Event> subscriber = flow.run(invocationContext).test();
+    assertThat(processorSubscribed.await(5, SECONDS)).isTrue();
+
+    cancellation.cancel();
+
+    assertThat(processorDisposed.await(5, SECONDS)).isTrue();
+    subscriber.assertComplete().assertNoErrors().assertNoValues();
+    assertThat(modelCalls.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void token_cancelledDuringAsyncResponseProcessor_disposesProcessorAndSkipsEmit()
+      throws Exception {
+    CountDownLatch processorSubscribed = new CountDownLatch(1);
+    CountDownLatch processorDisposed = new CountDownLatch(1);
+    TestLlm testLlm = createTestLlm(createLlmResponse(TEXT));
+    ResponseProcessor hangingProcessor =
+        (ctx, resp) ->
+            Single.<ResponseProcessor.ResponseProcessingResult>never()
+                .doOnSubscribe(unused -> processorSubscribed.countDown())
+                .doOnDispose(processorDisposed::countDown);
+    BaseLlmFlow flow =
+        new BaseLlmFlow(ImmutableList.of(), ImmutableList.of(hangingProcessor), Optional.empty()) {};
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            createTestAgentBuilder(testLlm).build(),
+            RunConfig.builder().cancellationToken(cancellation.token()).build());
+
+    TestSubscriber<Event> subscriber = flow.run(invocationContext).test();
+    assertThat(processorSubscribed.await(5, SECONDS)).isTrue();
+
+    cancellation.cancel();
+
+    assertThat(processorDisposed.await(5, SECONDS)).isTrue();
+    subscriber.assertComplete().assertNoErrors().assertNoValues();
+  }
+
+  @Test
+  public void token_cancelledBetweenModelSteps_preservesStepOneAndSkipsStepTwo() {
+    AtomicInteger modelCalls = new AtomicInteger();
+    TestLlm testLlm =
+        createTestLlm(
+            () -> {
+              if (modelCalls.incrementAndGet() == 1) {
+                return Flowable.just(createLlmResponse(FUNCTION_CALL));
+              }
+              return Flowable.just(createLlmResponse(TEXT));
+            });
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    RecordingTool tool = new RecordingTool();
+    Callbacks.AfterToolCallback cancelAfterTool =
+        (unusedCtx, unusedTool, unusedArgs, unusedToolCtx, result) -> {
+          cancellation.cancel();
+          return Maybe.empty();
+        };
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm)
+            .tools(ImmutableList.of(tool))
+            .afterToolCallback(cancelAfterTool)
+            .build();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            agent, RunConfig.builder().cancellationToken(cancellation.token()).build());
+
+    List<Event> events = createBaseLlmFlow().run(invocationContext).toList().blockingGet();
+
+    assertThat(tool.runCount.get()).isEqualTo(1);
+    assertThat(modelCalls.get()).isEqualTo(1);
+    assertThat(events).hasSize(2);
+    assertThat(events.get(0).functionCalls()).hasSize(1);
+    assertThat(events.get(1).functionResponses()).hasSize(1);
+  }
+
+  @Test
+  public void token_cancelledDuringBeforeModelCallback_skipsModelAndAfterModelCallback() {
+    NeverEndingModel model = new NeverEndingModel();
+    AtomicBoolean afterModelCalled = new AtomicBoolean();
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    LlmAgent agent =
+        createTestAgentBuilder(model.llm)
+            .beforeModelCallback(
+                (ctx, req) -> {
+                  cancellation.cancel();
+                  return Maybe.just(createLlmResponse(TEXT));
+                })
+            .afterModelCallback(
+                (ctx, resp) -> {
+                  afterModelCalled.set(true);
+                  return Maybe.empty();
+                })
+            .build();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            agent, RunConfig.builder().cancellationToken(cancellation.token()).build());
+
+    createBaseLlmFlow().run(invocationContext).test().assertComplete().assertNoErrors().assertNoValues();
+
+    assertThat(model.subscribed.getCount()).isEqualTo(1);
+    assertThat(afterModelCalled.get()).isFalse();
+  }
+
+  @Test
+  public void token_cancelledDuringAfterModelCallback_skipsToolExecution() {
+    TestLlm testLlm = createTestLlm(createLlmResponse(FUNCTION_CALL));
+    RecordingTool tool = new RecordingTool();
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm)
+            .tools(ImmutableList.of(tool))
+            .afterModelCallback(
+                (ctx, resp) -> {
+                  cancellation.cancel();
+                  return Maybe.empty();
+                })
+            .build();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            agent, RunConfig.builder().cancellationToken(cancellation.token()).build());
+
+    createBaseLlmFlow().run(invocationContext).test().assertComplete().assertNoErrors().assertNoValues();
+
+    assertThat(tool.runCount.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void token_cancelledBeforeToolExecution_preservesModelEventAndSkipsTool() {
+    TestLlm testLlm = createTestLlm(createLlmResponse(FUNCTION_CALL));
+    RecordingTool tool = new RecordingTool();
+    AtomicBoolean afterToolCalled = new AtomicBoolean();
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm)
+            .tools(ImmutableList.of(tool))
+            .beforeToolCallback(
+                (unusedCtx, unusedTool, unusedArgs, unusedToolCtx) -> {
+                  cancellation.cancel();
+                  return Maybe.empty();
+                })
+            .afterToolCallback(
+                (unusedCtx, unusedTool, unusedArgs, unusedToolCtx, result) -> {
+                  afterToolCalled.set(true);
+                  return Maybe.empty();
+                })
+            .build();
+    InvocationContext invocationContext =
+        createInvocationContext(
+            agent, RunConfig.builder().cancellationToken(cancellation.token()).build());
+
+    List<Event> events = createBaseLlmFlow().run(invocationContext).toList().blockingGet();
+
+    assertThat(events).hasSize(1);
+    assertThat(events.get(0).functionCalls()).hasSize(1);
+    assertThat(tool.runCount.get()).isEqualTo(0);
+    assertThat(afterToolCalled.get()).isFalse();
+  }
+
+  @Test
+  public void token_cancelledDuringRunLive_closesConnectionAndStopsSending() throws Exception {
+    TestLlm testLlm = createTestLlm(Flowable::never);
+    LlmAgent agent = createTestAgentBuilder(testLlm).executor(Runnable::run).build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    CancellationTokenSource cancellation = new CancellationTokenSource();
+
+    TestSubscriber<Event> subscriber =
+        runner
+            .runLive(
+                session,
+                liveRequestQueue,
+                RunConfig.builder().cancellationToken(cancellation.token()).build())
+            .test();
+    cancellation.cancel();
+    assertThat(subscriber.await(5, SECONDS)).isTrue();
+    liveRequestQueue.content(Content.fromParts(Part.fromText("after cancel")));
+
+    subscriber.assertComplete().assertNoErrors();
+    assertThat(testLlm.getLiveRequestHistory())
+        .containsExactly(LiveRequest.builder().close(true).build());
   }
 
   private static BaseLlmFlow createBaseLlmFlow() {
