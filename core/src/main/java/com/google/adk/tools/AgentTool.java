@@ -227,6 +227,12 @@ public class AgentTool extends BaseTool {
           Event lastEvent = optionalLastEvent.get();
           Optional<String> outputText = lastEvent.content().map(Content::text);
 
+          // A run that ends with an error and no text reports the error, as in ADK Python, so the
+          // model sees the failure instead of an empty result.
+          String errorMessage = lastEvent.errorMessage().orElse("");
+          if (outputText.orElse("").isEmpty() && !errorMessage.isEmpty()) {
+            return ImmutableMap.of("result", errorMessage);
+          }
           if (outputText.isEmpty()) {
             return ImmutableMap.of();
           }

@@ -36,6 +36,7 @@ import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.StreamingMode;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
 import com.google.adk.agents.SequentialAgent;
+import com.google.adk.events.Event;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.Plugin;
 import com.google.adk.plugins.PluginManager;
@@ -48,6 +49,7 @@ import com.google.adk.utils.ComponentRegistry;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Content;
+import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -424,6 +426,163 @@ public final class AgentToolTest {
         agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
 
     assertThat(result).isEmpty();
+  }
+
+  @Test
+  public void call_agentEndsWithErrorOnly_returnsErrorMessage() throws Exception {
+    Event failure =
+        Event.builder()
+            .id("failure")
+            .invocationId("invocationId")
+            .author("remote_agent")
+            .errorMessage("Failed to communicate with the remote agent (A2AClientException)")
+            .build();
+    BaseAgent testAgent = createSubAgent("remote_agent", failure);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result)
+        .containsExactly(
+            "result", "Failed to communicate with the remote agent (A2AClientException)");
+  }
+
+  @Test
+  public void call_modelErrorWithoutText_returnsErrorMessage() throws Exception {
+    LlmAgent testAgent =
+        createTestAgentBuilder(
+                createTestLlm(
+                    LlmResponse.builder()
+                        .errorCode(new FinishReason(FinishReason.Known.SAFETY))
+                        .errorMessage("Blocked by safety filters")
+                        .build()))
+            .name("agent_name")
+            .description("agent description")
+            .build();
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "Blocked by safety filters");
+  }
+
+  @Test
+  public void call_thoughtOnlyResponseWithError_returnsErrorMessage() throws Exception {
+    LlmAgent testAgent =
+        createTestAgentBuilder(
+                createTestLlm(
+                    LlmResponse.builder()
+                        .content(
+                            Content.fromParts(
+                                Part.builder().text("Thinking it over.").thought(true).build()))
+                        .errorMessage("Model stopped")
+                        .build()))
+            .name("agent_name")
+            .description("agent description")
+            .build();
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "Model stopped");
+  }
+
+  @Test
+  public void call_textAndErrorOnLastEvent_returnsText() throws Exception {
+    LlmAgent testAgent =
+        createTestAgentBuilder(
+                createTestLlm(
+                    LlmResponse.builder()
+                        .content(Content.fromParts(Part.fromText("Partial answer")))
+                        .errorCode(new FinishReason(FinishReason.Known.MAX_TOKENS))
+                        .errorMessage("Maximum tokens reached")
+                        .build()))
+            .name("agent_name")
+            .description("agent description")
+            .build();
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "Partial answer");
+  }
+
+  @Test
+  public void call_emptyErrorMessageWithoutText_returnsEmptyMap() throws Exception {
+    Event failure =
+        Event.builder()
+            .id("failure")
+            .invocationId("invocationId")
+            .author("remote_agent")
+            .errorMessage("")
+            .build();
+    BaseAgent testAgent = createSubAgent("remote_agent", failure);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).isEmpty();
+  }
+
+  @Test
+  public void call_textAfterEarlierError_withAfterAgentStateEvent_doesNotReturnError()
+      throws Exception {
+    Event failure =
+        Event.builder()
+            .id("failure")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .errorMessage("Transient failure")
+            .build();
+    AfterAgentCallback writesState =
+        callbackContext -> {
+          callbackContext.state().put("done", true);
+          return Maybe.empty();
+        };
+    BaseAgent testAgent =
+        new TestBaseAgent(
+            "agent_name",
+            "agent description",
+            /* beforeAgentCallbacks= */ null,
+            ImmutableList.of(writesState),
+            () -> Flowable.just(failure, createEvent("answer")));
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    // The run's last event is the state-only one, which has neither text nor an error.
+    assertThat(result).isEmpty();
+  }
+
+  @Test
+  public void call_textAfterEarlierError_returnsText() throws Exception {
+    Event failure =
+        Event.builder()
+            .id("failure")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .errorMessage("Transient failure")
+            .build();
+    BaseAgent testAgent = createSubAgent("agent_name", failure, createEvent("answer"));
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "content for event answer");
   }
 
   @Test
