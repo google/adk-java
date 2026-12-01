@@ -25,6 +25,7 @@ import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
@@ -51,6 +52,9 @@ import com.google.genai.types.Content;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.core.Maybe;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
@@ -696,6 +700,323 @@ public final class RootAgentNodeTest {
     // The outer sequence takes the answer, so the step after mid runs.
     assertThat(lastText(second)).isEqualTo("StepX done.");
     assertThat(stepXModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void taskRoot_worksInAScopeNamedByItsNodePath() {
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(TestLlm.create(createTextLlmResponse("Which one?")))
+            .mode(AgentMode.TASK)
+            .build();
+
+    ImmutableList<Event> events = new WorkflowSession(planner).turn(userText("go"));
+
+    assertThat(scopesOf(events, "planner")).containsExactly("planner@1");
+  }
+
+  @Test
+  public void replyToATaskRoot_continuesTheTaskInItsScopeUntilItFinishes() {
+    TestLlm model = TestLlm.create(createTextLlmResponse("Which one?"), finishTask("f1", "done"));
+    LlmAgent planner = LlmAgent.builder().name("planner").model(model).mode(AgentMode.TASK).build();
+    WorkflowSession session = new WorkflowSession(planner);
+    session.advance(userText("go"));
+
+    ImmutableList<Event> second = session.turn(userText("the second one"));
+
+    assertThat(second.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "done"));
+    Event reply =
+        session.storedEvents().stream()
+            .filter(event -> event.content().map(Content::text).orElse("").equals("the second one"))
+            .collect(onlyElement());
+    assertThat(reply.isolationScope()).hasValue("planner@1");
+    assertThat(texts(model.getLastRequest().contents()))
+        .containsExactly("go", "Which one?", "the second one")
+        .inOrder();
+  }
+
+  @Test
+  public void taskRootThatHandsOff_runsTheTargetOnce() {
+    TestLlm helperModel = TestLlm.create(createTextLlmResponse("Helper here."));
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(TestLlm.create(transferTo("helper")))
+            .mode(AgentMode.TASK)
+            .subAgents(LlmAgent.builder().name("helper").model(helperModel).build())
+            .build();
+
+    ImmutableList<Event> events = new WorkflowSession(planner).turn(go());
+
+    assertThat(helperModel.getRequests()).hasSize(1);
+    assertThat(
+            events.stream()
+                .filter(event -> event.author().equals("helper"))
+                .map(Event::stringifyContent)
+                .filter(text -> !text.isEmpty()))
+        .containsExactly("Helper here.");
+  }
+
+  @Test
+  public void followUpAfterATaskRootHandsOff_reachesTheTargetWithItsHistory() {
+    TestLlm helperModel =
+        TestLlm.create(createTextLlmResponse("Helper here."), createTextLlmResponse("Again."));
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(TestLlm.create(transferTo("helper")))
+            .mode(AgentMode.TASK)
+            .subAgents(LlmAgent.builder().name("helper").model(helperModel).build())
+            .build();
+    WorkflowSession session = new WorkflowSession(planner);
+    session.advance(userText("first question"));
+
+    session.advance(userText("second question"));
+
+    assertThat(texts(helperModel.getLastRequest().contents()))
+        .containsAtLeast("first question", "Helper here.", "second question")
+        .inOrder();
+  }
+
+  @Test
+  public void helperOfATaskRootThatAsks_answersTheReplyInTheTasksScope() {
+    TestLlm helperModel =
+        TestLlm.create(createTextLlmResponse("Which city?"), createTextLlmResponse("Got Paris."));
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(TestLlm.create(transferTo("helper")))
+            .mode(AgentMode.TASK)
+            .subAgents(LlmAgent.builder().name("helper").model(helperModel).build())
+            .build();
+    WorkflowSession session = new WorkflowSession(planner);
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userText("Paris"));
+
+    // The helper ran in the task's scope, so it takes the reply there and sees its own question.
+    Event answer =
+        reply.stream()
+            .filter(event -> event.author().equals("helper") && !event.stringifyContent().isEmpty())
+            .collect(onlyElement());
+    assertThat(answer.stringifyContent()).isEqualTo("Got Paris.");
+    assertThat(answer.isolationScope()).hasValue("planner@1");
+    assertThat(helperModel.getLastRequest().contents())
+        .containsAtLeast(
+            Content.builder()
+                .role("model")
+                .parts(Part.builder().text("Which city?").build())
+                .build(),
+            userText("Paris"))
+        .inOrder();
+  }
+
+  @Test
+  public void taskRootWhoseTaskAsksTheUser_resumesThroughTheRootOnTheReply() {
+    TestLlm workerModel =
+        TestLlm.create(createTextLlmResponse("Which city?"), finishTask("f1", "Paris booked"));
+    TestLlm rootModel =
+        TestLlm.create(delegate("t1", "worker", "book a trip"), finishTask("f2", "trip done"));
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(rootModel)
+            .mode(AgentMode.TASK)
+            .subAgents(task("worker", workerModel))
+            .build();
+    WorkflowSession session = new WorkflowSession(planner);
+    session.advance(userText("plan my trip"));
+
+    ImmutableList<Event> reply = session.turn(userText("Paris"));
+
+    assertThat(responseNames(reply)).contains("worker");
+    assertThat(reply.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "trip done"));
+    assertThat(rootModel.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void resumableTaskRoot_replyByInvocationId_finishesTheTask() {
+    TestLlm model = TestLlm.create(createTextLlmResponse("Which city?"), finishTask("f1", "Paris"));
+    LlmAgent planner = LlmAgent.builder().name("planner").model(model).mode(AgentMode.TASK).build();
+    WorkflowSession session = new WorkflowSession(planner);
+    String invocationId = session.turn(userText("plan my trip")).get(0).invocationId();
+
+    ImmutableList<Event> reply = session.resume(invocationId, userText("Paris"));
+
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(model.getLastRequest().contents()).contains(userText("Paris"));
+    assertThat(reply.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "Paris"));
+  }
+
+  @Test
+  public void taskRootThatAsksAfterItsSubTaskFinished_resumesByInvocationId() {
+    TestLlm rootModel =
+        TestLlm.create(
+            delegate("t1", "worker", "book"),
+            createTextLlmResponse("Which city?"),
+            finishTask("f2", "Paris"));
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(rootModel)
+            .mode(AgentMode.TASK)
+            .subAgents(task("worker", TestLlm.create(finishTask("f1", "booked"))))
+            .build();
+    WorkflowSession session = new WorkflowSession(planner);
+    String invocationId = session.turn(userText("plan my trip")).get(0).invocationId();
+
+    ImmutableList<Event> reply = session.resume(invocationId, userText("Paris"));
+
+    // The worker's finish_task ended the worker's task, not the root's.
+    assertThat(rootModel.getRequests()).hasSize(3);
+    assertThat(rootModel.getLastRequest().contents()).contains(userText("Paris"));
+    assertThat(reply.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "Paris"));
+  }
+
+  @Test
+  public void answerToATaskRootsCallAfterARetriedError_continuesTheTask() {
+    AtomicInteger calls = new AtomicInteger();
+    TestLlm model =
+        new TestLlm(() ->
+            switch (calls.getAndIncrement()) {
+              case 0 -> Flowable.error(new IllegalStateException("model down"));
+              case 1 ->
+                  Flowable.just(
+                      createFunctionCallLlmResponse(
+                          "call-1", "pendingTool", ImmutableMap.of("message", "approve?")));
+              default -> Flowable.just(finishTask("f1", "Approved."));
+            });
+    LlmAgent planner =
+        new LlmAgent(
+            LlmAgent.builder()
+                .name("planner")
+                .model(model)
+                .mode(AgentMode.TASK)
+                .tools(pendingFunctionTool())) {
+          @Override
+          public NodeConfig config() {
+            return NodeConfig.builder()
+                .retryConfig(
+                    RetryConfig.builder().maxAttempts(2).initialDelay(Duration.ZERO).build())
+                .build();
+          }
+        };
+    WorkflowSession session = new WorkflowSession(planner);
+    session.advance(userText("plan my trip"));
+
+    ImmutableList<Event> second =
+        session.turn(answer("call-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The retry went on after the error, so the error did not end the task.
+    assertThat(model.getRequests()).hasSize(3);
+    assertThat(second.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "Approved."));
+  }
+
+  @Test
+  public void resumingATaskRootThatFailed_doesNotRunItAgain() {
+    TestLlm model = new TestLlm(() -> Flowable.error(new IllegalStateException("model down")));
+    LlmAgent planner = LlmAgent.builder().name("planner").model(model).mode(AgentMode.TASK).build();
+    WorkflowSession session = new WorkflowSession(planner);
+    String invocationId =
+        session.failingTurn(userText("plan my trip")).events().get(0).invocationId();
+
+    ImmutableList<Event> resumed = session.resume(invocationId);
+
+    assertThat(resumed).isEmpty();
+    assertThat(model.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void resumingAFinishedTaskRoot_doesNotRunItAgain() {
+    TestLlm model = TestLlm.create(finishTask("f1", "done"));
+    LlmAgent planner = LlmAgent.builder().name("planner").model(model).mode(AgentMode.TASK).build();
+    WorkflowSession session = new WorkflowSession(planner);
+    String invocationId = session.turn(userText("plan my trip")).get(0).invocationId();
+
+    ImmutableList<Event> resumed = session.resume(invocationId);
+
+    assertThat(resumed).isEmpty();
+    assertThat(model.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void replyToATaskRootByInvocationIdAfterAnotherInvocation_finishesTheTask() {
+    TestLlm model =
+        TestLlm.create(
+            createTextLlmResponse("Which city?"),
+            createTextLlmResponse("Still need a city."),
+            finishTask("f1", "Paris"));
+    LlmAgent planner = LlmAgent.builder().name("planner").model(model).mode(AgentMode.TASK).build();
+    WorkflowSession session = new WorkflowSession(planner);
+    String invocationId = session.turn(userText("plan my trip")).get(0).invocationId();
+    session.advance(userText("hmm"));
+
+    ImmutableList<Event> reply = session.resume(invocationId, userText("Paris"));
+
+    assertThat(model.getLastRequest().contents()).contains(userText("Paris"));
+    assertThat(reply.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "Paris"));
+  }
+
+  @Test
+  public void replyToATaskRoot_keepsTheReplyAsTheUserContent() {
+    List<String> seen = new ArrayList<>();
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(TestLlm.create(createTextLlmResponse("Which city?"), finishTask("f1", "Paris")))
+            .mode(AgentMode.TASK)
+            .beforeAgentCallback(callbackContext -> {
+              callbackContext.userContent().map(Content::text).ifPresent(seen::add);
+              return Maybe.empty();
+            })
+            .build();
+    WorkflowSession session = new WorkflowSession(planner);
+    session.advance(userText("plan my trip"));
+
+    session.advance(userText("Paris"));
+
+    assertThat(seen).containsExactly("plan my trip", "Paris").inOrder();
+  }
+
+  @Test
+  public void handoffBackToATaskRoot_keepsTheTasksScope() {
+    TestLlm rootModel =
+        TestLlm.create(
+            transferTo("helper"),
+            createTextLlmResponse("Back."),
+            finishTask("f1", "ok"),
+            createTextLlmResponse("A new task."));
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .model(TestLlm.create(createTextLlmResponse("Helper here."), transferTo("planner")))
+            .build();
+    LlmAgent planner =
+        LlmAgent.builder()
+            .name("planner")
+            .model(rootModel)
+            .mode(AgentMode.TASK)
+            .subAgents(helper)
+            .build();
+    WorkflowSession session = new WorkflowSession(planner);
+    session.advance(userText("go"));
+
+    ImmutableList<Event> second = session.turn(userText("take me back"));
+    session.advance(userText("finish"));
+    ImmutableList<Event> afterFinish = session.turn(userText("anything else?"));
+
+    assertThat(scopesOf(second, "planner")).containsExactly("planner@1");
+    // The returned run's finish_task ends the task, so the next message starts a new one.
+    assertThat(afterFinish.stream().map(Event::invocationId).distinct())
+        .doesNotContain(second.get(0).invocationId());
+    assertThat(lastText(afterFinish)).isEqualTo("A new task.");
   }
 
   @Test

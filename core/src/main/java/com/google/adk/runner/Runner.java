@@ -1295,8 +1295,8 @@ public class Runner {
                           session, initialContext.invocationId(), resumeAgent, rootOnNodePath))
                   .build();
 
-      // No-op guard: a finished invocation is not re-run; a root on the node path decides itself.
-      if (!rootOnNodePath && context.endOfAgents().getOrDefault(context.agent().name(), false)) {
+      // No-op guard: a finished invocation is not re-run; a node-path task is done when it ends.
+      if (isFinished(session, context)) {
         return Flowable.<Event>empty();
       }
 
@@ -1951,6 +1951,48 @@ public class Runner {
   @SuppressWarnings("deprecation") // The shim it reads is deprecated by design.
   private boolean isLegacyResumability() {
     return resumabilityConfig != null && resumabilityConfig.isPlainTextContinuationAutoResume();
+  }
+
+  /** Returns whether {@code agent} is a task agent under a root agent that runs as a node. */
+  private boolean isTaskOnNodePath(BaseAgent agent) {
+    return rootOnNodePath && agent instanceof LlmAgent llmAgent && llmAgent.hasMode(AgentMode.TASK);
+  }
+
+  /**
+   * Returns whether {@code context}'s invocation is done: a task on the node path once it ends, any
+   * other root on the node path never, as it rebuilds its progress, and other agents once they end.
+   */
+  private boolean isFinished(Session session, InvocationContext context) {
+    if (isTaskOnNodePath(context.agent())) {
+      return taskFinishedOrFailed(session, context.invocationId(), context.agent());
+    }
+    return !rootOnNodePath && context.endOfAgents().getOrDefault(context.agent().name(), false);
+  }
+
+  /**
+   * Returns whether {@code agent}'s task in {@code invocationId} finished with a successful {@code
+   * finish_task} or failed with an execution error that no later content of its run follows, as in
+   * {@link #pausedTaskEvent}.
+   */
+  private static boolean taskFinishedOrFailed(
+      Session session, String invocationId, BaseAgent agent) {
+    // Without a finish_task, the task failed only if its latest content is an execution error.
+    boolean endedWithError = false;
+    for (Event event : session.immutableEvents()) {
+      if (!agent.name().equals(event.author()) || !invocationId.equals(event.invocationId())) {
+        continue;
+      }
+      if (LlmAgent.finishesTask(event)) {
+        return true;
+      }
+      if (LlmAgent.endsTaskWithError(event)) {
+        endedWithError = true;
+      } else if (event.content().isPresent() && !event.partial().orElse(false)) {
+        // The run went on after the error, as after a retry.
+        endedWithError = false;
+      }
+    }
+    return endedWithError;
   }
 
   /**

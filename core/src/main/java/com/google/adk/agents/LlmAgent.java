@@ -1863,8 +1863,8 @@ public class LlmAgent extends BaseAgent {
 
   /**
    * Returns whether a task's own run wrote {@code event}: its node path ends at its author, and it
-   * is the run whose scope the event carries, where a task node's scope is its node path and a
-   * delegated task's is its run ID.
+   * is a run whose scope the event carries, where a task node's scope is its node path, kept by a
+   * later run it was handed back to, and a delegated task's is its run ID.
    */
   private static boolean authoredByTaskRun(Event event) {
     Optional<NodeInfo> nodeInfo = event.nodeInfo();
@@ -1872,9 +1872,17 @@ public class LlmAgent extends BaseAgent {
       return false;
     }
     Optional<String> scope = event.isolationScope();
-    return scope.isEmpty()
-        || nodeInfo.get().path().equals(scope.get())
-        || nodeInfo.get().runId().equals(scope);
+    if (scope.isEmpty() || nodeInfo.get().runId().equals(scope)) {
+      return true;
+    }
+    String path = nodeInfo.get().path();
+    return path.equals(scope.get()) || withoutRunId(path).equals(withoutRunId(scope.get()));
+  }
+
+  /** Returns {@code nodePath} without the run ID of its last segment. */
+  private static String withoutRunId(String nodePath) {
+    int at = nodePath.lastIndexOf('@');
+    return at > nodePath.lastIndexOf('/') ? nodePath.substring(0, at) : nodePath;
   }
 
   /**

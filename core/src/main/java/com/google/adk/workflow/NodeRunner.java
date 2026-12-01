@@ -550,13 +550,15 @@ public final class NodeRunner {
                 Context parent = target.parent();
                 Single<Context> hop;
                 if (parent == null) {
+                  // A top hop keeps the handing-off agent's scope, such as a task root's.
+                  String scope = latestHop.get().requireNodeState().isolationScope().orElse(null);
                   hop =
                       runTopLevelHop(
                           target.agent(),
                           context,
                           sink,
                           first.requireNodeState(),
-                          RunNodeConfig.builder().build(),
+                          RunNodeConfig.builder().overrideIsolationScope(scope).build(),
                           topLevelParentPath(target.agent(), latestHop.get()),
                           /* firstRunId= */ "1",
                           /* enclosingScope= */ null);
@@ -777,7 +779,7 @@ public final class NodeRunner {
   Single<Context> run(@Nullable Object nodeInput) {
     return Single.defer(() -> {
       if (parent != null) {
-        return runAttempts(nodeInput, resumeInputs, openInterrupts);
+        return runAttempts(nodeInput, resumeInputs, openInterrupts, overrideIsolationScope);
       }
       // A root scans its own progress and resumes like a dynamic child.
       String path = segment(node.name(), runId);
@@ -791,8 +793,14 @@ public final class NodeRunner {
               topLevelPeer != null && topLevelPeer.runCanceledMidRun(path),
               topLevelPeer != null && topLevelPeer.runFailedThisTurn(path),
               invocationContext);
+      // Without a scope of its own, a resumed root keeps the scope it ran in, as a child does.
+      String scope =
+          overrideIsolationScope == null && recovered != null
+              ? recovered.isolationScope
+              : overrideIsolationScope;
       if (!interception.shouldRun()) {
-        Context context = newContext(interception.resumeInputs(), /* previousAttempt= */ null);
+        Context context =
+            newContext(interception.resumeInputs(), /* previousAttempt= */ null, scope);
         interception.replayOn(context);
         // A hop at the top does not resend what an earlier turn's events carried.
         if (topLevelPeer != null && recovered != null) {
@@ -806,14 +814,15 @@ public final class NodeRunner {
         }
         return new Activation(context).flushPending().toSingleDefault(context);
       }
-      return runAttempts(nodeInput, interception.resumeInputs(), interception.interrupts());
+      return runAttempts(nodeInput, interception.resumeInputs(), interception.interrupts(), scope);
     });
   }
 
   private Single<Context> runAttempts(
       @Nullable Object nodeInput,
       Map<String, @Nullable Object> resumeInputs,
-      ImmutableSet<String> openInterrupts) {
+      ImmutableSet<String> openInterrupts,
+      @Nullable String isolationScope) {
     RetryConfig policy = node.config().retryConfig().orElse(null);
     int maxAttempts = policy == null ? 1 : Math.max(1, policy.maxAttempts());
     AtomicReference<@Nullable NodeExecutionState> previousAttempt = new AtomicReference<>();
@@ -826,7 +835,8 @@ public final class NodeRunner {
                 .andThen(
                     Single.defer(
                             () -> {
-                              Context context = newContext(resumeInputs, previousAttempt.get());
+                              Context context =
+                                  newContext(resumeInputs, previousAttempt.get(), isolationScope);
                               previousAttempt.set(context.requireNodeState());
                               Activation activation = new Activation(context);
                               Completable run = activation.run(nodeInput);
@@ -881,7 +891,9 @@ public final class NodeRunner {
   }
 
   private Context newContext(
-      Map<String, @Nullable Object> resumeInputs, @Nullable NodeExecutionState previousAttempt) {
+      Map<String, @Nullable Object> resumeInputs,
+      @Nullable NodeExecutionState previousAttempt,
+      @Nullable String isolationScope) {
     return new Context(
         childInvocationContext(),
         NodeExecutionState.builder()
@@ -890,7 +902,7 @@ public final class NodeRunner {
             .parent(parent)
             .runId(runId)
             .useAsOutput(useAsOutput)
-            .isolationScope(overrideIsolationScope)
+            .isolationScope(isolationScope)
             .resumeInputs(resumeInputs)
             .previousAttempt(previousAttempt)
             .topLevelPeer(topLevelPeer)
