@@ -27,11 +27,13 @@ import static com.google.adk.workflow.WorkflowResumeTesting.newEvent;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils;
 import com.google.adk.workflow.ResumeScan.Interception;
@@ -50,6 +52,7 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -560,6 +563,95 @@ public final class ResumeScanTest {
 
     assertThat(answeredInterception.shouldRun()).isTrue();
     assertThat(unaskedInterception.shouldRun()).isTrue();
+  }
+
+  @Test
+  public void intercept_finishedAgentThatWaitsForOutput_rerunsOnlyForAReplyMeantForIt() {
+    LlmAgent agent =
+        LlmAgent.builder().name("task").model(TestLlm.create("ok")).mode(AgentMode.TASK).build();
+    Event turn = nodeEvent("wf@1/task@1").isolationScope("wf@1/task@1").build();
+    Event taskQuestion = nodeEvent("wf@1/task@1/worker@t1").isolationScope("t1").build();
+    RecoveredNode finished = ResumeScan.scan(ImmutableList.of(turn), "wf@1", "inv").get("task@1");
+    RecoveredNode replied =
+        ResumeScan.scan(ImmutableList.of(turn, replyEvent("wf@1/task@1")), "wf@1", "inv")
+            .get("task@1");
+    RecoveredNode taskReplied =
+        ResumeScan.scan(ImmutableList.of(turn, taskQuestion, replyEvent("t1")), "wf@1", "inv")
+            .get("task@1");
+
+    Interception withoutReply =
+        ResumeScan.intercept(
+            agent,
+            finished,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+    Interception afterReply =
+        ResumeScan.intercept(
+            agent,
+            replied,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+    Interception afterTaskReply =
+        ResumeScan.intercept(
+            agent,
+            taskReplied,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // Unlike Python, a finished turn does not run again until the user writes.
+    assertThat(withoutReply.shouldRun()).isFalse();
+    assertThat(afterReply.shouldRun()).isTrue();
+    assertThat(afterTaskReply.shouldRun()).isTrue();
+  }
+
+  @Test
+  public void scan_replyInTheScopeOfANodeAndItsHelper_marksTheNodeRepliedTo() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/t@1").isolationScope("wf@1/t@1").content(modelText("?")).build(),
+            nodeEvent("wf@1/t@1/helper@h1")
+                .isolationScope("wf@1/t@1")
+                .content(modelText("hint"))
+                .build(),
+            replyEvent("wf@1/t@1"));
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("t@1");
+
+    assertThat(recovered.repliedTo).isTrue();
+    assertThat(recovered.finishedAfterResume).isFalse();
+  }
+
+  @Test
+  public void scan_userEventWithoutContent_isNoReply() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/chat@1").isolationScope("wf@1/chat@1").build(),
+            Event.builder()
+                .id(Event.generateEventId())
+                .author("user")
+                .invocationId("inv")
+                .isolationScope("wf@1/chat@1")
+                .actions(EventActions.builder().stateDelta(new ConcurrentHashMap<>()).build())
+                .build());
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+
+    assertThat(recovered.repliedTo).isFalse();
+    assertThat(recovered.finishedAfterResume).isTrue();
+  }
+
+  @Test
+  public void scan_answerToARecordedCall_isNoReply() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/n@1", "ask_1"), answerEvent("ask_1", ImmutableMap.of("v", 1)));
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("n@1");
+
+    assertThat(recovered.repliedTo).isFalse();
   }
 
   @Test
