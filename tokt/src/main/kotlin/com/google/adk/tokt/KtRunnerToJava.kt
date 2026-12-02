@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.tokt
 
 import com.google.adk.agents.LiveRequestQueue
@@ -25,7 +23,6 @@ import com.google.adk.artifacts.BaseArtifactService as JavaArtifactService
 import com.google.adk.artifacts.InMemoryArtifactService as JavaInMemoryArtifactService
 import com.google.adk.events.Event as JavaEvent
 import com.google.adk.kt.agents.LiveRequestQueue as KtLiveRequestQueue
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.runners.Runner as KtRunner

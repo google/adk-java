@@ -21,7 +21,6 @@ import com.google.adk.kt.agents.LiveRunConfig as KtLiveRunConfig
 import com.google.adk.kt.agents.RunConfig as KtRunConfig
 import com.google.adk.kt.agents.StreamingMode as KtStreamingMode
 import com.google.adk.kt.agents.ToolExecutionMode as KtToolExecutionMode
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.types.AudioTranscriptionConfig as KtAudioTranscriptionConfig
 import com.google.adk.kt.types.Modality as KtModality
 import com.google.genai.types.Modality as GenaiModality
@@ -107,7 +106,6 @@ internal object RunConfigCodec {
    * honor, as [fromJava] does, but ignores `saveInputBlobsAsArtifacts`, which ADK Java's own live
    * run never reads.
    */
-  @OptIn(ExperimentalLiveApi::class)
   fun fromJavaLive(config: JavaRunConfig): KtRunConfig {
     val output = config.outputAudioTranscription()
     val input = config.inputAudioTranscription()

@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.tokt
 
 import com.google.adk.agents.BaseAgent as JavaBaseAgent
@@ -41,8 +39,6 @@ import com.google.adk.kt.agents.RunConfig as KtRunConfig
 import com.google.adk.kt.agents.StreamingMode as KtStreamingMode
 import com.google.adk.kt.agents.ToolExecutionMode as KtToolExecutionMode
 import com.google.adk.kt.agents.TypedData
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App as KtApp
 import com.google.adk.kt.callbacks.AfterModelCallback as KtAfterModelCallback
@@ -636,7 +632,6 @@ class KtRunnerInteropTest {
   }
 
   /** A workflow node that emits [output] as its output and counts its runs. */
-  @OptIn(ExperimentalWorkflowApi::class)
   private class EmittingKtNode(override val name: String, private val output: Any) : KtNode {
     var runs = 0
       private set
@@ -648,7 +643,6 @@ class KtRunnerInteropTest {
   }
 
   /** A workflow node that asks the user for input, which pauses the workflow. */
-  @OptIn(ExperimentalWorkflowApi::class)
   private class AskingKtNode(override val name: String, private val interruptId: String) : KtNode {
     override fun runNode(context: KtContext, nodeInput: Any?): Flow<Any?> = flow {
       emit(KtRequestInput(interruptId = interruptId, message = "Approve?"))
@@ -656,7 +650,6 @@ class KtRunnerInteropTest {
   }
 
   /** A workflow node that selects [route] and emits no output. */
-  @OptIn(ExperimentalWorkflowApi::class)
   private class RoutingKtNode(override val name: String, private val route: KtRoute) : KtNode {
     override fun runNode(context: KtContext, nodeInput: Any?): Flow<Any?> = flow {
       context.routes = listOf(route)
@@ -1178,7 +1171,6 @@ class KtRunnerInteropTest {
     }
 
   @Test
-  @OptIn(ExperimentalWorkflowApi::class)
   fun ktRunner_workflowThroughAnAdaptedJavaSessionService_reloadsNodeInfoOutputAndRoute() =
     runBlocking {
       // A resumed workflow reads these fields back, so the Java store must keep each one.
@@ -1219,7 +1211,6 @@ class KtRunnerInteropTest {
     }
 
   @Test
-  @OptIn(ExperimentalWorkflowApi::class)
   fun ktRunner_workflowResumedThroughAnAdaptedJavaSessionService_replaysFinishedNodes() =
     runBlocking {
       // The answering turn reloads the session from the Java store, so prep must replay from it.
@@ -1262,7 +1253,7 @@ class KtRunnerInteropTest {
     }
 
   @Test
-  @OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+  @OptIn(FrameworkInternalApi::class)
   fun asJavaRunner_workflowOutputs_reachJavaCodeAsJavaTypes() {
     // Java callers and Java session services read these events, so outputs must use Java types.
     val sessions = JavaInMemorySessionService()
@@ -1326,7 +1317,6 @@ class KtRunnerInteropTest {
    * Runs a workflow whose agent node calls [tool] once, with [plugin] installed, and returns which
    * of the nodes behind the routes "yes" and "no" ran.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   private suspend fun routedNodesAfter(
     tool: KtBaseTool,
     plugin: JavaBasePlugin? = null,

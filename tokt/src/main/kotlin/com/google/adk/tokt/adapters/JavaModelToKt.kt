@@ -16,7 +16,6 @@
 
 package com.google.adk.tokt.adapters
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmCapabilities
 import com.google.adk.kt.models.LlmRequest
@@ -74,7 +73,6 @@ internal class JavaModelToKt(
       .flowOn(dispatcher)
 
   // A Java connect may block: run it on dispatcher, and close what it opens if the caller gave up.
-  @OptIn(ExperimentalLiveApi::class)
   override suspend fun connect(request: LlmRequest): LiveConnection {
     if (
       request.liveConnectConfig.realtimeInputConfig?.automaticActivityDetection?.disabled == true
