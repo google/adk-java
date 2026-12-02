@@ -94,7 +94,12 @@ public class Gemini extends BaseLlm {
   // Every client ADK builds starts here, so each sends ADK's tracking tag.
   private static Client.Builder adkClientBuilder(@Nullable ExecutorService executorService) {
     return Client.builder()
-        .httpOptions(HttpOptions.builder().headers(TrackingHeaders.GENAI_SDK_HEADERS).build())
+        .httpOptions(
+            HttpOptions.builder()
+                .headers(
+                    TrackingHeaders.genAiSdkHeaders(
+                        TrackingHeaders.adkGenAiClientTargetsGoogleApis(System::getenv)))
+                .build())
         .clientOptions(
             ClientOptions.builder().customHttpClient(prepareHttpClient(executorService)).build());
   }
@@ -123,9 +128,11 @@ public class Gemini extends BaseLlm {
 
   /**
    * Constructs a new Gemini instance. Each generate request sent through {@code apiClient} carries
-   * ADK's tracking tag, which the genai SDK appends to the client's tracking headers. If the
-   * client's own headers already carry an ADK tag, requests send two because the SDK does not
-   * expose a client's headers.
+   * ADK's tracking tag, which the genai SDK appends to the client's tracking headers. On Agent
+   * Engine, Cloud Run or Kubernetes the tag names that runtime unless a base URL ADK can see, in
+   * the request config or the environment, points outside Google APIs; the client's own base URL is
+   * not visible. If the client's own headers already carry an ADK tag, requests send two because
+   * the SDK does not expose a client's headers.
    *
    * @param modelName The name of the Gemini model to use (e.g., "gemini-2.0-flash").
    * @param apiClient The genai {@link com.google.genai.Client} instance for making API calls.
@@ -312,7 +319,7 @@ public class Gemini extends BaseLlm {
         llmRequest.tools().size());
 
     if (!clientSendsTrackingHeaders) {
-      config = withTrackingHeaders(config);
+      config = withTrackingHeaders(config, apiClient.vertexAI());
     }
     if (stream) {
       logger.debug("Sending streaming generateContent request to model {}", effectiveModelName);
@@ -335,9 +342,10 @@ public class Gemini extends BaseLlm {
 
   /**
    * Returns {@code config} with ADK's tracking tag merged into its request headers, which the genai
-   * SDK appends to the client's own.
+   * SDK appends to the client's own. The tag carries the runtime only toward a Google API.
    */
-  private static GenerateContentConfig withTrackingHeaders(@Nullable GenerateContentConfig config) {
+  private static GenerateContentConfig withTrackingHeaders(
+      @Nullable GenerateContentConfig config, boolean vertexAi) {
     GenerateContentConfig base = config != null ? config : GenerateContentConfig.builder().build();
     HttpOptions httpOptions = base.httpOptions().orElseGet(() -> HttpOptions.builder().build());
     return base.toBuilder()
@@ -345,7 +353,9 @@ public class Gemini extends BaseLlm {
             httpOptions.toBuilder()
                 .headers(
                     TrackingHeaders.mergeIntoGenAiSdkHeaders(
-                        httpOptions.headers().orElse(ImmutableMap.of())))
+                        httpOptions.headers().orElse(ImmutableMap.of()),
+                        TrackingHeaders.genAiTargetsGoogleApis(
+                            httpOptions.baseUrl().orElse(null), vertexAi, System::getenv)))
                 .build())
         .build();
   }

@@ -21,6 +21,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.joining;
 
 import com.anthropic.client.AnthropicClient;
+import com.anthropic.core.ClientOptions;
 import com.anthropic.core.JsonValue;
 import com.anthropic.core.Properties;
 import com.anthropic.core.http.Headers;
@@ -166,7 +167,8 @@ public class Claude extends BaseLlm {
 
   /**
    * Constructs a new Claude instance. Requests sent through {@code anthropicClient} carry ADK's
-   * usage-tracking headers, added to the ones the client already sends.
+   * usage-tracking headers, added to the ones the client already sends; on Agent Engine, Cloud Run
+   * or Kubernetes they name that runtime only when the client targets a Google API.
    *
    * @param modelName The name of the Claude model to use (e.g., "claude-3-opus-20240229").
    * @param anthropicClient The Anthropic API client instance.
@@ -281,30 +283,35 @@ public class Claude extends BaseLlm {
 
   /**
    * Returns a copy of {@code client} that shares its connections and sends ADK's tracking headers,
-   * extending any the client already sets. A null client, or a test double that returns no copy, is
-   * returned unchanged.
+   * extending any the client already sets, with the runtime tag only toward a Google API. The
+   * target is the base URL the client's backend reports, so a backend that rewrites the host when
+   * it prepares a request is judged by the reported URL. A null client, or a test double that
+   * returns no copy, is returned unchanged.
    */
   private static @Nullable AnthropicClient withTrackingHeaders(@Nullable AnthropicClient client) {
     if (client == null) {
       return null;
     }
     AnthropicClient tracked =
-        client.withOptions(
-            options -> {
-              Headers configured = options.build().headers();
-              Map<String, String> current = new HashMap<>();
-              // Start from the SDK's default User-Agent, which it adds only when none is set.
-              current.put(
-                  "user-agent",
-                  client.getClass().getSimpleName() + "/Java " + Properties.getPackageVersion());
-              for (String name : TrackingHeaders.HEADERS.keySet()) {
-                List<String> values = configured.values(name);
-                if (!values.isEmpty()) {
-                  current.put(name, String.join(" ", values));
-                }
-              }
-              TrackingHeaders.mergeInto(current).forEach(options::replaceHeaders);
-            });
+        client.withOptions(options -> {
+          ClientOptions built = options.build();
+          Headers configured = built.headers();
+          Map<String, String> current = new HashMap<>();
+          // Start from the SDK's default User-Agent, which it adds only when none is set.
+          current.put(
+              "user-agent",
+              client.getClass().getSimpleName() + "/Java " + Properties.getPackageVersion());
+          for (String name : TrackingHeaders.HEADER_NAMES) {
+            List<String> values = configured.values(name);
+            if (!values.isEmpty()) {
+              current.put(name, String.join(" ", values));
+            }
+          }
+          TrackingHeaders.mergeInto(
+                  current,
+                  /* includeRuntimeTag= */ TrackingHeaders.isGoogleApisUrl(built.baseUrl()))
+              .forEach(options::replaceHeaders);
+        });
     return tracked != null ? tracked : client;
   }
 
