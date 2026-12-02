@@ -21,6 +21,7 @@ import static com.google.common.truth.Truth.assertThat;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Blob;
+import com.google.genai.types.Candidate;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
@@ -42,6 +43,7 @@ public final class StreamingResponseAggregatorTest {
   private static final byte[] signatureA = {1, 2};
   private static final byte[] signatureB = {3, 4};
   private static final FinishReason STOP = new FinishReason(FinishReason.Known.STOP);
+  private static final FinishReason MAX_TOKENS = new FinishReason(FinishReason.Known.MAX_TOKENS);
 
   @Test
   public void processResponse_textChunk_returnsChunkAsPartial() {
@@ -1171,17 +1173,16 @@ public final class StreamingResponseAggregatorTest {
   @Test
   public void aggregate_nonStopFinishReason_setsErrorCode() {
     StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
-    FinishReason maxTokens = new FinishReason(FinishReason.Known.MAX_TOKENS);
     process(
         aggregator,
         chunk(Part.fromText("Cut sho")),
-        LlmResponse.builder().finishReason(maxTokens).build());
+        LlmResponse.builder().finishReason(MAX_TOKENS).build());
 
     LlmResponse aggregated = aggregator.aggregate().get();
 
     assertThat(getOnlyElement(aggregated.content().get().parts().get()).text()).hasValue("Cut sho");
-    assertThat(aggregated.finishReason()).hasValue(maxTokens);
-    assertThat(aggregated.errorCode()).hasValue(maxTokens);
+    assertThat(aggregated.finishReason()).hasValue(MAX_TOKENS);
+    assertThat(aggregated.errorCode()).hasValue(MAX_TOKENS);
   }
 
   @Test
@@ -1234,16 +1235,15 @@ public final class StreamingResponseAggregatorTest {
   @Test
   public void aggregate_nonStopFinishReasonBeforeTrailingChunk_setsErrorCode() {
     StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
-    FinishReason maxTokens = new FinishReason(FinishReason.Known.MAX_TOKENS);
     process(
         aggregator,
-        chunk(Part.fromText("Cut sho")).toBuilder().finishReason(maxTokens).build(),
+        chunk(Part.fromText("Cut sho")).toBuilder().finishReason(MAX_TOKENS).build(),
         trailingUsageChunk(usage(7)));
 
     LlmResponse aggregated = aggregator.aggregate().get();
 
-    assertThat(aggregated.finishReason()).hasValue(maxTokens);
-    assertThat(aggregated.errorCode()).hasValue(maxTokens);
+    assertThat(aggregated.finishReason()).hasValue(MAX_TOKENS);
+    assertThat(aggregated.errorCode()).hasValue(MAX_TOKENS);
     assertThat(aggregated.errorMessage()).isEmpty();
   }
 
@@ -1261,9 +1261,92 @@ public final class StreamingResponseAggregatorTest {
     assertThat(aggregated.groundingMetadata()).hasValue(grounding);
   }
 
+  @Test
+  public void aggregate_rawErrorChunkThenChunkWithoutCandidates_keepsTheFinishMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    processRaw(
+        aggregator,
+        rawChunk("Cut sho", MAX_TOKENS, "Output limit."),
+        GenerateContentResponse.builder().usageMetadata(usage(7)).build());
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorCode()).hasValue(MAX_TOKENS);
+    assertThat(aggregated.errorMessage()).hasValue("Output limit.");
+  }
+
+  @Test
+  public void aggregate_rawErrorChunkThenCandidateWithoutReason_keepsTheFinishMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    processRaw(
+        aggregator,
+        rawChunk("Cut sho", MAX_TOKENS, "Output limit."),
+        GenerateContentResponse.builder()
+            .candidates(
+                Candidate.builder()
+                    .content(Content.builder().parts(Part.fromText("")).build())
+                    .finishMessage("Not a finish.")
+                    .build())
+            .build());
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorMessage()).hasValue("Output limit.");
+  }
+
+  @Test
+  public void aggregate_laterRawErrorChunkWithoutFinishMessage_dropsTheEarlierMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    processRaw(
+        aggregator,
+        rawChunk("Cut", MAX_TOKENS, "Output limit."),
+        GenerateContentResponse.builder()
+            .candidates(
+                Candidate.builder()
+                    .content(Content.builder().parts(Part.fromText(" off")).build())
+                    .finishReason(MAX_TOKENS)
+                    .build())
+            .build());
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorCode()).hasValue(MAX_TOKENS);
+    assertThat(aggregated.errorMessage()).isEmpty();
+  }
+
+  @Test
+  public void aggregate_rawStopChunkWithFinishMessage_hasNoErrorMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    processRaw(aggregator, rawChunk("Done.", STOP, "Model finished."));
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorCode()).isEmpty();
+    assertThat(aggregated.errorMessage()).isEmpty();
+  }
+
+  private static GenerateContentResponse rawChunk(
+      String text, FinishReason finishReason, String finishMessage) {
+    return GenerateContentResponse.builder()
+        .candidates(
+            Candidate.builder()
+                .content(Content.builder().role("model").parts(Part.fromText(text)).build())
+                .finishReason(finishReason)
+                .finishMessage(finishMessage)
+                .build())
+        .build();
+  }
+
   private static void process(StreamingResponseAggregator aggregator, LlmResponse... chunks) {
     for (LlmResponse chunk : chunks) {
       var unused = aggregator.processResponse(chunk);
+    }
+  }
+
+  private static void processRaw(
+      StreamingResponseAggregator aggregator, GenerateContentResponse... chunks) {
+    for (GenerateContentResponse chunk : chunks) {
+      var unused = aggregator.processRawResponse(chunk);
     }
   }
 

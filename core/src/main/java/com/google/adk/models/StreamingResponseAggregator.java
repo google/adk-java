@@ -21,6 +21,7 @@ import com.google.common.primitives.Ints;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
+import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Part;
@@ -41,8 +42,9 @@ import org.jspecify.annotations.Nullable;
  * Aggregates the chunks of one streamed model turn into partial responses and one final response
  * holding the whole turn.
  *
- * <p>Pass each chunk to {@link #processResponse}, then call {@link #aggregate} once the stream
- * ends. An instance handles a single stream and is not thread-safe.
+ * <p>Pass each chunk to {@link #processRawResponse}, or to {@link #processResponse} once converted
+ * to an {@link LlmResponse}, then call {@link #aggregate} once the stream ends. An instance handles
+ * a single stream and is not thread-safe.
  */
 final class StreamingResponseAggregator {
   /** The largest list index a streamed argument path may set, as in ADK Python. */
@@ -81,6 +83,8 @@ final class StreamingResponseAggregator {
   private @Nullable GenerateContentResponseUsageMetadata usageMetadata = null;
   private @Nullable FinishReason finishReason = null;
   private @Nullable GroundingMetadata groundingMetadata = null;
+  // From the chunk that set the finish reason, so a later chunk without candidates cannot drop it.
+  private @Nullable String finishMessage = null;
   private @Nullable Content terminatorContent = null;
 
   // The streamed function call being assembled from partialArgs chunks.
@@ -94,10 +98,25 @@ final class StreamingResponseAggregator {
   private int currentFcIndex = -1;
 
   /**
+   * Processes {@code response} as {@link #processResponse} does, and also keeps the finish message
+   * of the candidate that sets the finish reason, so the final response can carry it as the error
+   * message.
+   */
+  Optional<LlmResponse> processRawResponse(GenerateContentResponse response) {
+    response
+        .candidates()
+        .flatMap(candidates -> candidates.stream().findFirst())
+        .filter(candidate -> candidate.finishReason().isPresent())
+        .ifPresent(candidate -> finishMessage = candidate.finishMessage().orElse(null));
+    return processResponse(LlmResponse.create(response));
+  }
+
+  /**
    * Accumulates {@code response} and returns it as a partial response in which every function call
    * carries an ID: its own model-provided ID, or else the ID of the call it belongs to. A call
    * without a name also gets an ID, though it is left out of the final response. Returns empty if
-   * the chunk carries no content, such as a metadata-only chunk.
+   * the chunk carries no content, such as a metadata-only chunk. Unlike {@link
+   * #processRawResponse}, it does not keep the finish message.
    */
   Optional<LlmResponse> processResponse(LlmResponse response) {
     lastResponse = response;
@@ -122,7 +141,8 @@ final class StreamingResponseAggregator {
    * repeat a model-provided ID, or else the latest content made only of stream terminators, with
    * the latest usage, finish reason and grounding metadata; other fields come from the last chunk.
    * Once a finish reason is seen, the error code is that reason unless it is STOP, and the error
-   * message is cleared. Returns empty only if no chunk was processed.
+   * message is the finish message kept by {@link #processRawResponse} for an error, or else
+   * cleared. Returns empty only if no chunk was processed.
    */
   Optional<LlmResponse> aggregate() {
     if (lastResponse == null) {
@@ -141,7 +161,10 @@ final class StreamingResponseAggregator {
             .groundingMetadata(groundingMetadata);
     if (finishReason != null) {
       // Overrides the placeholder error a trailing chunk without candidates carries.
-      finalResponseBuilder.errorCode(isStop(finishReason) ? null : finishReason).errorMessage(null);
+      boolean stop = isStop(finishReason);
+      finalResponseBuilder
+          .errorCode(stop ? null : finishReason)
+          .errorMessage(stop ? null : finishMessage);
     }
 
     return Optional.of(

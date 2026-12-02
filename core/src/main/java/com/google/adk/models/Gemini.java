@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.Client;
 import com.google.genai.ResponseStream;
+import com.google.genai.types.Candidate;
 import com.google.genai.types.ClientOptions;
 import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
@@ -37,6 +38,7 @@ import java.time.Duration;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -438,7 +440,28 @@ public class Gemini extends BaseLlm {
    */
   private static Flowable<LlmResponse> aggregateStream(
       Flowable<GenerateContentResponse> rawResponses, @Nullable CacheMetadata cacheMetadata) {
-    return Flowable.defer(() -> new StreamState().process(rawResponses, cacheMetadata));
+    return Flowable.defer(() -> {
+      StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+      return rawResponses
+          .concatMap(rawResponse -> processRawResponse(aggregator, rawResponse))
+          .concatWith(
+              Flowable.defer(() ->
+                  Flowable.fromOptional(aggregator.aggregate())
+                      .map(response -> withCacheMetadata(response, cacheMetadata))));
+    });
+  }
+
+  private static Flowable<LlmResponse> processRawResponse(
+      StreamingResponseAggregator aggregator, GenerateContentResponse rawResponse) {
+    Optional<Candidate> candidate =
+        rawResponse.candidates().flatMap(candidates -> candidates.stream().findFirst());
+    // Model output and tool arguments must not be logged, so only the chunk's shape is.
+    logger.trace(
+        "Streaming chunk: {} parts, finish reason {}",
+        candidate.flatMap(Candidate::content).flatMap(Content::parts).map(List::size).orElse(0),
+        candidate.flatMap(Candidate::finishReason).map(Object::toString).orElse("none"));
+    // A chunk without content emits nothing; aggregate() keeps its usage and finish reason.
+    return Flowable.fromOptional(aggregator.processRawResponse(rawResponse));
   }
 
   /**
@@ -511,48 +534,5 @@ public class Gemini extends BaseLlm {
   protected CompletableFuture<GeminiLiveTransport> connectLiveTransport(
       String modelName, LiveConnectConfig config) {
     return apiClient.async.live.connect(modelName, config).thenApply(GenAiLiveTransport::new);
-  }
-
-  /** Feeds one stream's raw responses to a {@link StreamingResponseAggregator}. */
-  private static final class StreamState {
-    private final StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
-    // Kept from the error chunk, so a later chunk without candidates cannot drop it.
-    private @Nullable String finishMessage = null;
-
-    private Flowable<LlmResponse> process(
-        Flowable<GenerateContentResponse> rawResponses, @Nullable CacheMetadata cacheMetadata) {
-      return rawResponses
-          .concatMap(this::processRawResponse)
-          .concatWith(
-              Flowable.defer(() ->
-                  Flowable.fromOptional(aggregator.aggregate())
-                      .map(this::withFinishMessage)
-                      .map(response -> withCacheMetadata(response, cacheMetadata))));
-    }
-
-    private Flowable<LlmResponse> processRawResponse(GenerateContentResponse rawResponse) {
-      rawResponse
-          .candidates()
-          .flatMap(candidates -> candidates.stream().findFirst())
-          .filter(candidate -> candidate.finishReason().isPresent())
-          .ifPresent(candidate -> finishMessage = candidate.finishMessage().orElse(null));
-
-      LlmResponse response = LlmResponse.create(rawResponse);
-      // Model output and tool arguments must not be logged, so only the chunk's shape is.
-      logger.trace(
-          "Streaming chunk: {} parts, finish reason {}",
-          response.content().flatMap(Content::parts).map(List::size).orElse(0),
-          response.finishReason().map(Object::toString).orElse("none"));
-      // A chunk without content emits nothing; aggregate() keeps its usage and finish reason.
-      return Flowable.fromOptional(aggregator.processResponse(response));
-    }
-
-    /** Puts the finish message on an aggregated response whose finish reason is an error. */
-    private LlmResponse withFinishMessage(LlmResponse response) {
-      if (finishMessage == null || response.errorCode().isEmpty()) {
-        return response;
-      }
-      return response.toBuilder().errorMessage(finishMessage).build();
-    }
   }
 }
