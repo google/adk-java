@@ -14,13 +14,10 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.tokt.adapters
 
 import com.google.adk.kt.agents.LiveRequestQueue as KtLiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent as KtLlmAgent
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.LlmRequest as KtLlmRequest
 import com.google.adk.kt.models.LlmResponse as KtLlmResponse
 import com.google.adk.kt.models.RealtimeInput as KtRealtimeInput

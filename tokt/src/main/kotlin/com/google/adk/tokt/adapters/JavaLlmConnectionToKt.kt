@@ -14,11 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.tokt.adapters
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.LiveConnection
