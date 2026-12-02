@@ -300,6 +300,9 @@ public final class ChatCompletionsHttpClient implements ChatCompletionsClient {
                         logger.warn("Failed to parse JSON chunk: {}", data, e);
                       }
                     }
+                    if (!emitter.isCancelled()) {
+                      collection.finish().ifPresent(emitter::onNext);
+                    }
                     emitter.onComplete();
                   } catch (Exception e) {
                     emitter.tryOnError(e);
