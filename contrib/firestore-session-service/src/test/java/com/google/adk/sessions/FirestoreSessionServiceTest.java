@@ -1049,6 +1049,42 @@ public class FirestoreSessionServiceTest {
                 ImmutableList.of(ImmutableMap.of("city", "Seoul", "warning", "Heavy rain"))));
   }
 
+  /** Tests that appendEvent skips state, timestamp, and Firestore updates for partial events. */
+  @Test
+  void appendEvent_partialEvent_doesNotMutateStateOrPersistToFirestore() {
+    Instant initialTime = Instant.ofEpochMilli(1000L);
+    Session session =
+        Session.builder(SESSION_ID)
+            .appName(APP_NAME)
+            .userId(USER_ID)
+            .state(new ConcurrentHashMap<>())
+            .lastUpdateTime(initialTime)
+            .build();
+    ConcurrentHashMap<String, Object> stateDelta = new ConcurrentHashMap<>();
+    stateDelta.put("sessionKey", "sessionValue");
+    stateDelta.put("_app_appKey", "appValue");
+    stateDelta.put("_user_userKey", "userValue");
+    Event partialEvent =
+        Event.builder()
+            .author("model")
+            .partial(true)
+            .timestamp(9999L)
+            .actions(EventActions.builder().stateDelta(stateDelta).build())
+            .build();
+
+    Event appended = sessionService.appendEvent(session, partialEvent).blockingGet();
+
+    assertThat(appended).isEqualTo(partialEvent);
+    assertThat(session.events()).isEmpty();
+    assertThat(session.state()).isEmpty();
+    assertThat(session.lastUpdateTime()).isEqualTo(initialTime);
+    verify(mockAppStateDocRef, never()).set(anyMap(), any(SetOptions.class));
+    verify(mockUserStateUserDocRef, never()).set(anyMap(), any(SetOptions.class));
+    verify(mockSessionDocRef, never()).update(anyString(), any());
+    verify(mockSessionDocRef, never()).update(anyMap());
+    verify(mockEventDocRef, never()).set(anyMap());
+  }
+
   /** Tests that appendEvent with only app state deltas updates the correct stores. */
   @Test
   void appendEvent_withAppOnlyStateDeltas_updatesCorrectStores() {

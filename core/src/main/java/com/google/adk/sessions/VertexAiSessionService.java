@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -337,8 +338,13 @@ public final class VertexAiSessionService implements BaseSessionService {
 
   @Override
   public Single<Event> appendEvent(Session session, Event event) {
+    Objects.requireNonNull(session, "session cannot be null");
+    Objects.requireNonNull(event, "event cannot be null");
     validateSessionId(session.id());
     String reasoningEngineId = parseReasoningEngineId(session.appName());
+    if (event.partial().orElse(false)) {
+      return Single.just(event);
+    }
     return BaseSessionService.super
         .appendEvent(session, event)
         .flatMap(

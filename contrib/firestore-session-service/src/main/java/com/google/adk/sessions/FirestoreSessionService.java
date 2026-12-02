@@ -686,9 +686,13 @@ public class FirestoreSessionService implements BaseSessionService {
     return Single.fromCallable(
         () -> {
           Objects.requireNonNull(session, "session cannot be null");
+          Objects.requireNonNull(event, "event cannot be null");
           Objects.requireNonNull(session.appName(), "session.appName cannot be null");
           Objects.requireNonNull(session.userId(), "session.userId cannot be null");
           Objects.requireNonNull(session.id(), "session.id cannot be null");
+          if (event.partial().orElse(false)) {
+            return event;
+          }
           logger.info("appendEvent(S,E) - appending event to sessionId: {}", session.id());
           String appName = session.appName();
           String userId = session.userId();
