@@ -41,7 +41,7 @@ public class HttpApiClient extends ApiClient {
   }
 
   /** Constructs an ApiClient for Vertex AI APIs. */
-  HttpApiClient(
+  public HttpApiClient(
       @Nullable String project,
       @Nullable String location,
       @Nullable GoogleCredentials credentials,
