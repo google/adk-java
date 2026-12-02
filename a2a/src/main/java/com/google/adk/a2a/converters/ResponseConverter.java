@@ -90,9 +90,11 @@ public final class ResponseConverter {
 
   /**
    * Converts a A2A {@link ClientEvent} to an ADK {@link Event}, based on the event type. Returns an
-   * empty optional if the event should be ignored: a TaskArtifactUpdateEvent that is not a final
-   * update, a TaskStatusUpdateEvent with an empty message or none of whose parts convert and that
-   * does not end the turn, or a message none of whose parts convert and that reports no error code.
+   * empty optional if the event should be ignored: a last artifact chunk marked partial, an
+   * artifact update none of whose parts convert, a status update with no message or none of whose
+   * parts convert that does not end the turn, or a message none of whose parts convert. An artifact
+   * or status message with an error code is kept with no content, and a message with one with empty
+   * content.
    *
    * @throws IllegalArgumentException if the event type is not supported.
    */
@@ -133,10 +135,10 @@ public final class ResponseConverter {
   }
 
   /**
-   * Converts a A2A {@link TaskUpdateEvent} to an ADK {@link Event}, if applicable. Returns empty if
-   * the event is not a final update for TaskArtifactUpdateEvent, if the message is empty for
-   * TaskStatusUpdateEvent, or if no part could be converted from the message of a status update
-   * that does not end the turn.
+   * Converts a A2A {@link TaskUpdateEvent} to an ADK {@link Event}, if applicable. Returns empty
+   * for a last artifact chunk marked partial, and for an artifact update none of whose parts
+   * convert, or a status update with no message or none of whose parts convert that does not end
+   * the turn, unless the artifact or status message has an error code.
    *
    * @throws IllegalArgumentException if the task update type is not supported.
    */
@@ -153,14 +155,20 @@ public final class ResponseConverter {
       }
 
       Event eventPart = artifactToEvent(artifactEvent.getArtifact(), context, converter);
-      if (!hasParts(eventPart)) {
-        return Optional.empty();
+      boolean hasContent = hasParts(eventPart);
+      if (!hasContent) {
+        // With no convertible part, still emit the artifact's error code, as ADK Python does.
+        if (errorCode(artifactEvent.getArtifact().metadata()) == null) {
+          return Optional.empty();
+        }
+        eventPart.setContent(null);
       }
-      eventPart.setPartial(isAppend || !isLastChunk);
+      eventPart.setPartial((hasContent && isAppend) || !isLastChunk);
       // append=true, lastChunk=false: emit as partial, update aggregation
       // append=false, lastChunk=false: emit as partial, reset aggregation
       // append=true, lastChunk=true: emit as partial, update aggregation and emit as non-partial
       // append=false, lastChunk=true: emit as non-partial, drop aggregation
+      // no content, lastChunk=true: emit as non-partial
       return Optional.of(
           updateEventMetadata(
               eventPart,
@@ -183,7 +191,17 @@ public final class ResponseConverter {
                 return messageToEvent(
                     value, context, PENDING_STATES.contains(taskState), converter);
               })
-              .filter(converted -> taskState == TaskState.FAILED || hasParts(converted));
+              // With no convertible part, still emit the message's error code, as ADK Python does.
+              .filter(converted ->
+                  taskState == TaskState.FAILED
+                      || hasParts(converted)
+                      || errorCode(statusMessage.getMetadata()) != null)
+              .map(converted -> {
+                if (!hasParts(converted)) {
+                  converted.setContent(null);
+                }
+                return converted;
+              });
 
       if (statusEvent.isFinal()
           || taskState == TaskState.INPUT_REQUIRED
@@ -551,7 +569,10 @@ public final class ResponseConverter {
    * JSON string is decoded first, and other text, such as a number Go sends, is the error code
    * itself.
    */
-  private static @Nullable FinishReason errorCode(Map<String, Object> clientMetadata) {
+  private static @Nullable FinishReason errorCode(@Nullable Map<String, Object> clientMetadata) {
+    if (clientMetadata == null) {
+      return null;
+    }
     if (!(clientMetadata.get(A2AMetadataKey.ERROR_CODE.getType()) instanceof String value)) {
       return parseMetadata(clientMetadata, A2AMetadataKey.ERROR_CODE, FinishReason.class);
     }

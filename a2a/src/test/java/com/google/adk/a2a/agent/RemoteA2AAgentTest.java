@@ -1853,6 +1853,204 @@ public final class RemoteA2AAgentTest {
     assertErrorCodeEmittedAndStored(createAgent());
   }
 
+  @Test
+  public void runAsync_streamedErrorOnlyUpdates_keepStreamedTextInOneEvent() {
+    TaskStatus completed = new TaskStatus(TaskState.COMPLETED);
+    mockStreamResponse(consumer -> {
+      consumer.accept(createPartialEvent("Hello ", true, false), agentCard);
+      consumer.accept(
+          createErrorOnlyChunk("SAFETY", /* append= */ true, /* lastChunk= */ false), agentCard);
+      consumer.accept(
+          createErrorOnlyChunk("SPII", /* append= */ false, /* lastChunk= */ false), agentCard);
+      consumer.accept(createErrorOnlyStatusUpdate("RECITATION"), agentCard);
+      consumer.accept(createPartialEvent("world", true, false), agentCard);
+      consumer.accept(
+          createErrorOnlyChunk("BLOCKLIST", /* append= */ true, /* lastChunk= */ true), agentCard);
+      consumer.accept(
+          new TaskUpdateEvent(
+              new Task.Builder().id("task-1").contextId("context-1").status(completed).build(),
+              new TaskStatusUpdateEvent("task-1", completed, "context-1", true, null)),
+          agentCard);
+    });
+    InMemoryRunner runner = new InMemoryRunner(createAgent());
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("Hi")))
+            .toList()
+            .blockingGet();
+
+    assertThat(errorCodes(events))
+        .containsExactly(
+            new FinishReason("SAFETY"),
+            new FinishReason("SPII"),
+            new FinishReason("RECITATION"),
+            new FinishReason("BLOCKLIST"))
+        .inOrder();
+    ImmutableList<Event> stored =
+        runner
+            .sessionService()
+            .getSession(runner.appName(), "user", session.id(), Optional.empty())
+            .blockingGet()
+            .immutableEvents()
+            .stream()
+            .filter(event -> event.author().equals("remote-agent"))
+            .collect(ImmutableList.toImmutableList());
+    // The mid-stream chunks are partial, and partial events are not stored. The streamed text is
+    // stored as one event before the last chunk's error.
+    assertThat(storedSummary(stored))
+        .containsExactly("error=RECITATION", "text=Hello world", "error=BLOCKLIST")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_errorOnlyLastChunkThenNewArtifact_keepsBothTextsInOrder() {
+    mockStreamResponse(consumer -> {
+      consumer.accept(createPartialEvent("Hello ", true, false), agentCard);
+      consumer.accept(
+          createErrorOnlyChunk("SAFETY", /* append= */ true, /* lastChunk= */ true), agentCard);
+      consumer.accept(createPartialEvent("Bye", false, false), agentCard);
+      consumer.accept(completedStatusUpdate(), agentCard);
+    });
+
+    assertThat(storedSummary(runStoringEvents()))
+        .containsExactly("text=Hello ", "error=SAFETY", "text=Bye")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_errorOnlyLastChunkThenCompleted_storesTextBeforeError() {
+    mockStreamResponse(consumer -> {
+      consumer.accept(createPartialEvent("Hello ", true, false), agentCard);
+      consumer.accept(
+          createErrorOnlyChunk("SAFETY", /* append= */ true, /* lastChunk= */ true), agentCard);
+      consumer.accept(completedStatusUpdate(), agentCard);
+    });
+
+    assertThat(storedSummary(runStoringEvents()))
+        .containsExactly("text=Hello ", "error=SAFETY")
+        .inOrder();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_finalUpdateOnWorkingTask_storesTextBeforeIt() {
+    TaskStatus working = new TaskStatus(TaskState.WORKING);
+    doAnswer(
+            invocation -> {
+              List<BiConsumer<ClientEvent, AgentCard>> consumers = invocation.getArgument(1);
+              Consumer<Throwable> errorConsumer = invocation.getArgument(2);
+              consumers.get(0).accept(createPartialEvent("Hello ", true, false), agentCard);
+              consumers
+                  .get(0)
+                  .accept(
+                      new TaskUpdateEvent(
+                          new Task.Builder()
+                              .id("task-1")
+                              .contextId("context-1")
+                              .status(working)
+                              .build(),
+                          new TaskStatusUpdateEvent("task-1", working, "context-1", true, null)),
+                      agentCard);
+              // The a2a client signals the end of the stream with a null error.
+              errorConsumer.accept(null);
+              return null;
+            })
+        .when(mockClient)
+        .sendMessage(any(Message.class), any(List.class), any(Consumer.class), any());
+
+    ImmutableList<Event> stored = runStoringEvents();
+
+    // The update that ends the turn comes after the streamed text.
+    assertThat(stored.get(0).stringifyContent()).isEqualTo("Hello ");
+    assertThat(stored.get(1).turnComplete()).hasValue(true);
+  }
+
+  private static ClientEvent completedStatusUpdate() {
+    TaskStatus completed = new TaskStatus(TaskState.COMPLETED);
+    return new TaskUpdateEvent(
+        new Task.Builder().id("task-1").contextId("context-1").status(completed).build(),
+        new TaskStatusUpdateEvent("task-1", completed, "context-1", true, null));
+  }
+
+  /** Runs the agent once through an {@link InMemoryRunner}; returns the events it stored. */
+  private ImmutableList<Event> runStoringEvents() {
+    InMemoryRunner runner = new InMemoryRunner(createAgent());
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+    var unused =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("Hi")))
+            .toList()
+            .blockingGet();
+    return runner
+        .sessionService()
+        .getSession(runner.appName(), "user", session.id(), Optional.empty())
+        .blockingGet()
+        .immutableEvents()
+        .stream()
+        .filter(event -> event.author().equals("remote-agent"))
+        .collect(ImmutableList.toImmutableList());
+  }
+
+  /** Returns each stored event's text and error code, in order. */
+  private static ImmutableList<String> storedSummary(List<Event> stored) {
+    ImmutableList.Builder<String> summary = ImmutableList.builder();
+    for (Event event : stored) {
+      String text = event.stringifyContent();
+      if (!text.isEmpty()) {
+        summary.add("text=" + text);
+      }
+      event.errorCode().ifPresent(code -> summary.add("error=" + code.toString()));
+    }
+    return summary.build();
+  }
+
+  /** An artifact chunk whose only part does not convert, carrying {@code errorCode}. */
+  private static ClientEvent createErrorOnlyChunk(
+      String errorCode, boolean append, boolean lastChunk) {
+    Artifact artifact =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(
+                ImmutableList.of(new FilePart(new FileWithBytes("text/plain", "bad.txt", "!!!"))))
+            .metadata(ImmutableMap.of("adk_error_code", errorCode))
+            .build();
+    Task task =
+        new Task.Builder()
+            .id("task-1")
+            .contextId("context-1")
+            .status(new TaskStatus(TaskState.WORKING))
+            .build();
+    TaskArtifactUpdateEvent update =
+        new TaskArtifactUpdateEvent.Builder()
+            .append(append)
+            .lastChunk(lastChunk)
+            .contextId("context-1")
+            .artifact(artifact)
+            .taskId("task-1")
+            .build();
+    return new TaskUpdateEvent(task, update);
+  }
+
+  /** A working task's status update whose message's only part does not convert. */
+  private static ClientEvent createErrorOnlyStatusUpdate(String errorCode) {
+    TaskStatus working =
+        new TaskStatus(
+            TaskState.WORKING,
+            new Message.Builder()
+                .role(Message.Role.AGENT)
+                .parts(
+                    ImmutableList.of(
+                        new FilePart(new FileWithBytes("text/plain", "bad.txt", "!!!"))))
+                .metadata(ImmutableMap.of("adk_error_code", errorCode))
+                .build(),
+            null);
+    return new TaskUpdateEvent(
+        new Task.Builder().id("task-1").contextId("context-1").status(working).build(),
+        new TaskStatusUpdateEvent("task-1", working, "context-1", false, null));
+  }
+
   /** Runs {@code agent} once and checks that its event and the stored event carry SAFETY. */
   private void assertErrorCodeEmittedAndStored(RemoteA2AAgent agent) {
     InMemoryRunner runner = new InMemoryRunner(agent);

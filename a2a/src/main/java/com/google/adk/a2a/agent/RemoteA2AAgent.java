@@ -568,35 +568,34 @@ public class RemoteA2AAgent extends BaseAgent {
      * surrounding aggregation bookkeeping is ADK's own; none of it throws on peer input today.
      */
     private void emit(ClientEvent clientEvent, Optional<Event> eventOpt) {
-      eventOpt.ifPresent(
-          event -> {
-            addMetadata(event, clientEvent);
+      eventOpt.ifPresent(event -> {
+        addMetadata(event, clientEvent);
 
-            if (isCompleted(clientEvent)) {
-              // Terminal event, check if we can merge.
-              boolean mergeResult = mergeAggregatedContentIntoEvent(event);
-              if (!mergeResult) {
-                emitAggregatedEventAndClearBuffer(null);
-              }
-            } else {
-              boolean isPartial = event.partial().orElse(false);
-              if (isPartial) {
-                if (shouldResetBuffer(clientEvent)) {
-                  clearBuffer();
-                }
-                boolean addedToBuffer = bufferContent(event, clientEvent);
-                if (!addedToBuffer) {
-                  // Partial event with no content to buffer (e.g. tool call).
-                  // Flush buffer before emitting this event.
-                  emitAggregatedEventAndClearBuffer(null);
-                }
-              } else {
-                // Intermediate non-partial.
-                emitAggregatedEventAndClearBuffer(null);
-              }
+        if (isCompleted(clientEvent)) {
+          // Terminal event, check if we can merge.
+          boolean mergeResult = mergeAggregatedContentIntoEvent(event);
+          if (!mergeResult) {
+            emitAggregatedEventAndClearBuffer(null);
+          }
+        } else if (!isMidStreamEmptyUpdate(clientEvent, event)) {
+          boolean isPartial = event.partial().orElse(false);
+          if (isPartial) {
+            if (shouldResetBuffer(clientEvent)) {
+              clearBuffer();
             }
-            emitter.onNext(event);
-          });
+            boolean addedToBuffer = bufferContent(event, clientEvent);
+            if (!addedToBuffer) {
+              // Partial event with no content to buffer (e.g. tool call).
+              // Flush buffer before emitting this event.
+              emitAggregatedEventAndClearBuffer(null);
+            }
+          } else {
+            // Intermediate non-partial.
+            emitAggregatedEventAndClearBuffer(null);
+          }
+        }
+        emitter.onNext(event);
+      });
 
       // Wait until the client receives a status payload marking the completion of the task
       // regardless of the underlying streaming or non-streaming protocol configuration.
@@ -789,6 +788,21 @@ public class RemoteA2AAgent extends BaseAgent {
           .customMetadata(aggMetadataBuilder.build())
           .build();
     }
+  }
+
+  /**
+   * Returns whether {@code event}, converted from {@code clientEvent}, is a task update without
+   * content that neither ends the turn nor is an artifact's last chunk, such as an error code alone
+   * in the middle of a stream. It leaves the streamed text alone, as in ADK Kotlin.
+   */
+  private static boolean isMidStreamEmptyUpdate(ClientEvent clientEvent, Event event) {
+    if (!(clientEvent instanceof TaskUpdateEvent updateEvent)
+        || event.content().isPresent()
+        || event.turnComplete().orElse(false)) {
+      return false;
+    }
+    return !(updateEvent.getUpdateEvent() instanceof TaskArtifactUpdateEvent artifactEvent
+        && Objects.equals(artifactEvent.isLastChunk(), true));
   }
 
   private static boolean isCompleted(ClientEvent event) {

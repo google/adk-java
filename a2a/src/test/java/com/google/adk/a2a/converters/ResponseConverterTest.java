@@ -63,6 +63,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1529,6 +1530,94 @@ public final class ResponseConverterTest {
   }
 
   @Test
+  public void clientEventToEvent_withOnlyUnconvertibleArtifactPartAndErrorCode_keepsEvent() {
+    Event result =
+        ResponseConverter.clientEventToEvent(
+                unconvertibleArtifactUpdate(
+                    /* append= */ false, /* lastChunk= */ true, "SAFETY", null),
+                invocationContext)
+            .orElseThrow();
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(result.content()).isEmpty();
+    assertThat(result.partial().orElse(false)).isFalse();
+  }
+
+  @Test
+  public void clientEventToEvent_withOnlyUnconvertibleAppendedLastChunkAndErrorCode_isFinal() {
+    Event result =
+        ResponseConverter.clientEventToEvent(
+                unconvertibleArtifactUpdate(
+                    /* append= */ true, /* lastChunk= */ true, "SAFETY", null),
+                invocationContext)
+            .orElseThrow();
+
+    assertThat(result.partial().orElse(false)).isFalse();
+  }
+
+  @Test
+  public void clientEventToEvent_withOnlyUnconvertibleMidStreamChunkAndErrorCode_isPartial() {
+    Event result =
+        ResponseConverter.clientEventToEvent(
+                unconvertibleArtifactUpdate(
+                    /* append= */ true, /* lastChunk= */ false, "SAFETY", null),
+                invocationContext)
+            .orElseThrow();
+
+    assertThat(result.partial()).hasValue(true);
+  }
+
+  @Test
+  public void
+      clientEventToEvent_withOnlyUnconvertibleArtifactPartAndErrorCodeOnUpdate_returnsEmpty() {
+    // As in ADK Python, only the artifact's own error code keeps an event with no content.
+    assertThat(
+            ResponseConverter.clientEventToEvent(
+                unconvertibleArtifactUpdate(
+                    /* append= */ false, /* lastChunk= */ true, null, "SAFETY"),
+                invocationContext))
+        .isEmpty();
+  }
+
+  @Test
+  public void
+      clientEventToEvent_withOnlyUnconvertiblePartsAndErrorCodeInWorkingStatus_keepsEvent() {
+    Message statusMessage =
+        agentMessage()
+            .parts(ImmutableList.of(invalidBase64Part()))
+            .metadata(ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"))
+            .build();
+    TaskStatus status = new TaskStatus(TaskState.WORKING, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent("task-1", status, "context-1", false, null);
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    Event result = ResponseConverter.clientEventToEvent(event, invocationContext).orElseThrow();
+
+    assertThat(result.errorCode()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(result.content()).isEmpty();
+    assertThat(result.turnComplete().orElse(false)).isFalse();
+  }
+
+  @Test
+  public void
+      clientEventToEvent_withOnlyUnconvertiblePartsAndErrorCodeOnWorkingUpdate_returnsEmpty() {
+    // As in ADK Python, only the status message's own error code keeps an event with no content.
+    Message statusMessage = agentMessage().parts(ImmutableList.of(invalidBase64Part())).build();
+    TaskStatus status = new TaskStatus(TaskState.WORKING, statusMessage, null);
+    TaskStatusUpdateEvent updateEvent =
+        new TaskStatusUpdateEvent(
+            "task-1",
+            status,
+            "context-1",
+            false,
+            ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), "SAFETY"));
+    TaskUpdateEvent event = new TaskUpdateEvent(testTask().status(status).build(), updateEvent);
+
+    assertThat(ResponseConverter.clientEventToEvent(event, invocationContext)).isEmpty();
+  }
+
+  @Test
   public void clientEventToEvent_withMetadataOnUpdateAndStatusMessage_fillsInMissingKeys() {
     Message statusMessage =
         agentMessage()
@@ -1724,6 +1813,37 @@ public final class ResponseConverterTest {
 
     Optional<Event> optionalEvent = ResponseConverter.clientEventToEvent(event, invocationContext);
     assertThat(optionalEvent).isEmpty();
+  }
+
+  /** An artifact update for task-1 whose only part does not convert. */
+  private TaskUpdateEvent unconvertibleArtifactUpdate(
+      boolean append,
+      boolean lastChunk,
+      @Nullable String artifactErrorCode,
+      @Nullable String updateErrorCode) {
+    Artifact artifact =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(ImmutableList.of(invalidBase64Part()))
+            .metadata(
+                artifactErrorCode == null
+                    ? ImmutableMap.of()
+                    : ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), artifactErrorCode))
+            .build();
+    TaskArtifactUpdateEvent update =
+        new TaskArtifactUpdateEvent.Builder()
+            .append(append)
+            .lastChunk(lastChunk)
+            .contextId("context-1")
+            .artifact(artifact)
+            .taskId("task-1")
+            .metadata(
+                updateErrorCode == null
+                    ? ImmutableMap.of()
+                    : ImmutableMap.of(A2AMetadataKey.ERROR_CODE.getType(), updateErrorCode))
+            .build();
+    return new TaskUpdateEvent(
+        testTask().status(new TaskStatus(TaskState.WORKING)).build(), update);
   }
 
   /** An artifact with one text part and {@code metadata}. */
