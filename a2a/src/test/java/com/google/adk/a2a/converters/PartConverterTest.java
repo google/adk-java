@@ -21,6 +21,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
 import com.google.adk.a2a.common.GenAiFieldMissingException;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Blob;
@@ -48,6 +49,8 @@ import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public class PartConverterTest {
+
+  private static final String PEER_SECRET = "PEER-SECRET-5d2c";
 
   @Test
   public void toGenaiPart_withNullPart_throwsException() {
@@ -859,6 +862,71 @@ public class PartConverterTest {
     assertThat(dataPart.getData()).containsExactly("key", "value");
     assertThat(dataPart.getMetadata())
         .containsExactly("metaKey", "metaValue", "partMetaKey", "partMetaValue");
+  }
+
+  @Test
+  public void toGenaiPart_withUnserializableDataPart_keepsPayloadOutOfException() {
+    DataPart dataPart = new DataPart(ImmutableMap.of("note", new ThrowingGetter()), null);
+
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, () -> PartConverter.toGenaiPart(dataPart));
+
+    assertThat(thrown).hasMessageThat().startsWith("Failed to serialize DataPart payload");
+    assertKeepsSecretOut(thrown);
+  }
+
+  @Test
+  public void fromGenaiPart_withMalformedTaggedInlineData_keepsPayloadOutOfException() {
+    byte[] bytes =
+        (PartConverter.A2A_DATA_PART_START_TAG
+                + "{\"kind\":\"data\",\"data\":\""
+                + PEER_SECRET
+                + "\"}"
+                + PartConverter.A2A_DATA_PART_END_TAG)
+            .getBytes(UTF_8);
+    Part part =
+        Part.builder()
+            .inlineData(
+                Blob.builder()
+                    .data(bytes)
+                    .mimeType(PartConverter.A2A_DATA_PART_TEXT_MIME_TYPE)
+                    .build())
+            .build();
+
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class, () -> PartConverter.fromGenaiPart(part, false));
+
+    assertThat(thrown)
+        .hasMessageThat()
+        .startsWith("Failed to parse DataPart payload from inlineData");
+    assertKeepsSecretOut(thrown);
+  }
+
+  @Test
+  public void fromGenaiPart_withUnsupportedPart_keepsPartOutOfException() {
+    Part part = Part.builder().partMetadata(ImmutableMap.of("note", PEER_SECRET)).build();
+
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class, () -> PartConverter.fromGenaiPart(part, false));
+
+    assertThat(thrown).hasMessageThat().isEqualTo("Unsupported GenAI part type");
+    assertKeepsSecretOut(thrown);
+  }
+
+  /** Checks that {@code thrown} has no cause and that its stack trace never quotes the secret. */
+  private static void assertKeepsSecretOut(Throwable thrown) {
+    assertThat(thrown).hasCauseThat().isNull();
+    assertThat(Throwables.getStackTraceAsString(thrown)).doesNotContain(PEER_SECRET);
+  }
+
+  /** A value Jackson cannot serialize: its getter throws with {@link #PEER_SECRET}. */
+  private static final class ThrowingGetter {
+    @SuppressWarnings("DoNotCallSuggester") // Jackson calls it; throwing is the point.
+    public String getValue() {
+      throw new IllegalStateException("cannot read " + PEER_SECRET);
+    }
   }
 
   private static ImmutableMap<String, Object> functionCallMetadata() {

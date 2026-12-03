@@ -350,7 +350,9 @@ public final class PartConverter {
       }
       return builder.build();
     } catch (JsonProcessingException e) {
-      throw new IllegalArgumentException("Failed to serialize DataPart payload", e);
+      // The exception can quote the payload, so only its type is kept.
+      throw new IllegalArgumentException(
+          "Failed to serialize DataPart payload (" + e.getClass().getSimpleName() + ")");
     }
   }
 
@@ -536,7 +538,11 @@ public final class PartConverter {
 
       return new DataPart(deserialized.getData(), mergedMetadata.buildKeepingLast());
     } catch (Exception e) {
-      throw new IllegalArgumentException("Failed to parse DataPart payload from inlineData", e);
+      // The exception can quote the payload, so only its type is kept.
+      throw new IllegalArgumentException(
+          "Failed to parse DataPart payload from inlineData ("
+              + e.getClass().getSimpleName()
+              + ")");
     }
   }
 
@@ -573,7 +579,7 @@ public final class PartConverter {
       return dataPartToA2A(part, metadata);
     }
 
-    throw new IllegalArgumentException("Unsupported GenAI part type: " + part);
+    throw new IllegalArgumentException("Unsupported GenAI part type");
   }
 
   private static DataPart dataPartToA2A(Part part, ImmutableMap.Builder<String, Object> metadata) {
@@ -588,7 +594,7 @@ public final class PartConverter {
       return createDataPartFromExecutableCode(part.executableCode().get(), metadata);
     }
 
-    throw new IllegalArgumentException("Unsupported GenAI data part type: " + part);
+    throw new IllegalArgumentException("Unsupported GenAI data part type");
   }
 
   private static FilePart filePartToA2A(Part part, ImmutableMap.Builder<String, Object> metadata) {
