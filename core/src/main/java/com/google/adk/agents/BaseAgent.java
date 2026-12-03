@@ -338,36 +338,54 @@ public abstract class BaseAgent extends BaseNode {
         },
         agentInvocation -> {
           InvocationContext invocationContext = agentInvocation.getCtx();
+          if (invocationContext.isCancellationRequested()) {
+            return Flowable.empty();
+          }
           Context otelContext = agentInvocation.context().otelContext();
           Flowable<Event> mainAndAfterEvents =
-              Flowable.defer(() -> runImplementation.apply(invocationContext))
+              Flowable.defer(
+                      () ->
+                          invocationContext.isCancellationRequested()
+                              ? Flowable.empty()
+                              : runImplementation.apply(invocationContext))
                   .compose(Tracing.withContext(otelContext))
                   .concatWith(
                       Flowable.defer(
                               () ->
-                                  callCallback(
-                                          afterCallbacksToFunctions(
-                                              invocationContext.pluginManager(),
-                                              afterAgentCallback),
-                                          invocationContext)
-                                      .toFlowable())
+                                  invocationContext.isCancellationRequested()
+                                      ? Flowable.empty()
+                                      : callCallback(
+                                              afterCallbacksToFunctions(
+                                                  invocationContext.pluginManager(),
+                                                  afterAgentCallback),
+                                              invocationContext)
+                                          .toFlowable())
                           .compose(Tracing.withContext(otelContext)));
 
           return Flowable.defer(
                   () ->
-                      callCallback(
-                              beforeCallbacksToFunctions(
-                                  invocationContext.pluginManager(), beforeAgentCallback),
-                              invocationContext)
-                          .compose(Tracing.withContext(otelContext))
-                          .flatMapPublisher(
-                              beforeEvent -> {
-                                if (invocationContext.endInvocation()) {
-                                  return Flowable.just(beforeEvent);
-                                }
-                                return Flowable.just(beforeEvent).concatWith(mainAndAfterEvents);
-                              })
-                          .switchIfEmpty(mainAndAfterEvents))
+                      invocationContext.isCancellationRequested()
+                          ? Flowable.empty()
+                          : callCallback(
+                                  beforeCallbacksToFunctions(
+                                      invocationContext.pluginManager(), beforeAgentCallback),
+                                  invocationContext)
+                              .compose(Tracing.withContext(otelContext))
+                              .flatMapPublisher(
+                                  beforeEvent -> {
+                                    if (invocationContext.endInvocation()
+                                        || invocationContext.isCancellationRequested()) {
+                                      return Flowable.just(beforeEvent);
+                                    }
+                                    return Flowable.just(beforeEvent)
+                                        .concatWith(mainAndAfterEvents);
+                                  })
+                              .switchIfEmpty(
+                                  Flowable.defer(
+                                      () ->
+                                          invocationContext.isCancellationRequested()
+                                              ? Flowable.empty()
+                                              : mainAndAfterEvents)))
               .doOnNext(agentInvocation::addEvent)
               .doOnError(agentInvocation::setError)
               .compose(Tracing.withContext(otelContext));
@@ -427,21 +445,31 @@ public abstract class BaseAgent extends BaseNode {
     return Flowable.fromIterable(agentCallbacks)
         .concatMap(
             callback -> {
-              Maybe<Content> maybeContent = callback.apply(callbackContext);
+              if (invocationContext.isCancellationRequested()) {
+                return Flowable.empty();
+              }
+              Maybe<Content> maybeContent =
+                  Maybe.defer(() -> callback.apply(callbackContext))
+                      .takeUntil(
+                          invocationContext.cancellationToken().onCancellation().toFlowable());
 
               return maybeContent
-                  .map(
+                  .flatMap(
                       content -> {
+                        if (invocationContext.isCancellationRequested()) {
+                          return Maybe.empty();
+                        }
                         invocationContext.setEndInvocation(true);
-                        return Event.builder()
-                            .id(invocationContext.newUuid())
-                            .timestamp(invocationContext.now().toEpochMilli())
-                            .invocationId(invocationContext.invocationId())
-                            .author(name())
-                            .branch(invocationContext.branch().orElse(null))
-                            .actions(callbackContext.eventActions())
-                            .content(content)
-                            .build();
+                        return Maybe.just(
+                            Event.builder()
+                                .id(invocationContext.newUuid())
+                                .timestamp(invocationContext.now().toEpochMilli())
+                                .invocationId(invocationContext.invocationId())
+                                .author(name())
+                                .branch(invocationContext.branch().orElse(null))
+                                .actions(callbackContext.eventActions())
+                                .content(content)
+                                .build());
                       })
                   .toFlowable();
             })
@@ -449,6 +477,9 @@ public abstract class BaseAgent extends BaseNode {
         .switchIfEmpty(
             Maybe.defer(
                 () -> {
+                  if (invocationContext.isCancellationRequested()) {
+                    return Maybe.empty();
+                  }
                   if (callbackContext.state().hasDelta()
                       || !callbackContext.eventActions().artifactDelta().isEmpty()) {
                     Event.Builder eventBuilder =

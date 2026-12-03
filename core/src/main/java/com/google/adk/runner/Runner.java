@@ -25,6 +25,7 @@ import static java.util.stream.Collectors.toCollection;
 import com.google.adk.agents.ActiveStreamingTool;
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
+import com.google.adk.agents.CancellationToken;
 import com.google.adk.agents.ContextCacheConfig;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LiveRequestQueue;
@@ -645,25 +646,31 @@ public class Runner {
       RunConfig runConfig,
       @Nullable Map<String, Object> stateDelta) {
     Flowable<Event> result =
-        Flowable.defer(() ->
-                this.sessionService
-                    .getSession(appName, userId, sessionId, Optional.empty())
-                    .switchIfEmpty(
-                        Single.defer(() -> {
-                          if (runConfig.autoCreateSession()) {
-                            return this.sessionService.createSession(
-                                appName, userId, (Map<String, Object>) null, sessionId);
-                          }
-                          return Single.error(
-                              new IllegalArgumentException(
-                                  String.format(
-                                      "Session not found: %s for user %s", sessionId, userId)));
-                        }))
-                    .flatMapPublisher(
-                        session -> this.runAsyncImpl(session, newMessage, runConfig, stateDelta)))
+        Flowable.defer(() -> {
+              if (runConfig.cancellationToken().isCancellationRequested()) {
+                return Flowable.empty();
+              }
+              return this.sessionService
+                  .getSession(appName, userId, sessionId, Optional.empty())
+                  .switchIfEmpty(
+                      Single.defer(() -> {
+                        if (runConfig.autoCreateSession()) {
+                          return this.sessionService.createSession(
+                              appName, userId, (Map<String, Object>) null, sessionId);
+                        }
+                        return Single.error(
+                            new IllegalArgumentException(
+                                String.format(
+                                    "Session not found: %s for user %s", sessionId, userId)));
+                      }))
+                  .toMaybe()
+                  .takeUntil(runConfig.cancellationToken().onCancellation().toFlowable())
+                  .flatMapPublisher(
+                      session -> this.runAsyncImpl(session, newMessage, runConfig, stateDelta));
+            })
             .compose(Tracing.trace("invocation"));
 
-    return serializePerSession(sessionId, result);
+    return serializePerSession(sessionId, result, runConfig.cancellationToken());
   }
 
   /** See {@link #runAsync(String, String, Content, RunConfig, Map)}. */
@@ -724,28 +731,35 @@ public class Runner {
         isResumable() || runsOnNodePath(),
         "Resuming an invocation requires an App configured with a resumable ResumabilityConfig.");
     Flowable<Event> result =
-        Flowable.defer(() ->
-                this.sessionService
-                    .getSession(appName, userId, sessionId, Optional.empty())
-                    .switchIfEmpty(
-                        Single.defer(() -> {
-                          // Same get-or-create as a new run, as in Python.
-                          if (runConfig.autoCreateSession()) {
-                            return this.sessionService.createSession(
-                                appName, userId, (Map<String, Object>) null, sessionId);
-                          }
-                          return Single.error(
-                              new IllegalArgumentException(
-                                  String.format(
-                                      "Session not found: %s for user %s", sessionId, userId)));
-                        }))
-                    .flatMapPublisher(session ->
-                        runResumableFromSession(
-                            session, invocationId, newMessage, runConfig, stateDelta)))
+        Flowable.defer(() -> {
+              if (runConfig.cancellationToken().isCancellationRequested()) {
+                return Flowable.empty();
+              }
+              return this.sessionService
+                  .getSession(appName, userId, sessionId, Optional.empty())
+                  .switchIfEmpty(
+                      Single.defer(() -> {
+                        // Same get-or-create as a new run, as in Python.
+                        if (runConfig.autoCreateSession()) {
+                          return this.sessionService.createSession(
+                              appName, userId, (Map<String, Object>) null, sessionId);
+                        }
+                        return Single.error(
+                            new IllegalArgumentException(
+                                String.format(
+                                    "Session not found: %s for user %s", sessionId, userId)));
+                      }))
+                  .toMaybe()
+                  .takeUntil(runConfig.cancellationToken().onCancellation().toFlowable())
+                  .flatMapPublisher(
+                      session ->
+                          runResumableFromSession(
+                              session, invocationId, newMessage, runConfig, stateDelta));
+            })
             .compose(Tracing.trace("invocation"));
 
     // Resuming reads session events around an append, so it shares the new run's per-session turn.
-    return serializePerSession(sessionId, result);
+    return serializePerSession(sessionId, result, runConfig.cancellationToken());
   }
 
   /** Returns {@code content} with the user role applied when it carries none, as Python does. */
@@ -760,7 +774,10 @@ public class Runner {
    * Chains {@code result} behind any run already in flight for {@code sessionId}, so two runs never
    * read and append the session's events concurrently. A null session id runs unsequenced.
    */
-  private Flowable<Event> serializePerSession(@Nullable String sessionId, Flowable<Event> result) {
+  private Flowable<Event> serializePerSession(
+      @Nullable String sessionId,
+      Flowable<Event> result,
+      CancellationToken cancellationToken) {
     return Flowable.defer(() -> {
       if (sessionId == null) {
         return result;
@@ -778,13 +795,41 @@ public class Runner {
           });
 
       Completable previous = previousHolder[0];
+      AtomicBoolean startedResult = new AtomicBoolean();
 
       Flowable<Event> sequenced =
-          (previous == null) ? result : previous.onErrorComplete().andThen(result);
+          (previous == null)
+              ? result
+              : previous
+                  .onErrorComplete()
+                  .toFlowable()
+                  .takeUntil(cancellationToken.onCancellation().toFlowable())
+                  .ignoreElements()
+                  .andThen(
+                      Flowable.defer(() -> {
+                        if (cancellationToken.isCancellationRequested()) {
+                          return Flowable.empty();
+                        }
+                        startedResult.set(true);
+                        return result;
+                      }));
 
       return sequenced.doFinally(() -> {
-        requestCompletion.onComplete();
-        activeSessionCompletables.remove(sessionId, requestCompletion);
+        if (previous == null || startedResult.get()) {
+          requestCompletion.onComplete();
+          activeSessionCompletables.remove(sessionId, requestCompletion);
+        } else {
+          // Cancelled while still waiting for `previous`: keep subsequent queued runs behind
+          // `previous` rather than unblocking them while `previous` is still running.
+          Disposable unused =
+              previous
+                  .onErrorComplete()
+                  .subscribe(
+                      () -> {
+                        requestCompletion.onComplete();
+                        activeSessionCompletables.remove(sessionId, requestCompletion);
+                      });
+        }
       });
     });
   }
@@ -806,6 +851,9 @@ public class Runner {
     Preconditions.checkNotNull(session, "session cannot be null");
     Preconditions.checkNotNull(newMessage, "newMessage cannot be null");
     Preconditions.checkNotNull(runConfig, "runConfig cannot be null");
+    if (runConfig.cancellationToken().isCancellationRequested()) {
+      return Flowable.empty();
+    }
     // A node root rebuilds its progress from its invocation's events, so it resumes on any app.
     if (isResumable() || runsOnNodePath()) {
       return runResumableFromSession(
@@ -827,6 +875,9 @@ public class Runner {
       @Nullable Event pausedTask) {
     return Flowable.defer(
             () -> {
+              if (runConfig.cancellationToken().isCancellationRequested()) {
+                return Flowable.empty();
+              }
               Context capturedContext = Context.current();
               BaseAgent rootAgent = routingRoot();
               String invocationId =
@@ -851,9 +902,13 @@ public class Runner {
 
               return this.pluginManager
                   .onUserMessageCallback(initialContext, newMessage)
+                  .takeUntil(initialContext.cancellationToken().onCancellation().toFlowable())
                   .compose(Tracing.<Content>withContext(capturedContext))
                   .defaultIfEmpty(newMessage)
                   .flatMapPublisher(content -> {
+                    if (initialContext.isCancellationRequested()) {
+                      return Flowable.empty();
+                    }
                     InvocationContext context =
                         resolveNodeRootContext(session, initialContext, content);
                     return createUserMessageEvent(
@@ -863,10 +918,19 @@ public class Runner {
                             runConfig.saveInputBlobsAsArtifacts(),
                             stateDelta,
                             pausedTask == null ? null : pausedTask.isolationScope().orElse(null))
+                        .toMaybe()
+                        .takeUntil(context.cancellationToken().onCancellation().toFlowable())
                         .flatMapPublisher(userEvent ->
-                            runAgentForUserEvent(context, session, userEvent, rootAgent)
-                                .compose(Tracing.<Event>withContext(capturedContext)));
+                            context.isCancellationRequested()
+                                ? Flowable.empty()
+                                : runAgentForUserEvent(context, session, userEvent, rootAgent)
+                                    .compose(Tracing.<Event>withContext(capturedContext)));
                   })
+                  .onErrorResumeNext(
+                      throwable ->
+                          initialContext.isCancellationRequested()
+                              ? Flowable.empty()
+                              : Flowable.error(throwable))
                   .doOnError(throwable -> runOnRunError(initialContext, throwable));
             })
         .doOnError(throwable -> {
@@ -896,7 +960,9 @@ public class Runner {
     return this.sessionService
         .appendEvent(session, userEvent)
         .flatMapPublisher(unusedPersistedEvent ->
-            runAgentWithUpdatedSession(initialContext, session, userEvent, rootAgent));
+            initialContext.isCancellationRequested()
+                ? Flowable.empty()
+                : runAgentWithUpdatedSession(initialContext, session, userEvent, rootAgent));
   }
 
   /**
@@ -951,18 +1017,54 @@ public class Runner {
       Session sessionToPersist,
       Maybe<Event> beforeRunEvent,
       @Nullable Runnable onEachPersisted) {
-    // Let BaseLlmFlow block each step until this Runner has persisted the prior step's events.
-    PersistBarrier.enable(context);
+    return Flowable.defer(() -> {
+      if (context.isCancellationRequested()) {
+        return Flowable.empty();
+      }
+      // Let BaseLlmFlow block each step until this Runner has persisted the prior step's events.
+      PersistBarrier.enable(context);
+      AtomicBoolean started = new AtomicBoolean();
 
-    return beforeRunEvent
-        .flatMapSingle(
-            event -> persistBeforeRunEvent(context, sessionToPersist, onEachPersisted, event))
-        .toFlowable()
-        .switchIfEmpty(
-            runRoot(
-                context, event -> processEvent(context, sessionToPersist, onEachPersisted, event)))
-        .concatWith(Completable.defer(() -> pluginManager.afterRunCallback(context)))
-        .concatWith(Completable.defer(() -> compactEvents(sessionToPersist)));
+      return beforeRunEvent
+          .takeUntil(context.cancellationToken().onCancellation().toFlowable())
+          .doOnComplete(
+              () -> {
+                if (!context.isCancellationRequested()) {
+                  started.set(true);
+                }
+              })
+          .flatMapPublisher(
+              event -> {
+                if (context.isCancellationRequested()) {
+                  return Flowable.empty();
+                }
+                started.set(true);
+                return persistBeforeRunEvent(context, sessionToPersist, onEachPersisted, event)
+                    .toFlowable();
+              })
+          .switchIfEmpty(
+              Flowable.defer(
+                  () -> {
+                    if (!started.get() || context.isCancellationRequested()) {
+                      return Flowable.empty();
+                    }
+                    return runRoot(
+                        context,
+                        event -> processEvent(context, sessionToPersist, onEachPersisted, event));
+                  }))
+          .concatWith(
+              Completable.defer(
+                  () ->
+                      started.get()
+                          ? pluginManager.afterRunCallback(context)
+                          : Completable.complete()))
+          .concatWith(
+              Completable.defer(
+                  () ->
+                      started.get() && !context.isCancellationRequested()
+                          ? compactEvents(sessionToPersist)
+                          : Completable.complete()));
+    });
   }
 
   /**
@@ -1126,6 +1228,9 @@ public class Runner {
     // As in Python, a role-less message is a user turn; otherwise the request drops it.
     Content newMessage = withUserRole(rawMessage);
     return Flowable.defer(() -> {
+      if (runConfig.cancellationToken().isCancellationRequested()) {
+        return Flowable.empty();
+      }
       // Rejected before the invocation-id fallback; defer turns the throw into an error signal.
       if (runsOnNodePath()) {
         checkNoTextWithFunctionResponses(newMessage);
@@ -1177,6 +1282,9 @@ public class Runner {
       RunConfig runConfig,
       @Nullable Map<String, Object> stateDelta) {
     return Flowable.defer(() -> {
+      if (runConfig.cancellationToken().isCancellationRequested()) {
+        return Flowable.empty();
+      }
       Context capturedContext = Context.current();
 
       // Not new input: Python drops newMessage, and outside the node path stateDelta too.
@@ -1206,9 +1314,13 @@ public class Runner {
         events =
             this.pluginManager
                 .onUserMessageCallback(initialContext, message)
+                .takeUntil(initialContext.cancellationToken().onCancellation().toFlowable())
                 .compose(Tracing.<Content>withContext(capturedContext))
                 .defaultIfEmpty(message)
-                .flatMap(content -> {
+                .flatMapPublisher(content -> {
+                  if (initialContext.isCancellationRequested()) {
+                    return Flowable.empty();
+                  }
                   // A plugin's message must not mix answers and text either.
                   if (runsOnNodePath()) {
                     checkNoTextWithFunctionResponses(content);
@@ -1223,17 +1335,28 @@ public class Runner {
                   // Built from the plugin's message, as in Python, so a replaced answer takes the
                   // branch and scope of the call it now answers.
                   return createUserMessageEvent(
-                      session,
-                      content,
-                      initialContext,
-                      runConfig.saveInputBlobsAsArtifacts(),
-                      delta,
-                      /* taskScope= */ null);
-                })
-                // Persist first: an unpersisted response leaves the call looking unanswered.
-                .flatMap(userEvent -> this.sessionService.appendEvent(session, userEvent))
-                .flatMapPublisher(
-                    userEvent -> runResumedAgent(initialContext, userEvent.content().orElse(null)));
+                          session,
+                          content,
+                          initialContext,
+                          runConfig.saveInputBlobsAsArtifacts(),
+                          delta,
+                          /* taskScope= */ null)
+                      .toMaybe()
+                      .takeUntil(initialContext.cancellationToken().onCancellation().toFlowable())
+                      .flatMapPublisher(
+                          userEvent ->
+                              initialContext.isCancellationRequested()
+                                  ? Flowable.empty()
+                                  : this.sessionService
+                                      .appendEvent(session, userEvent)
+                                      .flatMapPublisher(
+                                          persistedEvent ->
+                                              initialContext.isCancellationRequested()
+                                                  ? Flowable.empty()
+                                                  : runResumedAgent(
+                                                      initialContext,
+                                                      persistedEvent.content().orElse(null))));
+                });
       } else if (delta != null && !delta.isEmpty()) {
         // No message to carry the delta, so persist a content-less event, as Python does.
         Event stateDeltaEvent =
@@ -1248,12 +1371,22 @@ public class Runner {
             this.sessionService
                 .appendEvent(session, stateDeltaEvent)
                 .ignoreElement()
-                .andThen(runResumedAgent(initialContext, /* userContent= */ null));
+                .andThen(
+                    Flowable.defer(
+                        () ->
+                            initialContext.isCancellationRequested()
+                                ? Flowable.empty()
+                                : runResumedAgent(initialContext, /* userContent= */ null)));
       } else {
         events = runResumedAgent(initialContext, /* userContent= */ null);
       }
 
       return events
+          .onErrorResumeNext(
+              throwable ->
+                  initialContext.isCancellationRequested()
+                      ? Flowable.empty()
+                      : Flowable.error(throwable))
           .doOnError(throwable -> runOnRunError(initialContext, throwable))
           .compose(Tracing.<Event>withContext(capturedContext));
     });
@@ -1270,6 +1403,9 @@ public class Runner {
   private Flowable<Event> runResumedAgent(
       InvocationContext initialContext, @Nullable Content userContent) {
     return Flowable.defer(() -> {
+      if (initialContext.isCancellationRequested()) {
+        return Flowable.empty();
+      }
       Session session = initialContext.session();
       BaseAgent rootAgent = routingRoot();
       InvocationContext rootContext =
@@ -1793,22 +1929,28 @@ public class Runner {
    */
   public Flowable<Event> runLive(
       String userId, String sessionId, LiveRequestQueue liveRequestQueue, RunConfig runConfig) {
-    return Flowable.defer(() ->
-            this.sessionService
-                .getSession(appName, userId, sessionId, Optional.empty())
-                .switchIfEmpty(
-                    Single.defer(() -> {
-                      if (runConfig.autoCreateSession()) {
-                        return this.sessionService.createSession(
-                            appName, userId, (Map<String, Object>) null, sessionId);
-                      }
-                      return Single.error(
-                          new IllegalArgumentException(
-                              String.format(
-                                  "Session not found: %s for user %s", sessionId, userId)));
-                    }))
-                .flatMapPublisher(
-                    session -> this.runLiveImpl(session, liveRequestQueue, runConfig)))
+    return Flowable.defer(() -> {
+              if (runConfig.cancellationToken().isCancellationRequested()) {
+                return Flowable.empty();
+              }
+              return this.sessionService
+                  .getSession(appName, userId, sessionId, Optional.empty())
+                  .switchIfEmpty(
+                      Single.defer(() -> {
+                        if (runConfig.autoCreateSession()) {
+                          return this.sessionService.createSession(
+                              appName, userId, (Map<String, Object>) null, sessionId);
+                        }
+                        return Single.error(
+                            new IllegalArgumentException(
+                                String.format(
+                                    "Session not found: %s for user %s", sessionId, userId)));
+                      }))
+                  .toMaybe()
+                  .takeUntil(runConfig.cancellationToken().onCancellation().toFlowable())
+                  .flatMapPublisher(
+                      session -> this.runLiveImpl(session, liveRequestQueue, runConfig));
+            })
         .compose(Tracing.trace("invocation"));
   }
 
@@ -1835,6 +1977,9 @@ public class Runner {
   protected Flowable<Event> runLiveImpl(
       Session session, @Nullable LiveRequestQueue liveRequestQueue, RunConfig runConfig) {
     return Flowable.defer(() -> {
+      if (runConfig.cancellationToken().isCancellationRequested()) {
+        return Flowable.empty();
+      }
       if (node != null) {
         return Flowable.<Event>error(
             new UnsupportedOperationException(
@@ -1859,7 +2004,18 @@ public class Runner {
       // Allow the flow to wait until an event is saved before replaying history.
       PersistBarrier.enable(invocationContext);
       return invocationContextSingle
-          .flatMapPublisher(context -> runLiveWithPluginCallbacks(context, capturedContext))
+          .toMaybe()
+          .takeUntil(invocationContext.cancellationToken().onCancellation().toFlowable())
+          .flatMapPublisher(
+              context ->
+                  context.isCancellationRequested()
+                      ? Flowable.empty()
+                      : runLiveWithPluginCallbacks(context, capturedContext))
+          .onErrorResumeNext(
+              throwable ->
+                  invocationContext.isCancellationRequested()
+                      ? Flowable.empty()
+                      : Flowable.error(throwable))
           .doOnError(throwable -> {
             Span span = Span.current();
             span.setStatus(StatusCode.ERROR, "Error in runLive Flowable execution");
@@ -1876,45 +2032,71 @@ public class Runner {
    */
   private Flowable<Event> runLiveWithPluginCallbacks(
       InvocationContext context, Context capturedContext) {
-    // Cached so a cancel during an afterRun that already started keeps it running and joins it,
-    // instead of abandoning it.
-    Completable afterRun = Completable.defer(() -> pluginManager.afterRunCallback(context)).cache();
-    // As in ADK Python, canceling before beforeRun finishes cancels normally without invoking
-    // afterRun.
-    AtomicBoolean started = new AtomicBoolean();
-    AtomicBoolean cancelled = new AtomicBoolean();
-    return beforeRunEventFor(context)
-        .doOnSuccess(unused -> started.set(true))
-        .doOnComplete(() -> started.set(true))
-        .flatMapSingle(event ->
-            persistBeforeRunEvent(context, context.session(), /* onEachPersisted= */ null, event))
-        .toFlowable()
-        .switchIfEmpty(
-            Flowable.defer(() ->
-                context
-                    .agent()
-                    .runLive(context)
-                    .concatMapSingle(event ->
-                        processEvent(
-                            context, context.session(), /* onEachPersisted= */ null, event))))
-        .concatWith(afterRun)
-        .doOnCancel(() -> cancelled.set(true))
-        // Live runs usually end when the caller cancels the stream. As in ADK Python,
-        // afterRun still runs on cancellation, after the agent has stopped.
-        .doFinally(() -> {
-          if (cancelled.get() && started.get()) {
-            // Cancellation arrives on the caller's thread without the run's trace context.
-            Disposable unused =
-                afterRun
-                    .compose(Tracing.withContext(capturedContext))
-                    .subscribe(
-                        () -> {},
-                        error -> {
-                          logger.warn("An afterRun callback failed.", error);
-                          runOnRunError(context, error);
-                        });
-          }
-        });
+    return Flowable.defer(() -> {
+      if (context.isCancellationRequested()) {
+        return Flowable.empty();
+      }
+      // Cached so a cancel during an afterRun that already started keeps it running and joins it,
+      // instead of abandoning it.
+      Completable afterRun =
+          Completable.defer(() -> pluginManager.afterRunCallback(context)).cache();
+      // As in ADK Python, canceling before beforeRun finishes cancels normally without invoking
+      // afterRun.
+      AtomicBoolean started = new AtomicBoolean();
+      AtomicBoolean cancelled = new AtomicBoolean();
+      return beforeRunEventFor(context)
+          .takeUntil(context.cancellationToken().onCancellation().toFlowable())
+          .doOnComplete(
+              () -> {
+                if (!context.isCancellationRequested()) {
+                  started.set(true);
+                }
+              })
+          .flatMapPublisher(
+              event -> {
+                if (context.isCancellationRequested()) {
+                  return Flowable.empty();
+                }
+                started.set(true);
+                return persistBeforeRunEvent(
+                        context, context.session(), /* onEachPersisted= */ null, event)
+                    .toFlowable();
+              })
+          .switchIfEmpty(
+              Flowable.defer(
+                  () ->
+                      !started.get() || context.isCancellationRequested()
+                          ? Flowable.empty()
+                          : context
+                              .agent()
+                              .runLive(context)
+                              .concatMapSingle(
+                                  event ->
+                                      processEvent(
+                                          context,
+                                          context.session(),
+                                          /* onEachPersisted= */ null,
+                                          event))))
+          .concatWith(
+              Completable.defer(() -> started.get() ? afterRun : Completable.complete()))
+          .doOnCancel(() -> cancelled.set(true))
+          // Live runs usually end when the caller cancels the stream. As in ADK Python,
+          // afterRun still runs on cancellation, after the agent has stopped.
+          .doFinally(() -> {
+            if (cancelled.get() && started.get()) {
+              // Cancellation arrives on the caller's thread without the run's trace context.
+              Disposable unused =
+                  afterRun
+                      .compose(Tracing.withContext(capturedContext))
+                      .subscribe(
+                          () -> {},
+                          error -> {
+                            logger.warn("An afterRun callback failed.", error);
+                            runOnRunError(context, error);
+                          });
+            }
+          });
+    });
   }
 
   /**

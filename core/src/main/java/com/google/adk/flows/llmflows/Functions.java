@@ -169,6 +169,9 @@ public final class Functions {
       Event functionCallEvent,
       Map<String, BaseTool> tools,
       Map<String, ToolConfirmation> toolConfirmations) {
+    if (invocationContext.isCancellationRequested()) {
+      return Maybe.empty();
+    }
     ImmutableList<FunctionCall> functionCalls = functionCallEvent.functionCalls();
 
     List<FunctionCall> validFunctionCalls = new ArrayList<>();
@@ -203,12 +206,17 @@ public final class Functions {
     return functionResponseEventsObservable
         .toList()
         .toMaybe()
-        .onErrorResumeNext(error ->
-            NodeRunner.isWaitSignal(error)
-                ? Maybe.error(
-                    new WaitWithFinishedResponses(
-                        error, keptResponses(invocationContext, finished.values())))
-                : Maybe.error(error))
+        .onErrorResumeNext(
+            error -> {
+              if (invocationContext.isCancellationRequested()) {
+                return Maybe.empty();
+              }
+              return NodeRunner.isWaitSignal(error)
+                  ? Maybe.error(
+                      new WaitWithFinishedResponses(
+                          error, keptResponses(invocationContext, finished.values())))
+                  : Maybe.error(error);
+            })
         .compose(Tracing.withContext(parentContext))
         .flatMap(events -> {
           if (events.isEmpty()) {
@@ -251,6 +259,9 @@ public final class Functions {
       Event functionCallEvent,
       Map<String, BaseTool> tools,
       Map<String, ToolConfirmation> toolConfirmations) {
+    if (invocationContext.isCancellationRequested()) {
+      return Maybe.empty();
+    }
     ImmutableList<FunctionCall> functionCalls = functionCallEvent.functionCalls();
 
     List<FunctionCall> validFunctionCalls = new ArrayList<>();
@@ -359,6 +370,9 @@ public final class Functions {
     return functionCall ->
         Maybe.defer(
                 () -> {
+                  if (invocationContext.isCancellationRequested()) {
+                    return Maybe.empty();
+                  }
                   BaseTool tool = tools.get(functionCall.name().get());
                   ToolContext toolContext =
                       ToolContext.builder(invocationContext)
@@ -568,15 +582,20 @@ public final class Functions {
                       maybeInvokeBeforeToolCall(invocationContext, tool, functionArgs, toolContext))
                   .compose(Tracing.withContext(toolOtelContext))
                   .switchIfEmpty(
-                      Maybe.defer(() ->
-                              isLive
-                                  ? processFunctionLive(
-                                      invocationContext,
-                                      tool,
-                                      toolContext,
-                                      functionCall,
-                                      functionArgs)
-                                  : callTool(tool, functionArgs, toolContext))
+                      Maybe.defer(
+                              () ->
+                                  invocationContext.isCancellationRequested()
+                                      ? Maybe.empty()
+                                      : isLive
+                                          ? processFunctionLive(
+                                              invocationContext,
+                                              tool,
+                                              toolContext,
+                                              functionCall,
+                                              functionArgs)
+                                          : callTool(tool, functionArgs, toolContext))
+                          .takeUntil(
+                              invocationContext.cancellationToken().onCancellation().toFlowable())
                           .compose(Tracing.withContext(toolOtelContext)));
           return processFunctionResult(
                   maybeFunctionResult,
@@ -605,6 +624,9 @@ public final class Functions {
         .map(Optional::of)
         .defaultIfEmpty(Optional.empty())
         .onErrorResumeNext(t -> {
+          if (invocationContext.isCancellationRequested()) {
+            return Single.just(Optional.empty());
+          }
           // A waiting child node must end the agent's run, so error callbacks cannot handle it.
           if (NodeRunner.isWaitSignal(t)) {
             return Single.error(t);
@@ -623,9 +645,17 @@ public final class Functions {
             // when wrapped with Optional.of(), potentially matching prior behavior.
             mappedResult = errorCallbackResult.map(Optional::of);
           }
-          return mappedResult.switchIfEmpty(Single.error(t));
+          return mappedResult.switchIfEmpty(
+              Single.defer(
+                  () ->
+                      invocationContext.isCancellationRequested()
+                          ? Single.just(Optional.empty())
+                          : Single.error(t)));
         })
         .flatMapMaybe(optionalInitialResult -> {
+          if (invocationContext.isCancellationRequested()) {
+            return Maybe.empty();
+          }
           Map<String, Object> initialFunctionResult = optionalInitialResult.orElse(null);
           // A task delegation answers when its task ends, so no callback may answer it now.
           if (LlmAgent.delegatesTask(tool)
@@ -771,11 +801,21 @@ public final class Functions {
       BaseTool tool,
       Map<String, Object> functionArgs,
       ToolContext toolContext) {
+    if (invocationContext.isCancellationRequested()) {
+      return Maybe.empty();
+    }
     if (invocationContext.agent() instanceof LlmAgent) {
       LlmAgent agent = (LlmAgent) invocationContext.agent();
 
       Maybe<Map<String, Object>> pluginResult =
-          invocationContext.pluginManager().beforeToolCallback(tool, functionArgs, toolContext);
+          Maybe.defer(
+                  () ->
+                      invocationContext.isCancellationRequested()
+                          ? Maybe.empty()
+                          : invocationContext
+                              .pluginManager()
+                              .beforeToolCallback(tool, functionArgs, toolContext))
+              .takeUntil(invocationContext.cancellationToken().onCancellation().toFlowable());
 
       List<? extends BeforeToolCallback> callbacks = agent.canonicalBeforeToolCallbacks();
       if (callbacks.isEmpty()) {
@@ -786,7 +826,18 @@ public final class Functions {
           Maybe.defer(() ->
               Flowable.fromIterable(callbacks)
                   .concatMapMaybe(
-                      callback -> callback.call(invocationContext, tool, functionArgs, toolContext))
+                      callback ->
+                          Maybe.defer(
+                                  () ->
+                                      invocationContext.isCancellationRequested()
+                                          ? Maybe.empty()
+                                          : callback.call(
+                                              invocationContext, tool, functionArgs, toolContext))
+                              .takeUntil(
+                                  invocationContext
+                                      .cancellationToken()
+                                      .onCancellation()
+                                      .toFlowable()))
                   .firstElement());
 
       return pluginResult.switchIfEmpty(callbackResult);
@@ -806,12 +857,19 @@ public final class Functions {
       Map<String, Object> functionArgs,
       ToolContext toolContext,
       Throwable throwable) {
+    if (invocationContext.isCancellationRequested()) {
+      return Maybe.empty();
+    }
     Exception ex = throwable instanceof Exception exception ? exception : new Exception(throwable);
 
     Maybe<Map<String, Object>> pluginResult =
-        invocationContext
-            .pluginManager()
-            .onToolErrorCallback(tool, functionArgs, toolContext, throwable);
+        Maybe.defer(
+            () ->
+                invocationContext.isCancellationRequested()
+                    ? Maybe.empty()
+                    : invocationContext
+                        .pluginManager()
+                        .onToolErrorCallback(tool, functionArgs, toolContext, throwable));
 
     if (invocationContext.agent() instanceof LlmAgent) {
       LlmAgent agent = (LlmAgent) invocationContext.agent();
@@ -825,7 +883,9 @@ public final class Functions {
           Maybe.defer(() ->
               Flowable.fromIterable(callbacks)
                   .concatMapMaybe(callback ->
-                      callback.call(invocationContext, tool, functionArgs, toolContext, ex))
+                      invocationContext.isCancellationRequested()
+                          ? Maybe.empty()
+                          : callback.call(invocationContext, tool, functionArgs, toolContext, ex))
                   .firstElement());
 
       return pluginResult.switchIfEmpty(callbackResult);
@@ -839,13 +899,21 @@ public final class Functions {
       Map<String, Object> functionArgs,
       ToolContext toolContext,
       Map<String, Object> functionResult) {
+    if (invocationContext.isCancellationRequested()) {
+      return Maybe.empty();
+    }
     if (invocationContext.agent() instanceof LlmAgent) {
       LlmAgent agent = (LlmAgent) invocationContext.agent();
 
       Maybe<Map<String, Object>> pluginResult =
-          invocationContext
-              .pluginManager()
-              .afterToolCallback(tool, functionArgs, toolContext, functionResult);
+          Maybe.defer(
+                  () ->
+                      invocationContext.isCancellationRequested()
+                          ? Maybe.empty()
+                          : invocationContext
+                              .pluginManager()
+                              .afterToolCallback(tool, functionArgs, toolContext, functionResult))
+              .takeUntil(invocationContext.cancellationToken().onCancellation().toFlowable());
 
       List<? extends AfterToolCallback> callbacks = agent.canonicalAfterToolCallbacks();
       if (callbacks.isEmpty()) {
@@ -856,8 +924,21 @@ public final class Functions {
           Maybe.defer(() ->
               Flowable.fromIterable(callbacks)
                   .concatMapMaybe(callback ->
-                      callback.call(
-                          invocationContext, tool, functionArgs, toolContext, functionResult))
+                      Maybe.defer(
+                              () ->
+                                  invocationContext.isCancellationRequested()
+                                      ? Maybe.empty()
+                                      : callback.call(
+                                          invocationContext,
+                                          tool,
+                                          functionArgs,
+                                          toolContext,
+                                          functionResult))
+                          .takeUntil(
+                              invocationContext
+                                  .cancellationToken()
+                                  .onCancellation()
+                                  .toFlowable()))
                   .firstElement());
 
       return pluginResult.switchIfEmpty(callbackResult);

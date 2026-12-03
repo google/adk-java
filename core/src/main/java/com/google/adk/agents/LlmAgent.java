@@ -790,6 +790,9 @@ public class LlmAgent extends BaseAgent {
       return flow;
     }
     return Flowable.defer(() -> {
+      if (invocationContext.isCancellationRequested()) {
+        return Flowable.empty();
+      }
       // Resumed after a transfer: continue the sub-agent instead of re-invoking the model.
       if (resumesSingleTurnNode || invocationContext.agentStates().containsKey(name())) {
         Optional<BaseAgent> resumeTarget = findSubAgentToResume(invocationContext);
@@ -805,7 +808,9 @@ public class LlmAgent extends BaseAgent {
               })
               .concatWith(
                   Flowable.defer(() -> {
-                    if (resumePaused.get() || !invocationContext.isResumable()) {
+                    if (resumePaused.get()
+                        || !invocationContext.isResumable()
+                        || invocationContext.isCancellationRequested()) {
                       return Flowable.<Event>empty();
                     }
                     return endOfAgentAndRecord(invocationContext);
@@ -830,6 +835,7 @@ public class LlmAgent extends BaseAgent {
                 // sub-agent it handed off to.
                 // An open delegation leaves the agent unfinished too, so a resume re-enters it.
                 if (paused.get()
+                    || invocationContext.isCancellationRequested()
                     || invocationContext.lastEventsPauseInvocation()
                     || Functions.leftADelegationUnanswered(invocationContext, delegationTools())) {
                   return Flowable.empty();
@@ -1612,9 +1618,13 @@ public class LlmAgent extends BaseAgent {
 
   @Override
   protected Flowable<Event> runLiveImpl(InvocationContext invocationContext) {
-    return llmFlow
-        .runLive(invocationContext)
-        .doOnNext(event -> maybeSaveOutputToState(event, invocationContext));
+    return Flowable.defer(
+        () ->
+            invocationContext.isCancellationRequested()
+                ? Flowable.empty()
+                : llmFlow
+                    .runLive(invocationContext)
+                    .doOnNext(event -> maybeSaveOutputToState(event, invocationContext)));
   }
 
   /**

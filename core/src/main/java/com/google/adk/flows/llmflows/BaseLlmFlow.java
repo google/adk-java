@@ -80,6 +80,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -131,17 +132,31 @@ public abstract class BaseLlmFlow implements BaseFlow {
 
     return Flowable.fromIterable(allProcessors)
         .concatMap(processor ->
-            Single.defer(() -> processor.processRequest(context, llmRequestRef.get()))
-                .compose(Tracing.withContext(currentContext))
-                .doOnSuccess(result -> llmRequestRef.set(result.updatedRequest()))
-                .flattenAsFlowable(
-                    result -> result.events() != null ? result.events() : ImmutableList.of()))
-        .onErrorResumeNext(error ->
-            error instanceof Functions.WaitWithFinishedResponses wait
-                // A confirmed call that waits: the finished calls' responses are saved first.
-                ? Flowable.fromOptional(wait.finishedResponses())
-                    .concatWith(Flowable.error(wait.getCause()))
-                : Flowable.error(error));
+            Flowable.defer(
+                () ->
+                    context.isCancellationRequested()
+                        ? Flowable.empty()
+                        : Single.defer(() -> processor.processRequest(context, llmRequestRef.get()))
+                            .toMaybe()
+                            .takeUntil(context.cancellationToken().onCancellation().toFlowable())
+                            .compose(Tracing.withContext(currentContext))
+                            .doOnSuccess(result -> llmRequestRef.set(result.updatedRequest()))
+                            .flatMapPublisher(
+                                result ->
+                                    result.events() != null
+                                        ? Flowable.fromIterable(result.events())
+                                        : Flowable.empty())))
+        .onErrorResumeNext(
+            error -> {
+              if (context.isCancellationRequested()) {
+                return Flowable.empty();
+              }
+              return error instanceof Functions.WaitWithFinishedResponses wait
+                  // A confirmed call that waits: the finished calls' responses are saved first.
+                  ? Flowable.fromOptional(wait.finishedResponses())
+                      .concatWith(Flowable.error(wait.getCause()))
+                  : Flowable.error(error);
+            });
   }
 
   /**
@@ -197,7 +212,11 @@ public abstract class BaseLlmFlow implements BaseFlow {
       LlmRequest.Builder builder = request.toBuilder();
       ToolContext toolContext = ToolContext.builder(context).build();
       return Flowable.fromIterable(processors)
-          .concatMapCompletable(f -> f.apply(builder, toolContext))
+          .concatMapCompletable(
+              f ->
+                  context.isCancellationRequested()
+                      ? Completable.complete()
+                      : f.apply(builder, toolContext))
           .andThen(
               Single.fromCallable(
                   () -> RequestProcessingResult.create(builder.build(), ImmutableList.of())));
@@ -217,27 +236,39 @@ public abstract class BaseLlmFlow implements BaseFlow {
       Context parentContext) {
 
     List<Iterable<Event>> eventIterables = new ArrayList<>();
-    Single<LlmResponse> currentLlmResponse = Single.just(llmResponse);
+    Maybe<LlmResponse> currentLlmResponse =
+        Maybe.defer(
+            () -> context.isCancellationRequested() ? Maybe.empty() : Maybe.just(llmResponse));
     for (ResponseProcessor processor : responseProcessors) {
       currentLlmResponse =
-          currentLlmResponse
-              .flatMap(response -> processor.processResponse(context, response))
-              .doOnSuccess(result -> {
-                if (result.events() != null) {
-                  eventIterables.add(result.events());
-                }
-              })
-              .map(ResponseProcessingResult::updatedResponse);
+          currentLlmResponse.flatMap(
+              response ->
+                  context.isCancellationRequested()
+                      ? Maybe.empty()
+                      : processor
+                          .processResponse(context, response)
+                          .toMaybe()
+                          .takeUntil(context.cancellationToken().onCancellation().toFlowable())
+                          .doOnSuccess(
+                              result -> {
+                                if (result.events() != null) {
+                                  eventIterables.add(result.events());
+                                }
+                              })
+                          .map(ResponseProcessingResult::updatedResponse));
     }
-    return currentLlmResponse.flatMapPublisher(updatedResponse ->
-        buildPostprocessingEvents(
-                updatedResponse,
-                eventIterables,
-                context,
-                baseEventForLlmResponse,
-                llmRequest,
-                parentContext)
-            .compose(Tracing.withContext(parentContext)));
+    return currentLlmResponse.flatMapPublisher(
+        updatedResponse ->
+            context.isCancellationRequested()
+                ? Flowable.empty()
+                : buildPostprocessingEvents(
+                        updatedResponse,
+                        eventIterables,
+                        context,
+                        baseEventForLlmResponse,
+                        llmRequest,
+                        parentContext)
+                    .compose(Tracing.withContext(parentContext)));
   }
 
   /**
@@ -256,6 +287,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
     LlmRequest.Builder llmRequestBuilder = llmRequest.toBuilder();
 
     return Flowable.defer(() -> {
+      if (context.isCancellationRequested()) {
+        return Flowable.empty();
+      }
       Span span = Tracing.getTracer().spanBuilder("call_llm").setParent(spanContext).startSpan();
       Context callLlmContext = spanContext.with(span);
 
@@ -265,22 +299,29 @@ public abstract class BaseLlmFlow implements BaseFlow {
               () ->
                   handleBeforeModelCallback(context, llmRequestBuilder, eventForCallbackUsage)
                       .toFlowable()
-                      .concatMap(llmResp ->
-                          postprocess(
-                                  context,
-                                  eventForCallbackUsage,
-                                  llmRequestBuilder.build(),
-                                  llmResp,
-                                  callLlmContext)
-                              .doOnSubscribe(subscription ->
-                                  traceCallLlm(
-                                      span,
-                                      context,
-                                      eventForCallbackUsage.id(),
-                                      llmRequestBuilder.build(),
-                                      llmResp)))
+                      .concatMap(
+                          llmResp ->
+                              context.isCancellationRequested()
+                                  ? Flowable.empty()
+                                  : postprocess(
+                                          context,
+                                          eventForCallbackUsage,
+                                          llmRequestBuilder.build(),
+                                          llmResp,
+                                          callLlmContext)
+                                      .doOnSubscribe(
+                                          subscription ->
+                                              traceCallLlm(
+                                                  span,
+                                                  context,
+                                                  eventForCallbackUsage.id(),
+                                                  llmRequestBuilder.build(),
+                                                  llmResp)))
                       .switchIfEmpty(
                           Flowable.defer(() -> {
+                            if (context.isCancellationRequested()) {
+                              return Flowable.empty();
+                            }
                             LlmAgent agent = (LlmAgent) context.agent();
                             BaseLlm llm =
                                 agent.resolvedModel().model().isPresent()
@@ -294,66 +335,91 @@ public abstract class BaseLlmFlow implements BaseFlow {
                             AtomicReference<String> lastEmittedReplyId =
                                 new AtomicReference<>(eventForCallbackUsage.id());
 
-                            return Flowable.defer(() ->
-                                    llm.generateContent(
-                                        finalLlmRequest,
-                                        context.runConfig().streamingMode() == StreamingMode.SSE))
-                                .onErrorResumeNext(exception ->
-                                    handleOnModelErrorCallback(
-                                            context,
-                                            llmRequestBuilder,
-                                            eventForCallbackUsage,
-                                            exception)
-                                        .switchIfEmpty(Single.error(exception))
-                                        .toFlowable())
+                            return Flowable.defer(
+                                    () ->
+                                        context.isCancellationRequested()
+                                            ? Flowable.empty()
+                                            : llm.generateContent(
+                                                finalLlmRequest,
+                                                context.runConfig().streamingMode()
+                                                    == StreamingMode.SSE))
+                                .takeUntil(
+                                    context.cancellationToken().onCancellation().toFlowable())
+                                .onErrorResumeNext(
+                                    exception ->
+                                        context.isCancellationRequested()
+                                            ? Flowable.empty()
+                                            : handleOnModelErrorCallback(
+                                                    context,
+                                                    llmRequestBuilder,
+                                                    eventForCallbackUsage,
+                                                    exception)
+                                                .switchIfEmpty(Single.error(exception))
+                                                .toFlowable())
                                 .doOnError(error -> {
                                   span.setStatus(StatusCode.ERROR, error.getMessage());
                                   span.recordException(error);
                                 })
-                                .concatMap(llmResp ->
-                                    // Plugins pair a call's model callbacks by event id.
-                                    handleAfterModelCallback(
-                                            context, llmResp, eventForCallbackUsage)
-                                        .flatMapPublisher(response -> {
-                                          Event replyEvent =
-                                              eventForCallbackUsage.toBuilder()
-                                                  .id(replyId.get())
-                                                  .build();
-                                          return postprocess(
-                                                  context,
-                                                  replyEvent,
-                                                  finalLlmRequest,
-                                                  response,
-                                                  callLlmContext)
-                                              .doOnSubscribe(subscription ->
-                                                  traceCallLlm(
-                                                      span,
-                                                      context,
-                                                      lastEmittedReplyId.get(),
-                                                      finalLlmRequest,
-                                                      response))
-                                              .doOnNext(event -> {
-                                                if (!replyEvent.id().equals(event.id())) {
-                                                  return;
-                                                }
-                                                // A new reply moves the span to its id.
-                                                if (!event
-                                                    .id()
-                                                    .equals(
-                                                        lastEmittedReplyId.getAndSet(event.id()))) {
-                                                  traceCallLlm(
-                                                      span,
-                                                      context,
-                                                      event.id(),
-                                                      finalLlmRequest,
-                                                      response);
-                                                }
-                                                // A complete event ends the reply.
-                                                if (!event.partial().orElse(false)) {
-                                                  replyId.set(context.newUuid());
-                                                }
-                                              });
-                                        }));
+                                .concatMap(
+                                    llmResp ->
+                                        context.isCancellationRequested()
+                                            ? Flowable.empty()
+                                            // Plugins pair a call's model callbacks by event id.
+                                            : handleAfterModelCallback(
+                                                    context, llmResp, eventForCallbackUsage)
+                                                .flatMapPublisher(
+                                                    response -> {
+                                                      if (context.isCancellationRequested()) {
+                                                        return Flowable.empty();
+                                                      }
+                                                      Event replyEvent =
+                                                          eventForCallbackUsage.toBuilder()
+                                                              .id(replyId.get())
+                                                              .build();
+                                                      return postprocess(
+                                                              context,
+                                                              replyEvent,
+                                                              finalLlmRequest,
+                                                              response,
+                                                              callLlmContext)
+                                                          .doOnSubscribe(
+                                                              subscription ->
+                                                                  traceCallLlm(
+                                                                      span,
+                                                                      context,
+                                                                      lastEmittedReplyId.get(),
+                                                                      finalLlmRequest,
+                                                                      response))
+                                                          .doOnNext(
+                                                              event -> {
+                                                                if (!replyEvent
+                                                                    .id()
+                                                                    .equals(event.id())) {
+                                                                  return;
+                                                                }
+                                                                // A new reply moves the span to its
+                                                                // id.
+                                                                if (!event
+                                                                    .id()
+                                                                    .equals(
+                                                                        lastEmittedReplyId
+                                                                            .getAndSet(
+                                                                                event.id()))) {
+                                                                  traceCallLlm(
+                                                                      span,
+                                                                      context,
+                                                                      event.id(),
+                                                                      finalLlmRequest,
+                                                                      response);
+                                                                }
+                                                                // A complete event ends the reply.
+                                                                if (!event
+                                                                    .partial()
+                                                                    .orElse(false)) {
+                                                                  replyId.set(context.newUuid());
+                                                                }
+                                                              });
+                                                    }));
                           })))
           .compose(Tracing.withContext(spanContext));
     });
@@ -367,13 +433,23 @@ public abstract class BaseLlmFlow implements BaseFlow {
    */
   private Maybe<LlmResponse> handleBeforeModelCallback(
       InvocationContext context, LlmRequest.Builder llmRequestBuilder, Event modelResponseEvent) {
+    if (context.isCancellationRequested()) {
+      return Maybe.empty();
+    }
     Context currentContext = Context.current();
     Event callbackEvent = modelResponseEvent.toBuilder().build();
     CallbackContext callbackContext =
         new CallbackContext(context, callbackEvent.actions(), callbackEvent.id());
 
     Maybe<LlmResponse> pluginResult =
-        context.pluginManager().beforeModelCallback(callbackContext, llmRequestBuilder);
+        Maybe.defer(
+                () ->
+                    context.isCancellationRequested()
+                        ? Maybe.empty()
+                        : context
+                            .pluginManager()
+                            .beforeModelCallback(callbackContext, llmRequestBuilder))
+            .takeUntil(context.cancellationToken().onCancellation().toFlowable());
 
     LlmAgent agent = (LlmAgent) context.agent();
 
@@ -386,9 +462,14 @@ public abstract class BaseLlmFlow implements BaseFlow {
         Maybe.defer(() ->
             Flowable.fromIterable(callbacks)
                 .concatMapMaybe(callback ->
-                    callback
-                        .call(callbackContext, llmRequestBuilder)
-                        .compose(Tracing.withContext(currentContext)))
+                    Maybe.defer(
+                            () ->
+                                context.isCancellationRequested()
+                                    ? Maybe.empty()
+                                    : callback
+                                        .call(callbackContext, llmRequestBuilder)
+                                        .compose(Tracing.withContext(currentContext)))
+                        .takeUntil(context.cancellationToken().onCancellation().toFlowable()))
                 .firstElement());
 
     return pluginResult.switchIfEmpty(callbackResult);
@@ -405,6 +486,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
       LlmRequest.Builder llmRequestBuilder,
       Event modelResponseEvent,
       Throwable throwable) {
+    if (context.isCancellationRequested()) {
+      return Maybe.empty();
+    }
     Context currentContext = Context.current();
     Event callbackEvent = modelResponseEvent.toBuilder().build();
     CallbackContext callbackContext =
@@ -412,7 +496,13 @@ public abstract class BaseLlmFlow implements BaseFlow {
     Exception ex = throwable instanceof Exception e ? e : new Exception(throwable);
 
     Maybe<LlmResponse> pluginResult =
-        context.pluginManager().onModelErrorCallback(callbackContext, llmRequestBuilder, throwable);
+        Maybe.defer(
+            () ->
+                context.isCancellationRequested()
+                    ? Maybe.empty()
+                    : context
+                        .pluginManager()
+                        .onModelErrorCallback(callbackContext, llmRequestBuilder, throwable));
 
     LlmAgent agent = (LlmAgent) context.agent();
     List<? extends OnModelErrorCallback> callbacks = agent.canonicalOnModelErrorCallbacks();
@@ -423,12 +513,17 @@ public abstract class BaseLlmFlow implements BaseFlow {
 
     Maybe<LlmResponse> callbackResult =
         Maybe.defer(() -> {
+          if (context.isCancellationRequested()) {
+            return Maybe.empty();
+          }
           LlmRequest llmRequest = llmRequestBuilder.build();
           return Flowable.fromIterable(callbacks)
               .concatMapMaybe(callback ->
-                  callback
-                      .call(callbackContext, llmRequest, ex)
-                      .compose(Tracing.withContext(currentContext)))
+                  context.isCancellationRequested()
+                      ? Maybe.empty()
+                      : callback
+                          .call(callbackContext, llmRequest, ex)
+                          .compose(Tracing.withContext(currentContext)))
               .firstElement();
         });
 
@@ -450,13 +545,21 @@ public abstract class BaseLlmFlow implements BaseFlow {
   /** Returns the {@link AfterModelCallback} replacement for {@code llmResponse}, if any. */
   private Maybe<LlmResponse> afterModelCallbackResponse(
       InvocationContext context, LlmResponse llmResponse, Event modelResponseEvent) {
+    if (context.isCancellationRequested()) {
+      return Maybe.empty();
+    }
     Context currentContext = Context.current();
     Event callbackEvent = modelResponseEvent.toBuilder().build();
     CallbackContext callbackContext =
         new CallbackContext(context, callbackEvent.actions(), callbackEvent.id());
 
     Maybe<LlmResponse> pluginResult =
-        context.pluginManager().afterModelCallback(callbackContext, llmResponse);
+        Maybe.defer(
+                () ->
+                    context.isCancellationRequested()
+                        ? Maybe.empty()
+                        : context.pluginManager().afterModelCallback(callbackContext, llmResponse))
+            .takeUntil(context.cancellationToken().onCancellation().toFlowable());
 
     LlmAgent agent = (LlmAgent) context.agent();
     List<? extends AfterModelCallback> callbacks = agent.canonicalAfterModelCallbacks();
@@ -469,9 +572,14 @@ public abstract class BaseLlmFlow implements BaseFlow {
         Maybe.defer(() ->
             Flowable.fromIterable(callbacks)
                 .concatMapMaybe(callback ->
-                    callback
-                        .call(callbackContext, llmResponse)
-                        .compose(Tracing.withContext(currentContext)))
+                    Maybe.defer(
+                            () ->
+                                context.isCancellationRequested()
+                                    ? Maybe.empty()
+                                    : callback
+                                        .call(callbackContext, llmResponse)
+                                        .compose(Tracing.withContext(currentContext)))
+                        .takeUntil(context.cancellationToken().onCancellation().toFlowable()))
                 .firstElement());
 
     return pluginResult.switchIfEmpty(callbackResult);
@@ -490,6 +598,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
     AtomicReference<LlmRequest> llmRequestRef = new AtomicReference<>(LlmRequest.builder().build());
 
     return Flowable.defer(() -> {
+      if (context.isCancellationRequested()) {
+        return Flowable.empty();
+      }
       AtomicBoolean preprocessAnswered = new AtomicBoolean(false);
       return preprocess(context, llmRequestRef)
           .doOnNext(event -> {
@@ -500,7 +611,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
           .concatWith(
               Flowable.defer(() -> {
                 LlmRequest llmRequestAfterPreprocess = llmRequestRef.get();
-                if (context.endInvocation()) {
+                if (context.endInvocation() || context.isCancellationRequested()) {
                   logger.debug("End invocation requested during preprocessing.");
                   return Flowable.empty();
                 }
@@ -513,6 +624,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
                 // As in Python, decide before the model call: the branch may owe work.
                 StepResume.Decision resume =
                     StepResume.decide(context, llmRequestAfterPreprocess.tools());
+                if (context.isCancellationRequested()) {
+                  return Flowable.empty();
+                }
                 if (resume.action == StepResume.Action.PAUSE) {
                   logger.debug("Pausing the flow: a call is still unanswered.");
                   return Flowable.empty();
@@ -565,13 +679,19 @@ public abstract class BaseLlmFlow implements BaseFlow {
   public Flowable<Event> run(InvocationContext invocationContext) {
     Context spanContext = Context.current();
     return Flowable.defer(() -> {
+      if (invocationContext.isCancellationRequested()) {
+        return Flowable.empty();
+      }
       AtomicInteger stepsCompleted = new AtomicInteger(0);
       AtomicBoolean continueFlow = new AtomicBoolean(false);
       // Resubscribe without growing the stack when steps complete synchronously.
       return Flowable.defer(() ->
               runStepAndCheckContinue(
                   spanContext, invocationContext, stepsCompleted.getAndIncrement(), continueFlow))
-          .repeatUntil(() -> !continueFlow.getAndSet(false));
+          .repeatUntil(
+              () ->
+                  invocationContext.isCancellationRequested()
+                      || !continueFlow.getAndSet(false));
     });
   }
 
@@ -601,6 +721,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
             .toList()
             .flatMapPublisher(eventList -> {
               if (eventList.isEmpty()
+                  || invocationContext.isCancellationRequested()
                   || Iterables.getLast(eventList).finalResponse()
                   || Iterables.getLast(eventList).actions().endOfAgent()
                   // The workflow runs the target, so the node's flow stops at its handoff.
@@ -665,12 +786,17 @@ public abstract class BaseLlmFlow implements BaseFlow {
     // time. See Flowable.defer() usages below.
     Context spanContext = Context.current();
 
-    return preprocessEvents.concatWith(
-        Flowable.defer(() -> {
-          LlmRequest llmRequestAfterPreprocess = llmRequestRef.get();
-          if (invocationContext.endInvocation()) {
-            return Flowable.empty();
-          }
+    return Flowable.defer(() -> {
+      if (invocationContext.isCancellationRequested()) {
+        return Flowable.empty();
+      }
+      return preprocessEvents.concatWith(
+          Flowable.defer(() -> {
+            LlmRequest llmRequestAfterPreprocess = llmRequestRef.get();
+            if (invocationContext.endInvocation()
+                || invocationContext.isCancellationRequested()) {
+              return Flowable.empty();
+            }
 
           String eventIdForSendData = invocationContext.newUuid();
           LlmAgent agent = (LlmAgent) invocationContext.agent();
@@ -689,11 +815,34 @@ public abstract class BaseLlmFlow implements BaseFlow {
 
           // The last function response for this connection, which closes only once it is sent.
           AtomicReference<Content> closingAnswer = new AtomicReference<>();
+          AtomicBoolean connectionClosed = new AtomicBoolean();
           CompletableSubject closingAnswerSent = CompletableSubject.create();
           // Events produced by screening typed input: a replacement for blocked input or callback
           // writes.
           FlowableProcessor<Event> blockedInputTurns =
               UnicastProcessor.<Event>create().toSerialized();
+          // Held in a mutable box so the send loop's observers can close idempotently too.
+          AtomicReference<Disposable> sendTaskRef = new AtomicReference<>();
+          Action closeConnection =
+              () -> {
+                if (connectionClosed.compareAndSet(false, true)) {
+                  Disposable task = sendTaskRef.get();
+                  if (task != null) {
+                    task.dispose();
+                  }
+                  connection.close();
+                }
+              };
+          Consumer<Throwable> closeConnectionWithError =
+              error -> {
+                if (connectionClosed.compareAndSet(false, true)) {
+                  Disposable task = sendTaskRef.get();
+                  if (task != null) {
+                    task.dispose();
+                  }
+                  connection.close(error);
+                }
+              };
           Disposable sendTask =
               startLiveSendLoop(
                   invocationContext,
@@ -702,20 +851,17 @@ public abstract class BaseLlmFlow implements BaseFlow {
                   historySent,
                   closingAnswer,
                   closingAnswerSent,
-                  blockedInputTurns);
+                  blockedInputTurns,
+                  closeConnection,
+                  closeConnectionWithError);
+          sendTaskRef.set(sendTask);
+          if (connectionClosed.get()) {
+            sendTask.dispose();
+          }
 
           Span span =
               Tracing.getTracer().spanBuilder("call_llm").setParent(spanContext).startSpan();
           Context callLlmContext = spanContext.with(span);
-
-          AtomicBoolean connectionClosed = new AtomicBoolean();
-          Action closeConnection =
-              () -> {
-                if (connectionClosed.compareAndSet(false, true)) {
-                  sendTask.dispose();
-                  connection.close();
-                }
-              };
           Function<Event, Completable> closeAfterAnswer =
               event -> closeAfterAnswer(event, closingAnswerSent, closeConnection);
 
@@ -770,6 +916,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
                   .flatMap(event ->
                       followLiveEvent(
                           invocationContext, event, spanContext, closeAfterAnswer, restartEventIds))
+                  .takeUntil(invocationContext.cancellationToken().onCancellation().toFlowable())
                   // Also closes when the model stream ends, stopping the send loop as in ADK
                   // Python. Unlike doFinally, doOnTerminate runs before downstream sees
                   // termination.
@@ -782,6 +929,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
           return Tracing.traceFlowable(callLlmContext, span, () -> receiveFlow)
               .compose(Tracing.withContext(spanContext));
         }));
+    });
   }
 
   /** Sends the request's contents as history to a new live connection. */
@@ -836,7 +984,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
       Completable historySent,
       AtomicReference<Content> closingAnswer,
       CompletableSubject closingAnswerSent,
-      FlowableProcessor<Event> blockedInputTurns) {
+      FlowableProcessor<Event> blockedInputTurns,
+      Action closeConnection,
+      Consumer<Throwable> closeConnectionWithError) {
     Flowable<LiveRequest> liveRequests =
         invocationContext
             .liveRequestQueue()
@@ -861,6 +1011,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
                 // Send one request at a time so a restart leaves unsent requests queued.
                 .flatMapCompletable(
                 request -> {
+                  if (invocationContext.isCancellationRequested()) {
+                    return Completable.complete();
+                  }
                   if (request.content().isPresent()) {
                     Content content = request.content().get();
                     return Completable.defer(() ->
@@ -882,7 +1035,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
                   } else if (request.blob().isPresent()) {
                     return connection.sendRealtime(request.blob().get());
                   }
-                  return Completable.fromAction(connection::close);
+                  return Completable.fromAction(closeConnection);
                 },
                 /* delayErrors= */ false,
                 /* maxConcurrency= */ 1))
@@ -890,7 +1043,11 @@ public abstract class BaseLlmFlow implements BaseFlow {
             new DisposableCompletableObserver() {
               @Override
               public void onComplete() {
-                connection.close();
+                try {
+                  closeConnection.run();
+                } catch (Throwable e) {
+                  logger.warn("Failed to close live connection on send loop completion.", e);
+                }
                 // Nothing more is sent, so a close need not wait for a response.
                 closingAnswerSent.onComplete();
               }
@@ -898,7 +1055,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
               @Override
               public void onError(Throwable e) {
                 logger.error("The live send loop failed; closing the connection.", e);
-                connection.close(e);
+                closeConnectionWithError.accept(e);
                 closingAnswerSent.onComplete();
               }
             });
@@ -917,7 +1074,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
       AtomicReference<String> turnOutput,
       Set<String> restartEventIds) {
     // What the old connection sends after a block is dropped, not screened.
-    if (!restartEventIds.isEmpty()) {
+    if (invocationContext.isCancellationRequested() || !restartEventIds.isEmpty()) {
       return Single.just(Flowable.<Event>empty());
     }
     Event baseEventForThisLlmResponse = newLiveEvent(invocationContext);
@@ -1001,6 +1158,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
       Function<Event, Completable> closeAfterAnswer,
       Set<String> restartEventIds) {
     Flowable<Event> events = Flowable.just(event);
+    if (invocationContext.isCancellationRequested()) {
+      return events;
+    }
     if (event.actions().transferToAgent().isPresent()) {
       BaseAgent rootAgent = invocationContext.agent().rootAgent();
       Optional<BaseAgent> nextAgent = rootAgent.findAgent(event.actions().transferToAgent().get());
@@ -1062,6 +1222,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
       Content content,
       boolean partial,
       FlowableProcessor<Event> blockedInputTurns) {
+    if (context.isCancellationRequested()) {
+      return Completable.complete();
+    }
     List<Part> parts = content.parts().orElse(ImmutableList.of());
     // Reject before saving or sending, as in ADK Python.
     if (parts.stream().anyMatch(part -> part.functionCall().isPresent())) {
@@ -1326,12 +1489,19 @@ public abstract class BaseLlmFlow implements BaseFlow {
     } else {
       target = nextAgent.get();
     }
+    if (context.isCancellationRequested()) {
+      return self;
+    }
     // Otherwise the target can build its request from a session missing the transfer event.
     return self.concatWith(
         PersistBarrier.awaitPersisted(context, ImmutableList.of(event))
             .andThen(
                 // Not around the barrier: andThen may subscribe the target on another thread.
-                Flowable.defer(() -> target.runAsync(context))
+                Flowable.defer(
+                        () ->
+                            context.isCancellationRequested()
+                                ? Flowable.empty()
+                                : target.runAsync(context))
                     .compose(Tracing.withContext(spanContext))));
   }
 

@@ -166,13 +166,25 @@ public class LoopAgent extends BaseAgent {
     }
 
     if (!invocationContext.isResumable()) {
-      return Flowable.fromIterable(subAgents)
-          .concatMap(subAgent ->
-              subAgent
-                  .runAsync(invocationContext)
-                  .compose(completeAfterPersisted(invocationContext)))
-          .repeat(maxIterations != null ? maxIterations : Integer.MAX_VALUE)
-          .takeUntil(LoopAgent::hasEscalateAction);
+      return Flowable.defer(
+          () -> {
+            AtomicInteger timesLooped = new AtomicInteger(0);
+            return Flowable.fromIterable(subAgents)
+                .concatMap(subAgent ->
+                    Flowable.defer(
+                        () ->
+                            invocationContext.isCancellationRequested()
+                                ? Flowable.<Event>empty()
+                                : subAgent
+                                    .runAsync(invocationContext)
+                                    .compose(completeAfterPersisted(invocationContext))))
+                .repeatUntil(
+                    () ->
+                        invocationContext.isCancellationRequested()
+                            || (maxIterations != null
+                                && timesLooped.incrementAndGet() >= maxIterations))
+                .takeUntil(LoopAgent::hasEscalateAction);
+          });
     }
 
     // Resumable: checkpoint before each sub-agent, pause (not end) on a long-running call.
@@ -199,18 +211,21 @@ public class LoopAgent extends BaseAgent {
     AtomicInteger timesLooped = new AtomicInteger(0);
     return Flowable.fromIterable(subAgents)
         .concatMap(subAgent ->
-            paused.get()
-                ? Flowable.<Event>empty()
-                : subAgent
-                    .runAsync(invocationContext)
-                    .doOnNext(event -> {
-                      if (WorkflowAgentResumption.hasPendingLongRunningCall(event)) {
-                        paused.set(true);
-                      }
-                    })
-                    .compose(completeAfterPersisted(invocationContext)))
+            Flowable.defer(
+                () ->
+                    paused.get() || invocationContext.isCancellationRequested()
+                        ? Flowable.<Event>empty()
+                        : subAgent
+                            .runAsync(invocationContext)
+                            .doOnNext(event -> {
+                              if (WorkflowAgentResumption.hasPendingLongRunningCall(event)) {
+                                paused.set(true);
+                              }
+                            })
+                            .compose(completeAfterPersisted(invocationContext))))
         .repeatUntil(() ->
             paused.get()
+                || invocationContext.isCancellationRequested()
                 || (maxIterations != null && timesLooped.incrementAndGet() >= maxIterations))
         .takeUntil(LoopAgent::hasEscalateAction);
   }
@@ -264,6 +279,10 @@ public class LoopAgent extends BaseAgent {
       int startIndex,
       LoopState state) {
     return Flowable.defer(() -> {
+      if (context.isCancellationRequested()) {
+        state.finished.set(true);
+        return Flowable.<Event>empty();
+      }
       // Checked here so a resume already at the cap stops, not just a completed iteration.
       if (maxIterations != null && state.timesLooped.get() >= maxIterations) {
         state.finished.set(true);
@@ -274,7 +293,9 @@ public class LoopAgent extends BaseAgent {
           Flowable.fromIterable(subAgents.subList(startIndex, subAgents.size()))
               .concatMap(subAgent ->
                   Flowable.defer(() -> {
-                    if (state.shouldExit.get() || state.paused.get()) {
+                    if (state.shouldExit.get()
+                        || state.paused.get()
+                        || context.isCancellationRequested()) {
                       return Flowable.<Event>empty();
                     }
                     // Catches a silent pause by the previous sub-agent.
@@ -307,6 +328,10 @@ public class LoopAgent extends BaseAgent {
                   }));
       return iteration.concatWith(
           Flowable.defer(() -> {
+            if (context.isCancellationRequested()) {
+              state.finished.set(true);
+              return Flowable.<Event>empty();
+            }
             // An escalation exit still closes the loop, as in Python.
             if (state.paused.get()
                 || (!state.shouldExit.get() && context.hasUnansweredLongRunningCallIn(this))) {

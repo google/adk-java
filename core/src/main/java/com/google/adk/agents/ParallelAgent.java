@@ -199,19 +199,28 @@ public class ParallelAgent extends BaseAgent {
 
     Scheduler fanOutScheduler = schedulerFor(invocationContext);
     if (!invocationContext.isResumable()) {
-      var updatedInvocationContext = setBranchForCurrentAgent(this, invocationContext);
-      List<Flowable<Event>> agentFlowables = new ArrayList<>();
-      for (BaseAgent subAgent : currentSubAgents) {
-        agentFlowables.add(
-            subAgent.runAsync(updatedInvocationContext).subscribeOn(fanOutScheduler));
-      }
-      return Flowable.merge(agentFlowables)
-          .takeUntil((Event event) -> asksThisAgentToExit(event, directSubAgentNames));
+      return Flowable.defer(
+          () -> {
+            if (invocationContext.isCancellationRequested()) {
+              return Flowable.empty();
+            }
+            var updatedInvocationContext = setBranchForCurrentAgent(this, invocationContext);
+            List<Flowable<Event>> agentFlowables = new ArrayList<>();
+            for (BaseAgent subAgent : currentSubAgents) {
+              agentFlowables.add(
+                  subAgent.runAsync(updatedInvocationContext).subscribeOn(fanOutScheduler));
+            }
+            return Flowable.merge(agentFlowables)
+                .takeUntil((Event event) -> asksThisAgentToExit(event, directSubAgentNames));
+          });
     }
 
     // Resumable: skip finished branches, checkpoint the start, pause instead of ending.
     return Flowable.defer(
         () -> {
+          if (invocationContext.isCancellationRequested()) {
+            return Flowable.empty();
+          }
           List<BaseAgent> activeSubAgents = new ArrayList<>();
           for (BaseAgent subAgent : currentSubAgents) {
             if (!invocationContext.endOfAgents().getOrDefault(subAgent.name(), false)) {
@@ -252,7 +261,7 @@ public class ParallelAgent extends BaseAgent {
               .concatWith(
                   Flowable.defer(
                       () -> {
-                        if (paused.get()) {
+                        if (paused.get() || invocationContext.isCancellationRequested()) {
                           return Flowable.<Event>empty();
                         }
                         // A sub-agent that never records endOfAgent keeps this agent from ending.

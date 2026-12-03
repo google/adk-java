@@ -125,6 +125,9 @@ public abstract class RunConfig {
 
   public abstract ImmutableMap<String, Object> customMetadata();
 
+  /** Token used to cooperatively cancel this run. */
+  public abstract CancellationToken cancellationToken();
+
   public abstract Builder toBuilder();
 
   public static Builder builder() {
@@ -137,6 +140,7 @@ public abstract class RunConfig {
         .maxLlmCalls(500)
         .autoCreateSession(false)
         .dollarEscapedPlaceholders(false)
+        .cancellationToken(CancellationToken.none())
         .customMetadata(ImmutableMap.of());
   }
 
@@ -154,6 +158,7 @@ public abstract class RunConfig {
         .inputAudioTranscription(runConfig.inputAudioTranscription())
         .autoCreateSession(runConfig.autoCreateSession())
         .dollarEscapedPlaceholders(runConfig.dollarEscapedPlaceholders())
+        .cancellationToken(runConfig.cancellationToken())
         .groupFunctionResponsesInHistoryOverride(
             runConfig.groupFunctionResponsesInHistoryOverride())
         .customMetadata(runConfig.customMetadata());
@@ -256,6 +261,10 @@ public abstract class RunConfig {
 
     @CanIgnoreReturnValue
     public abstract Builder customMetadata(Map<String, Object> customMetadata);
+
+    /** Sets the cooperative cancellation token for the run. */
+    @CanIgnoreReturnValue
+    public abstract Builder cancellationToken(CancellationToken cancellationToken);
 
     /**
      * Sets the three-state grouping override.
