@@ -26,13 +26,16 @@ import static com.google.adk.plugins.agentanalytics.JsonFormatter.toJavaObject;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.RunConfig.StreamingMode;
 import com.google.adk.events.Event;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.BasePlugin;
 import com.google.adk.plugins.agentanalytics.JsonFormatter.TruncationResult;
+import com.google.adk.plugins.agentanalytics.TraceManager.LlmResponseSpanSnapshot;
 import com.google.adk.plugins.agentanalytics.TraceManager.RecordData;
 import com.google.adk.plugins.agentanalytics.TraceManager.SpanIds;
+import com.google.adk.plugins.agentanalytics.TraceManager.SpanRecord;
 import com.google.adk.sessions.Session;
 import com.google.adk.tools.AgentTool;
 import com.google.adk.tools.BaseTool;
@@ -61,6 +64,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
+import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
@@ -74,6 +78,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -93,6 +98,10 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
       Logger.getLogger(BigQueryAgentAnalyticsPlugin.class.getName());
   private static final ImmutableList<String> DEFAULT_AUTH_SCOPES =
       ImmutableList.of("https://www.googleapis.com/auth/cloud-platform");
+  // Mirrors package-private TaskCompletedTool.NAME in com.google.adk.flows.llmflows.
+  private static final String TASK_COMPLETED_TOOL_NAME = "task_completed";
+  // Mirrors GeminiLlmConnection's synthetic error code for unhandled server messages (e.g. goAway).
+  private static final String UNKNOWN_LIVE_SERVER_MESSAGE_ERROR = "Unknown server message.";
   private static final ImmutableMap<String, String> HITL_EVENT_TYPES =
       ImmutableMap.of(
           "adk_request_credential",
@@ -494,11 +503,18 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     // written as rows), not an ambient OpenTelemetry framework span that is never logged as a row.
     // Otherwise parent_span_id would dangle. Ambient OTel still governs trace_id (via getTraceId)
     // for cross-system correlation.
+    Optional<String> spanIdOverride = eventData.flatMap(EventData::spanIdOverride);
+    if (spanIdOverride.isPresent()) {
+      return new ResolvedTraceIds(
+          traceId,
+          spanIdOverride.get(),
+          eventData.flatMap(EventData::parentSpanIdOverride).orElse(null));
+    }
     SpanIds spanIds = traceManager.getCurrentSpanAndParent(invocationContext);
 
     return new ResolvedTraceIds(
         traceId,
-        eventData.flatMap(EventData::spanIdOverride).orElse(spanIds.spanId().orElse(null)),
+        spanIds.spanId().orElse(null),
         eventData
             .flatMap(EventData::parentSpanIdOverride)
             .orElse(spanIds.parentSpanId().orElse(null)));
@@ -591,17 +607,17 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
   }
 
   private Optional<EventData> getCompletedEventData(
-      InvocationContext invocationContext, String expectedKindPrefix) {
+      InvocationContext invocationContext, String expectedKind) {
     TraceManager traceManager = state.getTraceManager(invocationContext.invocationId());
     String traceId = traceManager.getTraceId(invocationContext);
-    // Pop the completed span (of the expected kind) from the trace manager.
-    Optional<RecordData> popped = traceManager.popSpan(invocationContext, expectedKindPrefix);
+    // Pop the completed span along with any child spans whose closing callback never ran.
+    Optional<RecordData> popped = traceManager.unwindSpan(invocationContext, expectedKind);
     if (popped.isEmpty()) {
       // No matching span to pop.
-      logger.info("No span with kind prefix '" + expectedKindPrefix + "' to pop.");
+      logger.info("No span of kind '" + expectedKind + "' to pop.");
       return Optional.empty();
     }
-    Optional<String> parentSpanId = traceManager.getCurrentSpanId(invocationContext);
+    Optional<String> parentSpanId = popped.get().parentSpanId();
 
     EventData.Builder eventDataBuilder = EventData.builder();
     eventDataBuilder.setTraceIdOverride(traceId);
@@ -690,6 +706,24 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
   public Maybe<Event> onEventCallback(InvocationContext invocationContext, Event event) {
     if (!config.enabled() || state.isProcessed(invocationContext.invocationId())) {
       return Maybe.empty();
+    }
+    // Function-response and input-transcription events never close an open llm_request span.
+    boolean isLive = isLiveInvocation(invocationContext);
+    TraceManager traceManager = state.getTraceManager(invocationContext.invocationId());
+    String eventBranch = event.branch().orElse(null);
+    if (event.functionResponses().isEmpty() && event.inputTranscription().isEmpty()) {
+      if (isLive) {
+        if (!event.partial().orElse(false) && isLiveTurnBoundary(event)) {
+          traceManager.popLiveLlmRequestSpan(
+              invocationContext, eventBranch, isBareLiveInterrupted(event));
+        } else if (!Objects.equals(event.author(), "user")
+            && event.functionCalls().isEmpty()
+            && (event.content().isPresent() || event.outputTranscription().isPresent())) {
+          traceManager.markLiveOutputObserved(invocationContext, eventBranch);
+        }
+      } else if (!event.partial().orElse(false)) {
+        traceManager.popLlmRequestSpanForEvent(invocationContext, eventBranch, event.id());
+      }
     }
     // Only emit STATE_DELTA when there is an actual state change, matching the Python plugin
     // (which does not write a STATE_DELTA row for events with an empty state delta).
@@ -856,6 +890,15 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
         }
         event.branch().ifPresent(branch -> extraAttributes.put("source_event_branch", branch));
 
+        EventData.Builder agentResponseData =
+            withFallbackAgent(
+                EventData.builder().setExtraAttributes(extraAttributes), event.author());
+        SpanIds enclosingSpan =
+            traceManager.getCurrentAgentOrInvocationSpanAndParent(
+                invocationContext, eventBranch, event.author());
+        enclosingSpan.spanId().ifPresent(agentResponseData::setSpanIdOverride);
+        enclosingSpan.parentSpanId().ifPresent(agentResponseData::setParentSpanIdOverride);
+
         logCompletable =
             logCompletable.andThen(
                 logEvent(
@@ -863,15 +906,52 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
                     invocationContext,
                     visibleContent,
                     false,
-                    Optional.of(
-                        withFallbackAgent(
-                                EventData.builder().setExtraAttributes(extraAttributes),
-                                event.author())
-                            .build())));
+                    Optional.of(agentResponseData.build())));
       }
     }
 
+    // Reopen an llm_request span for live post-tool replies, which skip beforeModelCallback.
+    if (isLive
+        && !event.partial().orElse(false)
+        && !event.functionResponses().isEmpty()
+        && continuesLiveConnectionAfterFunctionResponse(event)) {
+      traceManager.ensureLiveLlmRequestSpan(invocationContext, eventBranch);
+    }
+
     return logCompletable.andThen(Maybe.empty());
+  }
+
+  private static boolean isLiveTurnBoundary(Event event) {
+    return event.turnComplete().orElse(false)
+        || event.interrupted().orElse(false)
+        || event
+            .errorCode()
+            .filter(BigQueryAgentAnalyticsPlugin::isTerminalLiveErrorCode)
+            .isPresent();
+  }
+
+  private static boolean isBareLiveInterrupted(Event event) {
+    return event.interrupted().orElse(false)
+        && !event.turnComplete().orElse(false)
+        && event.content().isEmpty()
+        && event.outputTranscription().isEmpty()
+        && event
+            .errorCode()
+            .filter(BigQueryAgentAnalyticsPlugin::isTerminalLiveErrorCode)
+            .isEmpty();
+  }
+
+  private static boolean continuesLiveConnectionAfterFunctionResponse(Event event) {
+    if (event.actions().transferToAgent().isPresent()) {
+      return false;
+    }
+    List<Part> parts = event.content().flatMap(Content::parts).orElse(ImmutableList.of());
+    if (parts.isEmpty() || !parts.stream().allMatch(part -> part.functionResponse().isPresent())) {
+      return false;
+    }
+    return event.functionResponses().stream()
+        .noneMatch(
+            response -> Objects.equals(response.name().orElse(null), TASK_COMPLETED_TOOL_NAME));
   }
 
   @Override
@@ -903,10 +983,13 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
         || state.isProcessed(callbackContext.invocationContext().invocationId())) {
       return Maybe.empty();
     }
-    state
-        .getTraceManager(callbackContext.invocationContext().invocationId())
-        .pushSpan(callbackContext.invocationContext(), "agent:" + agent.name());
-    return logEvent("AGENT_STARTING", callbackContext.invocationContext(), null, Optional.empty())
+    SpanRecord agentSpan =
+        state
+            .getTraceManager(callbackContext.invocationContext().invocationId())
+            .pushAgentSpanRecord(callbackContext.invocationContext(), "agent:" + agent.name());
+    EventData startingData = withSpanRecord(EventData.builder(), agentSpan).build();
+    return logEvent(
+            "AGENT_STARTING", callbackContext.invocationContext(), null, Optional.of(startingData))
         .andThen(Maybe.empty());
   }
 
@@ -920,7 +1003,7 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
             "AGENT_COMPLETED",
             callbackContext.invocationContext(),
             null,
-            getCompletedEventData(callbackContext.invocationContext(), "agent:"))
+            getCompletedEventData(callbackContext.invocationContext(), "agent:" + agent.name()))
         .andThen(Maybe.empty());
   }
 
@@ -993,12 +1076,18 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     if (!req.tools().isEmpty()) {
       attributes.put("tools", req.tools().keySet());
     }
+    InvocationContext invocationContext = callbackContext.invocationContext();
+    TraceManager traceManager = state.getTraceManager(invocationContext.invocationId());
+    // Atomically replace any open llm_request span and stamp from the returned record.
+    SpanRecord llmSpan =
+        traceManager.replaceTopSpanRecord(
+            invocationContext, "llm_request", callbackContext.eventId());
     EventData eventData =
-        EventData.builder().setModel(req.model().orElse("")).setExtraAttributes(attributes).build();
-    state
-        .getTraceManager(callbackContext.invocationContext().invocationId())
-        .pushSpan(callbackContext.invocationContext(), "llm_request");
-    return logEvent("LLM_REQUEST", callbackContext.invocationContext(), req, Optional.of(eventData))
+        withSpanRecord(
+                EventData.builder().setModel(req.model().orElse("")).setExtraAttributes(attributes),
+                llmSpan)
+            .build();
+    return logEvent("LLM_REQUEST", invocationContext, req, Optional.of(eventData))
         .andThen(Maybe.empty());
   }
 
@@ -1026,43 +1115,16 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
             });
 
     InvocationContext invocationContext = callbackContext.invocationContext();
-    Optional<String> spanId = traceManager.getCurrentSpanId(invocationContext);
-    SpanIds spanIds = traceManager.getCurrentSpanAndParent(invocationContext);
-    String parentSpanId = spanIds.parentSpanId().orElse(null);
-
-    boolean isPopped = false;
-    Duration duration = Duration.ZERO;
-    Duration ttft = null;
-    Optional<Instant> startTime = Optional.empty();
-    Optional<Instant> firstTokenTime = Optional.empty();
-
-    if (spanId.isPresent()) {
-      traceManager.recordFirstToken(spanId.get());
-      startTime = traceManager.getStartTime(spanId.get());
-      firstTokenTime = traceManager.getFirstTokenTime(spanId.get());
-      if (startTime.isPresent() && firstTokenTime.isPresent()) {
-        ttft = Duration.between(startTime.get(), firstTokenTime.get());
-      }
-    }
-
-    if (llmResponse.partial().orElse(false)) {
-      // Streaming chunk - do NOT pop span yet
-      if (startTime.isPresent()) {
-        duration = Duration.between(startTime.get(), Instant.now());
-      }
-    } else {
-      // Final response - pop span
-      Optional<RecordData> popped = traceManager.popSpan(invocationContext, "llm_request");
-      if (popped.isPresent()) {
-        spanId = Optional.of(popped.get().spanId());
-        duration = popped.get().duration();
-        isPopped = true;
-      }
-    }
-
-    // Always record the internal execution-tree span for the final response so parent_span_id
-    // references a logged row, regardless of any ambient OpenTelemetry span.
-    boolean useOverride = isPopped;
+    LlmResponseSpanSnapshot spanSnapshot =
+        traceManager.captureLlmResponseSpan(
+            invocationContext,
+            isLiveInvocation(invocationContext),
+            llmResponse.partial().orElse(false));
+    Duration duration = spanSnapshot.duration();
+    Duration ttft =
+        spanSnapshot.startTime().isPresent() && spanSnapshot.firstTokenTime().isPresent()
+            ? Duration.between(spanSnapshot.startTime().get(), spanSnapshot.firstTokenTime().get())
+            : null;
 
     EventData.Builder eventDataBuilder = EventData.builder();
     if (!duration.isZero()) {
@@ -1077,14 +1139,9 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
       eventDataBuilder.setUsageMetadata(usageDict);
     }
 
-    if (useOverride) {
-      if (spanId.isPresent()) {
-        eventDataBuilder.setSpanIdOverride(spanId.get());
-      }
-      if (parentSpanId != null) {
-        eventDataBuilder.setParentSpanIdOverride(parentSpanId);
-      }
-    }
+    // Stamp the captured internal execution-tree span IDs so concurrent callbacks cannot divert it.
+    spanSnapshot.spanId().ifPresent(eventDataBuilder::setSpanIdOverride);
+    spanSnapshot.parentSpanId().ifPresent(eventDataBuilder::setParentSpanIdOverride);
 
     return logEvent(
             "LLM_RESPONSE",
@@ -1107,13 +1164,15 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     InvocationContext invocationContext = callbackContext.invocationContext();
     Optional<RecordData> popped = traceManager.popSpan(invocationContext, "llm_request");
     String spanId = popped.map(RecordData::spanId).orElse(null);
-
-    SpanIds spanIds = traceManager.getCurrentSpanAndParent(invocationContext);
-    String parentSpanId = spanIds.spanId().orElse(null);
+    String parentSpanId =
+        popped
+            .flatMap(RecordData::parentSpanId)
+            .or(() -> traceManager.getCurrentSpanAndParent(invocationContext).spanId())
+            .orElse(null);
 
     EventData.Builder eventDataBuilder =
         EventData.builder().setStatus("ERROR").setErrorMessage(formatErrorMessage(error));
-    if (popped.isPresent()) {
+    if (popped.isPresent() && !popped.get().hasSyntheticStartTime()) {
       eventDataBuilder.setLatency(popped.get().duration());
     }
     // Always record the internal execution-tree span so parent_span_id references a logged row.
@@ -1135,23 +1194,14 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     }
     ImmutableMap<String, Object> contentMap =
         ImmutableMap.of("tool_origin", getToolOrigin(tool), "tool", tool.name(), "args", toolArgs);
-    // Push with the function-call identity: ADK executes an event's function calls concurrently by
-    // default within one branch, so tool spans are created, stamped, and popped by operation
-    // identity rather than stack position. Stamp the row directly from the pushed record so a
-    // sibling tool pushing in between cannot divert the row's span IDs.
-    TraceManager.SpanRecord toolSpan =
+    // Close any open llm_request first, then push the tool span keyed by function-call ID.
+    InvocationContext invocationContext = toolContext.invocationContext();
+    SpanRecord toolSpan =
         state
-            .getTraceManager(toolContext.invocationContext().invocationId())
-            .pushSpanRecord(toolContext.invocationContext(), "tool", toolOperationId(toolContext));
-    EventData.Builder startingData = EventData.builder().setSpanIdOverride(toolSpan.spanId());
-    if (toolSpan.parentSpanId() != null) {
-      startingData.setParentSpanIdOverride(toolSpan.parentSpanId());
-    }
-    return logEvent(
-            "TOOL_STARTING",
-            toolContext.invocationContext(),
-            contentMap,
-            Optional.of(startingData.build()))
+            .getTraceManager(invocationContext.invocationId())
+            .pushToolSpanRecord(invocationContext, toolOperationId(toolContext));
+    EventData startingData = withSpanRecord(EventData.builder(), toolSpan).build();
+    return logEvent("TOOL_STARTING", invocationContext, contentMap, Optional.of(startingData))
         .andThen(Maybe.empty());
   }
 
@@ -1167,10 +1217,10 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     state
         .getTraceManager(toolContext.invocationContext().invocationId())
         .ensureInvocationSpan(toolContext.invocationContext());
-    TraceManager traceManager =
-        state.getTraceManager(toolContext.invocationContext().invocationId());
     Optional<RecordData> popped =
-        traceManager.popSpan(toolContext.invocationContext(), "tool", toolOperationId(toolContext));
+        state
+            .getTraceManager(toolContext.invocationContext().invocationId())
+            .popSpan(toolContext.invocationContext(), "tool", toolOperationId(toolContext));
     TruncationResult truncationResult = smartTruncate(result, config.maxContentLength());
     ImmutableMap<String, Object> contentMap =
         ImmutableMap.of(
@@ -1209,10 +1259,10 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     state
         .getTraceManager(toolContext.invocationContext().invocationId())
         .ensureInvocationSpan(toolContext.invocationContext());
-    TraceManager traceManager =
-        state.getTraceManager(toolContext.invocationContext().invocationId());
     Optional<RecordData> popped =
-        traceManager.popSpan(toolContext.invocationContext(), "tool", toolOperationId(toolContext));
+        state
+            .getTraceManager(toolContext.invocationContext().invocationId())
+            .popSpan(toolContext.invocationContext(), "tool", toolOperationId(toolContext));
 
     TruncationResult truncationResult = smartTruncate(toolArgs, config.maxContentLength());
     ImmutableMap<String, Object> contentMap =
@@ -1276,5 +1326,25 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
         && event.functionCalls().isEmpty()
         && event.functionResponses().isEmpty()
         && event.longRunningToolIds().map(Set::isEmpty).orElse(true);
+  }
+
+  private static boolean isLiveInvocation(InvocationContext invocationContext) {
+    return invocationContext.liveRequestQueue().isPresent()
+        || (invocationContext.runConfig() != null
+            && invocationContext.runConfig().streamingMode() == StreamingMode.BIDI);
+  }
+
+  private static boolean isTerminalLiveErrorCode(FinishReason errorCode) {
+    return !Objects.equals(errorCode.toString(), UNKNOWN_LIVE_SERVER_MESSAGE_ERROR);
+  }
+
+  @CanIgnoreReturnValue
+  private static EventData.Builder withSpanRecord(
+      EventData.Builder builder, SpanRecord spanRecord) {
+    builder.setSpanIdOverride(spanRecord.spanId());
+    if (spanRecord.parentSpanId() != null) {
+      builder.setParentSpanIdOverride(spanRecord.parentSpanId());
+    }
+    return builder;
   }
 }

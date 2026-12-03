@@ -18,41 +18,36 @@ package com.google.adk.plugins.agentanalytics;
 
 import com.google.adk.agents.InvocationContext;
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.Iterator;
-import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
 import java.util.logging.Logger;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Manages the BQAA-internal execution tree of span IDs for one invocation.
- *
- * <p>No OpenTelemetry spans are created: records are ID-only, so a host with an SDK exporter
- * configured never receives a duplicate plugin-owned span tree next to ADK's framework spans.
- * Ambient OpenTelemetry context is still consulted for the {@code trace_id} (and the invocation
- * root's {@code span_id}) so BigQuery rows stay joinable to Cloud Trace.
- *
- * <p>Span records are kept in per-branch stacks keyed by {@link InvocationContext#branch()}.
- * Concurrently scheduled {@code ParallelAgent} branches (which share an invocation ID but carry
- * distinct branch strings) never touch each other's stacks, so a branch completing first can no
- * longer pop another branch's span. Within one branch, agent and model spans execute sequentially
- * and use top-of-stack semantics, but ADK executes an event's function calls CONCURRENTLY by
- * default: tool spans therefore carry an operation identity (the function-call ID) plus a parent
- * captured at push time, and are popped by identity rather than stack position. Pops additionally
- * verify the record's {@code kind}, so an error callback firing without its matching push cannot
- * pop an unrelated record.
+ * Manages the BQAA-internal execution tree of ID-only span records for one invocation; it creates
+ * no OpenTelemetry spans, so an SDK exporter never receives a duplicate span tree, and ambient
+ * context only supplies the {@code trace_id} and the invocation root's {@code span_id}. Records are
+ * kept in per-branch stacks keyed by {@link InvocationContext#branch()}, so concurrent {@code
+ * ParallelAgent} branches never pop each other's spans; pops verify the record's {@code kind}, and
+ * tool spans, which run concurrently within a branch, are popped by function-call ID. All state is
+ * guarded by the manager's monitor, since live runs invoke model and event callbacks on different
+ * threads.
  */
 public final class TraceManager {
   private static final Logger logger = Logger.getLogger(TraceManager.class.getName());
@@ -61,13 +56,18 @@ public final class TraceManager {
   private static final String ROOT_BRANCH = "";
 
   // Span records keyed by ADK branch string ("" for the invocation root / unbranched flows).
-  private final ConcurrentHashMap<String, Deque<SpanRecord>> stacksByBranch =
-      new ConcurrentHashMap<>();
-  private volatile String rootAgentName = DEFAULT_ROOT_AGENT_NAME;
-  private volatile String activeInvocationId = "_bq_analytics_active_invocation_id";
-  // Trace ID inherited from the ambient OpenTelemetry span at invocation-root seeding time; null
-  // when no ambient context existed (getTraceId then falls back to the invocation ID).
-  private volatile @Nullable String traceId;
+  @GuardedBy("this")
+  private final Map<String, Deque<SpanRecord>> stacksByBranch = new HashMap<>();
+
+  @GuardedBy("this")
+  private String rootAgentName = DEFAULT_ROOT_AGENT_NAME;
+
+  @GuardedBy("this")
+  private String activeInvocationId = "_bq_analytics_active_invocation_id";
+
+  // Ambient OpenTelemetry trace ID captured at root seeding, or null to use the invocation ID.
+  @GuardedBy("this")
+  private @Nullable String traceId;
 
   TraceManager() {}
 
@@ -79,12 +79,16 @@ public final class TraceManager {
     abstract String kind();
 
     /**
-     * Identity of the operation this span belongs to (the tool's function-call ID), or null for
-     * spans whose kind executes sequentially within a branch. ADK runs an event's function calls
-     * concurrently by default, all under the same branch, so tool spans must be popped by operation
-     * identity rather than stack position.
+     * Function-call ID of a tool span, or null for spans that run sequentially within a branch.
+     * Concurrent tool calls share a branch, so tool spans are popped by this identity.
      */
     abstract @Nullable String operationId();
+
+    /**
+     * Event ID of the model callback that pushed this span, or null when absent, so non-live event
+     * completion pops only the {@code llm_request} span belonging to that event.
+     */
+    abstract @Nullable String callbackEventId();
 
     /** The enclosing span at push time, so concurrent siblings do not corrupt parent linkage. */
     abstract @Nullable String parentSpanId();
@@ -93,14 +97,30 @@ public final class TraceManager {
 
     abstract AtomicReference<Instant> firstTokenTime();
 
+    /** True once ordered {@code onEventCallback} output has been observed for this span. */
+    abstract AtomicBoolean orderedOutputObserved();
+
+    /** True when first model output opened this span, so its start time measures no latency. */
+    abstract boolean hasSyntheticStartTime();
+
     static SpanRecord create(
         String spanId,
         String kind,
         @Nullable String operationId,
+        @Nullable String callbackEventId,
         @Nullable String parentSpanId,
-        Instant startTime) {
+        Instant startTime,
+        boolean hasSyntheticStartTime) {
       return new AutoValue_TraceManager_SpanRecord(
-          spanId, kind, operationId, parentSpanId, startTime, new AtomicReference<>());
+          spanId,
+          kind,
+          operationId,
+          callbackEventId,
+          parentSpanId,
+          startTime,
+          new AtomicReference<>(),
+          new AtomicBoolean(),
+          hasSyntheticStartTime);
     }
   }
 
@@ -112,9 +132,15 @@ public final class TraceManager {
 
     abstract Duration duration();
 
-    static RecordData create(String spanId, @Nullable String parentSpanId, Duration duration) {
+    abstract boolean hasSyntheticStartTime();
+
+    static RecordData create(
+        String spanId,
+        @Nullable String parentSpanId,
+        Duration duration,
+        boolean hasSyntheticStartTime) {
       return new AutoValue_TraceManager_RecordData(
-          spanId, Optional.ofNullable(parentSpanId), duration);
+          spanId, Optional.ofNullable(parentSpanId), duration, hasSyntheticStartTime);
     }
   }
 
@@ -130,11 +156,38 @@ public final class TraceManager {
     }
   }
 
-  public String getRootAgentName() {
+  @AutoValue
+  abstract static class LlmResponseSpanSnapshot {
+    abstract Optional<String> spanId();
+
+    abstract Optional<String> parentSpanId();
+
+    abstract Optional<Instant> startTime();
+
+    abstract Optional<Instant> firstTokenTime();
+
+    abstract Duration duration();
+
+    static LlmResponseSpanSnapshot create(
+        @Nullable String spanId,
+        @Nullable String parentSpanId,
+        @Nullable Instant startTime,
+        @Nullable Instant firstTokenTime,
+        Duration duration) {
+      return new AutoValue_TraceManager_LlmResponseSpanSnapshot(
+          Optional.ofNullable(spanId),
+          Optional.ofNullable(parentSpanId),
+          Optional.ofNullable(startTime),
+          Optional.ofNullable(firstTokenTime),
+          duration);
+    }
+  }
+
+  public synchronized String getRootAgentName() {
     return rootAgentName;
   }
 
-  public void initTrace(InvocationContext context) {
+  public synchronized void initTrace(InvocationContext context) {
     var rootAgent = context.agent().rootAgent();
     if (rootAgent != null && rootAgent.name() != null) {
       this.rootAgentName = rootAgent.name();
@@ -142,11 +195,10 @@ public final class TraceManager {
   }
 
   /**
-   * Sets the root agent name from the invocation context if it is still the sentinel default.
-   * Null-safe: workflow-driven callbacks with no current agent leave the sentinel in place for a
-   * later event to resolve.
+   * Sets the root agent name from {@code context} if it is still the sentinel default. A callback
+   * with no current agent leaves the sentinel in place for a later event to resolve.
    */
-  public void initTraceIfNeeded(InvocationContext context) {
+  public synchronized void initTraceIfNeeded(InvocationContext context) {
     if (!Objects.equals(rootAgentName, DEFAULT_ROOT_AGENT_NAME)) {
       return;
     }
@@ -157,7 +209,7 @@ public final class TraceManager {
     }
   }
 
-  public String getTraceId(InvocationContext context) {
+  public synchronized String getTraceId(InvocationContext context) {
     String tid = this.traceId;
     if (tid != null) {
       return tid;
@@ -169,6 +221,461 @@ public final class TraceManager {
     }
     // Fallback to the invocation ID.
     return context.invocationId();
+  }
+
+  /** Pushes an ID-only span record onto the calling branch's stack. No OTel span is created. */
+  @CanIgnoreReturnValue
+  public String pushSpan(InvocationContext context, String spanName) {
+    return pushSpanRecord(context, spanName, /* operationId= */ null).spanId();
+  }
+
+  /**
+   * Records the ambient OpenTelemetry span's IDs as the invocation root without creating or owning
+   * any span, so plugin-emitted rows correlate with the host's existing tracing.
+   */
+  @CanIgnoreReturnValue
+  public synchronized String attachCurrentSpan(InvocationContext context) {
+    SpanContext ambient = Span.current().getSpanContext();
+    String spanId;
+    if (ambient.isValid()) {
+      spanId = ambient.getSpanId();
+      this.traceId = ambient.getTraceId();
+    } else {
+      spanId = newSpanId();
+    }
+    stackFor(branchKey(context))
+        .addLast(
+            SpanRecord.create(
+                spanId,
+                "invocation",
+                /* operationId= */ null,
+                /* callbackEventId= */ null,
+                /* parentSpanId= */ null,
+                instantOrSystemNow(context),
+                /* hasSyntheticStartTime= */ false));
+    return spanId;
+  }
+
+  public synchronized void ensureInvocationSpan(InvocationContext context) {
+    String currentInv = context.invocationId();
+
+    if (hasAnyRecords()) {
+      if (currentInv.equals(activeInvocationId)) {
+        return;
+      }
+      logger.fine("Clearing stale span records from previous invocation.");
+      clearStack();
+    }
+
+    activeInvocationId = currentInv;
+    // Reset the inherited trace ID so a new invocation without ambient context does not reuse it.
+    this.traceId = null;
+
+    if (Span.current().getSpanContext().isValid()) {
+      attachCurrentSpan(context);
+    } else {
+      pushSpan(context, "invocation");
+    }
+  }
+
+  /** Pops the calling branch's top span record if its kind matches {@code expectedKindPrefix}. */
+  @CanIgnoreReturnValue
+  public Optional<RecordData> popSpan(InvocationContext context, String expectedKindPrefix) {
+    return popSpan(context, expectedKindPrefix, /* operationId= */ null);
+  }
+
+  /**
+   * Pops the calling branch's matching span record, never another branch's. With an {@code
+   * operationId}, the newest record of that kind and operation identity is removed, even when a
+   * concurrent sibling tool's record sits above it. Without one, only the top record is popped, and
+   * only when its kind matches, so a callback without its matching push pops nothing unrelated.
+   */
+  @CanIgnoreReturnValue
+  public synchronized Optional<RecordData> popSpan(
+      InvocationContext context, String expectedKindPrefix, @Nullable String operationId) {
+    String branch = branchKey(context);
+    Deque<SpanRecord> stack = stacksByBranch.get(branch);
+    if (stack == null || stack.isEmpty()) {
+      return Optional.empty();
+    }
+    if (operationId != null) {
+      Iterator<SpanRecord> descending = stack.descendingIterator();
+      while (descending.hasNext()) {
+        SpanRecord record = descending.next();
+        if (record.kind().startsWith(expectedKindPrefix)
+            && operationId.equals(record.operationId())) {
+          descending.remove();
+          return Optional.of(toRecordData(record, instantOrSystemNow(context)));
+        }
+      }
+      logger.fine(
+          "No '" + expectedKindPrefix + "' span to pop for operation '" + operationId + "'.");
+      return Optional.empty();
+    }
+    SpanRecord top = stack.peekLast();
+    if (!top.kind().startsWith(expectedKindPrefix)) {
+      logger.fine("Not popping '" + top.kind() + "' span: expected '" + expectedKindPrefix + "'.");
+      return Optional.empty();
+    }
+    return Optional.of(toRecordData(stack.removeLast(), instantOrSystemNow(context)));
+  }
+
+  public synchronized void clearStack() {
+    // Records are ID-only; there are no OTel spans to end.
+    stacksByBranch.clear();
+  }
+
+  public synchronized SpanIds getCurrentSpanAndParent(InvocationContext context) {
+    return toSpanIds(newestRecord(branchKey(context), (branch, record) -> true));
+  }
+
+  public synchronized Optional<String> getCurrentSpanId(InvocationContext context) {
+    return getCurrentSpanAndParent(context).spanId();
+  }
+
+  public Optional<Instant> getStartTime(String spanId) {
+    return findSpanRecord(spanId).map(SpanRecord::startTime);
+  }
+
+  public Optional<Instant> getFirstTokenTime(String spanId) {
+    return findSpanRecord(spanId).map(record -> record.firstTokenTime().get());
+  }
+
+  public void recordFirstToken(String spanId) {
+    findSpanRecord(spanId)
+        .ifPresent(record -> record.firstTokenTime().compareAndSet(null, Instant.now()));
+  }
+
+  /**
+   * Pushes an ID-only span record with an optional operation identity (a tool's function-call ID).
+   * The parent is resolved at push time, skipping concurrent siblings of the same kind, so a second
+   * tool that starts while the first is running parents to the enclosing agent span.
+   */
+  @CanIgnoreReturnValue
+  synchronized SpanRecord pushSpanRecord(
+      InvocationContext context, String spanName, @Nullable String operationId) {
+    return pushSpanRecordOnBranch(
+        branchKey(context),
+        spanName,
+        operationId,
+        /* callbackEventId= */ null,
+        /* hasSyntheticStartTime= */ false,
+        instantOrSystemNow(context));
+  }
+
+  /** Atomically replaces any open top span of kind {@code spanName} on the current branch. */
+  @CanIgnoreReturnValue
+  synchronized SpanRecord replaceTopSpanRecord(
+      InvocationContext context, String spanName, @Nullable String callbackEventId) {
+    return pushSpanClosingTopKind(
+        context, spanName, /* closeTopKind= */ spanName, /* operationId= */ null, callbackEventId);
+  }
+
+  /** Atomically closes any open top {@code llm_request} span before pushing a tool span. */
+  @CanIgnoreReturnValue
+  synchronized SpanRecord pushToolSpanRecord(
+      InvocationContext context, @Nullable String operationId) {
+    return pushSpanClosingTopKind(
+        context,
+        /* spanName= */ "tool",
+        /* closeTopKind= */ "llm_request",
+        operationId,
+        /* callbackEventId= */ null);
+  }
+
+  /** Atomically closes any open top {@code llm_request} span before pushing an agent span. */
+  @CanIgnoreReturnValue
+  synchronized SpanRecord pushAgentSpanRecord(InvocationContext context, String agentSpanName) {
+    return pushSpanClosingTopKind(
+        context,
+        agentSpanName,
+        /* closeTopKind= */ "llm_request",
+        /* operationId= */ null,
+        /* callbackEventId= */ null);
+  }
+
+  /** Ensures an open top {@code llm_request} span on the target branch for post-tool replies. */
+  @CanIgnoreReturnValue
+  synchronized SpanRecord ensureLiveLlmRequestSpan(
+      InvocationContext context, @Nullable String eventBranch) {
+    return ensureLiveLlmRequestSpanOnBranch(
+        resolveBranch(context, eventBranch),
+        /* hasSyntheticStartTime= */ false,
+        instantOrSystemNow(context));
+  }
+
+  /**
+   * Atomically captures span IDs, first-token timing, and latency for an {@code LLM_RESPONSE} row,
+   * popping the {@code llm_request} span on final responses. In live runs, ensures an open {@code
+   * llm_request} span exists before recording first-token timing.
+   */
+  synchronized LlmResponseSpanSnapshot captureLlmResponseSpan(
+      InvocationContext context, boolean isLive, boolean isPartial) {
+    String branch = branchKey(context);
+    Instant now = instantOrSystemNow(context);
+    SpanRecord current =
+        isLive
+            ? ensureLiveLlmRequestSpanOnBranch(branch, /* hasSyntheticStartTime= */ true, now)
+            : newestRecord(branch, (key, record) -> true).orElse(null);
+
+    String spanId = null;
+    String parentSpanId = null;
+    Instant startTime = null;
+    Instant firstTokenTime = null;
+    if (current != null) {
+      spanId = current.spanId();
+      parentSpanId = current.parentSpanId();
+      if (current.kind().equals("llm_request")) {
+        current.firstTokenTime().compareAndSet(null, now);
+        if (!current.hasSyntheticStartTime()) {
+          startTime = current.startTime();
+          firstTokenTime = current.firstTokenTime().get();
+        }
+      }
+    }
+
+    Duration duration = Duration.ZERO;
+    if (isPartial) {
+      if (startTime != null) {
+        duration = Duration.between(startTime, now);
+      }
+    } else {
+      Deque<SpanRecord> stack = stacksByBranch.get(branch);
+      if (stack != null && !stack.isEmpty() && stack.peekLast().kind().equals("llm_request")) {
+        RecordData popped = toRecordData(stack.removeLast(), now);
+        spanId = popped.spanId();
+        parentSpanId = popped.parentSpanId().orElse(null);
+        duration = popped.hasSyntheticStartTime() ? Duration.ZERO : popped.duration();
+      }
+    }
+    return LlmResponseSpanSnapshot.create(
+        spanId, parentSpanId, startTime, firstTokenTime, duration);
+  }
+
+  /**
+   * Pops the target branch's top {@code llm_request} span on a non-partial non-live event, closing
+   * a turn whose {@code afterModelCallback} never ran. A mismatching {@code callbackEventId} keeps
+   * the span of a next step that started before this event was persisted.
+   */
+  @CanIgnoreReturnValue
+  synchronized Optional<RecordData> popLlmRequestSpanForEvent(
+      InvocationContext context, @Nullable String eventBranch, @Nullable String eventId) {
+    String branch = resolveBranch(context, eventBranch);
+    Deque<SpanRecord> stack = stacksByBranch.get(branch);
+    SpanRecord top = stack != null ? stack.peekLast() : null;
+    if (top == null || !top.kind().equals("llm_request")) {
+      return Optional.empty();
+    }
+    if (top.callbackEventId() != null && !top.callbackEventId().equals(eventId)) {
+      logger.fine("Not popping llm_request span for unmatched event '" + eventId + "'.");
+      return Optional.empty();
+    }
+    return Optional.of(toRecordData(stack.removeLast(), instantOrSystemNow(context)));
+  }
+
+  /** Marks the target branch's top {@code llm_request} span as having observed ordered output. */
+  synchronized void markLiveOutputObserved(
+      InvocationContext context, @Nullable String eventBranch) {
+    String branch = resolveBranch(context, eventBranch);
+    Deque<SpanRecord> stack = stacksByBranch.get(branch);
+    if (stack != null && !stack.isEmpty() && stack.peekLast().kind().equals("llm_request")) {
+      stack.peekLast().orderedOutputObserved().set(true);
+    }
+  }
+
+  /** Pops the target branch's top {@code llm_request} span on a terminal live event. */
+  @CanIgnoreReturnValue
+  synchronized Optional<RecordData> popLiveLlmRequestSpan(
+      InvocationContext context, @Nullable String eventBranch, boolean isBareInterrupted) {
+    String branch = resolveBranch(context, eventBranch);
+    Deque<SpanRecord> stack = stacksByBranch.get(branch);
+    if (stack == null || stack.isEmpty() || !stack.peekLast().kind().equals("llm_request")) {
+      return Optional.empty();
+    }
+    if (isBareInterrupted && !stack.peekLast().orderedOutputObserved().get()) {
+      // A live server may acknowledge new input with a bare interrupted before ordered output.
+      return Optional.empty();
+    }
+    return Optional.of(toRecordData(stack.removeLast(), instantOrSystemNow(context)));
+  }
+
+  /**
+   * Pops the newest span of {@code expectedKind} along with any spans above it whose closing
+   * callback never ran, such as a short-circuited or unfinished model call. Only the invocation
+   * span is also looked up in enclosing branches, and unwinding it clears descendant branches.
+   */
+  @CanIgnoreReturnValue
+  synchronized Optional<RecordData> unwindSpan(InvocationContext context, String expectedKind) {
+    String branch = branchKey(context);
+    boolean isInvocation = expectedKind.equals("invocation");
+    ImmutableList<String> keys = isInvocation ? branchKeyChain(branch) : ImmutableList.of(branch);
+    for (String key : keys) {
+      Deque<SpanRecord> stack = stacksByBranch.get(key);
+      if (stack != null && stack.stream().anyMatch(span -> span.kind().equals(expectedKind))) {
+        SpanRecord record = stack.removeLast();
+        while (!record.kind().equals(expectedKind)) {
+          record = stack.removeLast();
+        }
+        String prefix = key.isEmpty() ? "" : key + ".";
+        if (isInvocation) {
+          stacksByBranch.keySet().removeIf(other -> !other.equals(key) && other.startsWith(prefix));
+        }
+        return Optional.of(toRecordData(record, instantOrSystemNow(context)));
+      }
+    }
+    logger.fine("No span of kind '" + expectedKind + "' to unwind.");
+    return Optional.empty();
+  }
+
+  /**
+   * Returns the enclosing agent (or invocation) span and its parent for {@code eventBranch},
+   * preferring a matching {@code agent:<author>} record. Open {@code llm_request} and {@code tool}
+   * spans are skipped so {@code AGENT_RESPONSE} never inherits a model or tool span.
+   */
+  synchronized SpanIds getCurrentAgentOrInvocationSpanAndParent(
+      InvocationContext context, @Nullable String eventBranch, @Nullable String author) {
+    String branch = resolveBranch(context, eventBranch);
+    Optional<SpanRecord> enclosing = Optional.empty();
+    if (author != null && !author.isEmpty()) {
+      String authorKind = "agent:" + author;
+      enclosing = newestRecord(branch, (key, record) -> record.kind().equals(authorKind));
+    }
+    if (enclosing.isEmpty()) {
+      enclosing =
+          newestRecord(
+              branch,
+              (key, record) ->
+                  !record.kind().equals("llm_request") && !record.kind().equals("tool"));
+    }
+    return toSpanIds(enclosing);
+  }
+
+  @GuardedBy("this")
+  private SpanRecord ensureLiveLlmRequestSpanOnBranch(
+      String branch, boolean hasSyntheticStartTime, Instant now) {
+    Deque<SpanRecord> stack = stackFor(branch);
+    if (!stack.isEmpty() && stack.peekLast().kind().equals("llm_request")) {
+      return stack.peekLast();
+    }
+    return pushSpanRecordOnBranch(
+        branch,
+        /* spanName= */ "llm_request",
+        /* operationId= */ null,
+        /* callbackEventId= */ null,
+        hasSyntheticStartTime,
+        now);
+  }
+
+  /** Pushes a span after closing the branch's top record when it is of {@code closeTopKind}. */
+  @GuardedBy("this")
+  private SpanRecord pushSpanClosingTopKind(
+      InvocationContext context,
+      String spanName,
+      String closeTopKind,
+      @Nullable String operationId,
+      @Nullable String callbackEventId) {
+    String branch = branchKey(context);
+    Deque<SpanRecord> stack = stacksByBranch.get(branch);
+    if (stack != null && !stack.isEmpty() && stack.peekLast().kind().equals(closeTopKind)) {
+      stack.removeLast();
+    }
+    return pushSpanRecordOnBranch(
+        branch,
+        spanName,
+        operationId,
+        callbackEventId,
+        /* hasSyntheticStartTime= */ false,
+        instantOrSystemNow(context));
+  }
+
+  /**
+   * Pushes a record whose parent is the newest record in the branch chain. Skipped as parents are
+   * concurrent same-kind siblings carrying an operation identity, in-flight current-branch tools
+   * for an {@code llm_request}, and open {@code llm_request} spans for an {@code agent:} span.
+   */
+  @GuardedBy("this")
+  private SpanRecord pushSpanRecordOnBranch(
+      String branch,
+      String spanName,
+      @Nullable String operationId,
+      @Nullable String callbackEventId,
+      boolean hasSyntheticStartTime,
+      Instant startTime) {
+    boolean isLlmRequest = spanName.equals("llm_request");
+    boolean isAgent = spanName.startsWith("agent:");
+    BiPredicate<String, SpanRecord> isSkipped =
+        (key, record) -> {
+          boolean isConcurrentSibling = operationId != null && record.kind().equals(spanName);
+          boolean isBranchTool = isLlmRequest && key.equals(branch) && record.kind().equals("tool");
+          return (record.operationId() != null && (isConcurrentSibling || isBranchTool))
+              || (isAgent && record.kind().equals("llm_request"));
+        };
+    SpanRecord record =
+        SpanRecord.create(
+            newSpanId(),
+            spanName,
+            operationId,
+            callbackEventId,
+            newestRecord(branch, isSkipped.negate()).map(SpanRecord::spanId).orElse(null),
+            startTime,
+            hasSyntheticStartTime);
+    stackFor(branch).addLast(record);
+    return record;
+  }
+
+  /** Returns the newest record that {@code filter} accepts, from {@code branch} up to the root. */
+  @GuardedBy("this")
+  private Optional<SpanRecord> newestRecord(String branch, BiPredicate<String, SpanRecord> filter) {
+    for (String key : branchKeyChain(branch)) {
+      Deque<SpanRecord> stack = stacksByBranch.get(key);
+      if (stack == null) {
+        continue;
+      }
+      Iterator<SpanRecord> descending = stack.descendingIterator();
+      while (descending.hasNext()) {
+        SpanRecord record = descending.next();
+        if (filter.test(key, record)) {
+          return Optional.of(record);
+        }
+      }
+    }
+    return Optional.empty();
+  }
+
+  @GuardedBy("this")
+  private boolean hasAnyRecords() {
+    return stacksByBranch.values().stream().anyMatch(stack -> !stack.isEmpty());
+  }
+
+  @GuardedBy("this")
+  private Deque<SpanRecord> stackFor(String branch) {
+    return stacksByBranch.computeIfAbsent(branch, b -> new ArrayDeque<>());
+  }
+
+  private synchronized Optional<SpanRecord> findSpanRecord(String spanId) {
+    return stacksByBranch.values().stream()
+        .flatMap(Deque::stream)
+        .filter(record -> record.spanId().equals(spanId))
+        .findFirst();
+  }
+
+  private static RecordData toRecordData(SpanRecord record, Instant now) {
+    return RecordData.create(
+        record.spanId(),
+        record.parentSpanId(),
+        Duration.between(record.startTime(), now),
+        record.hasSyntheticStartTime());
+  }
+
+  private static SpanIds toSpanIds(Optional<SpanRecord> record) {
+    return SpanIds.create(
+        record.map(SpanRecord::spanId).orElse(null),
+        record.map(SpanRecord::parentSpanId).orElse(null));
+  }
+
+  private static Instant instantOrSystemNow(@Nullable InvocationContext context) {
+    Instant now = context != null ? context.now() : null;
+    return now != null ? now : Instant.now();
   }
 
   private static String newSpanId() {
@@ -184,278 +691,25 @@ public final class TraceManager {
     }
   }
 
-  private Deque<SpanRecord> stackFor(String branch) {
-    return stacksByBranch.computeIfAbsent(branch, b -> new ConcurrentLinkedDeque<>());
+  private static String resolveBranch(InvocationContext context, @Nullable String eventBranch) {
+    return eventBranch != null && !eventBranch.isEmpty() ? eventBranch : branchKey(context);
   }
 
   /**
-   * Returns the stacks from the given branch up its ancestor chain to the root branch, most
-   * specific first. A branch "p.a" resolves to ["p.a", "p", ""] (existing stacks only).
+   * Returns the branch keys from {@code branch} up its ancestor chain to the root branch, most
+   * specific first. A branch "p.a" resolves to ["p.a", "p", ""].
    */
-  private List<Deque<SpanRecord>> branchChain(String branch) {
-    List<Deque<SpanRecord>> chain = new ArrayList<>();
+  private static ImmutableList<String> branchKeyChain(String branch) {
+    ImmutableList.Builder<String> keys = ImmutableList.builder();
     String key = branch;
     while (true) {
-      Deque<SpanRecord> stack = stacksByBranch.get(key);
-      if (stack != null) {
-        chain.add(stack);
-      }
+      keys.add(key);
       if (key.isEmpty()) {
         break;
       }
       int lastDot = key.lastIndexOf('.');
       key = lastDot >= 0 ? key.substring(0, lastDot) : ROOT_BRANCH;
     }
-    return chain;
-  }
-
-  /** Pushes an ID-only span record onto the calling branch's stack. No OTel span is created. */
-  @CanIgnoreReturnValue
-  public String pushSpan(InvocationContext context, String spanName) {
-    return pushSpanRecord(context, spanName, null).spanId();
-  }
-
-  /**
-   * Pushes an ID-only span record with an optional operation identity (the tool's function-call
-   * ID). The parent span is resolved and stored at push time; when an operation identity is given,
-   * concurrent sibling records of the same kind are skipped so a second tool starting while the
-   * first is still running parents to the enclosing agent span, not to its sibling.
-   */
-  @CanIgnoreReturnValue
-  SpanRecord pushSpanRecord(
-      InvocationContext context, String spanName, @Nullable String operationId) {
-    String branch = branchKey(context);
-    String parentSpanId = findParentSpanId(branch, operationId == null ? null : spanName);
-    SpanRecord record =
-        SpanRecord.create(newSpanId(), spanName, operationId, parentSpanId, Instant.now());
-    stackFor(branch).addLast(record);
-    return record;
-  }
-
-  /**
-   * Newest record in the branch chain to serve as a new span's parent. When {@code
-   * skipConcurrentKind} is set, records of that kind carrying an operation identity are skipped:
-   * they are concurrent siblings of the span being pushed, not its ancestors.
-   */
-  private @Nullable String findParentSpanId(String branch, @Nullable String skipConcurrentKind) {
-    for (Deque<SpanRecord> stack : branchChain(branch)) {
-      Iterator<SpanRecord> descending = stack.descendingIterator();
-      while (descending.hasNext()) {
-        SpanRecord record = descending.next();
-        if (skipConcurrentKind != null
-            && record.kind().equals(skipConcurrentKind)
-            && record.operationId() != null) {
-          continue;
-        }
-        return record.spanId();
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Records the ambient OpenTelemetry span's IDs as the invocation root without creating or owning
-   * any span, so plugin-emitted rows correlate with the host's existing tracing.
-   */
-  @CanIgnoreReturnValue
-  public String attachCurrentSpan(InvocationContext context) {
-    SpanContext ambient = Span.current().getSpanContext();
-    String spanId;
-    if (ambient.isValid()) {
-      spanId = ambient.getSpanId();
-      this.traceId = ambient.getTraceId();
-    } else {
-      spanId = newSpanId();
-    }
-    stackFor(branchKey(context))
-        .addLast(SpanRecord.create(spanId, "invocation", null, null, Instant.now()));
-    return spanId;
-  }
-
-  public void ensureInvocationSpan(InvocationContext context) {
-    String currentInv = context.invocationId();
-
-    if (hasAnyRecords()) {
-      if (currentInv.equals(activeInvocationId)) {
-        return;
-      }
-      logger.fine("Clearing stale span records from previous invocation.");
-      clearStack();
-    }
-
-    activeInvocationId = currentInv;
-    // Reset the inherited trace ID so a new invocation without ambient context does not reuse the
-    // previous invocation's trace ID (attachCurrentSpan re-captures it when ambient is valid).
-    this.traceId = null;
-
-    if (Span.current().getSpanContext().isValid()) {
-      attachCurrentSpan(context);
-    } else {
-      pushSpan(context, "invocation");
-    }
-  }
-
-  private boolean hasAnyRecords() {
-    for (Deque<SpanRecord> stack : stacksByBranch.values()) {
-      if (!stack.isEmpty()) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Pops the calling branch's top span record if its kind matches {@code expectedKindPrefix}.
-   *
-   * <p>The branch scoping prevents a concurrently completing {@code ParallelAgent} branch from
-   * popping another branch's span; the kind check prevents a mismatched pop (e.g. an error callback
-   * firing without its corresponding push) from corrupting the stack.
-   */
-  @CanIgnoreReturnValue
-  public Optional<RecordData> popSpan(InvocationContext context, String expectedKindPrefix) {
-    return popSpan(context, expectedKindPrefix, null);
-  }
-
-  /**
-   * Pops the calling branch's matching span record.
-   *
-   * <p>With an {@code operationId}, the record is located by kind AND operation identity
-   * (newest-first) rather than stack position: ADK executes an event's function calls concurrently
-   * by default within one branch, so a completion must remove its own record even when a sibling
-   * tool's record sits above it. Without an {@code operationId}, only the branch's top record is
-   * popped, and only when its kind matches.
-   */
-  @CanIgnoreReturnValue
-  public Optional<RecordData> popSpan(
-      InvocationContext context, String expectedKindPrefix, @Nullable String operationId) {
-    Deque<SpanRecord> stack = stacksByBranch.get(branchKey(context));
-    if (stack == null || stack.isEmpty()) {
-      return Optional.empty();
-    }
-    if (operationId != null) {
-      Iterator<SpanRecord> descending = stack.descendingIterator();
-      while (descending.hasNext()) {
-        SpanRecord record = descending.next();
-        if (record.kind().startsWith(expectedKindPrefix)
-            && operationId.equals(record.operationId())) {
-          descending.remove();
-          return Optional.of(
-              RecordData.create(
-                  record.spanId(),
-                  record.parentSpanId(),
-                  Duration.between(record.startTime(), Instant.now())));
-        }
-      }
-      logger.fine(
-          "No span with kind prefix '"
-              + expectedKindPrefix
-              + "' and operation ID '"
-              + operationId
-              + "' to pop.");
-      return Optional.empty();
-    }
-    SpanRecord top = stack.peekLast();
-    if (top == null) {
-      return Optional.empty();
-    }
-    if (!top.kind().startsWith(expectedKindPrefix)) {
-      logger.fine(
-          "Not popping span of kind '"
-              + top.kind()
-              + "': expected kind prefix '"
-              + expectedKindPrefix
-              + "'.");
-      return Optional.empty();
-    }
-    SpanRecord record = stack.pollLast();
-    if (record == null) {
-      return Optional.empty();
-    }
-    return Optional.of(
-        RecordData.create(
-            record.spanId(),
-            record.parentSpanId(),
-            Duration.between(record.startTime(), Instant.now())));
-  }
-
-  public void clearStack() {
-    // Records are ID-only; there are no OTel spans to end.
-    stacksByBranch.clear();
-  }
-
-  public SpanIds getCurrentSpanAndParent(InvocationContext context) {
-    List<Deque<SpanRecord>> chain = branchChain(branchKey(context));
-
-    SpanRecord current = null;
-    int currentChainIndex = -1;
-    for (int i = 0; i < chain.size(); i++) {
-      SpanRecord top = chain.get(i).peekLast();
-      if (top != null) {
-        current = top;
-        currentChainIndex = i;
-        break;
-      }
-    }
-    if (current == null) {
-      return SpanIds.create(null, null);
-    }
-
-    // Parent: the record below the current one in its own stack, else the nearest non-empty
-    // ancestor branch's top (a branch's first span parents to the invocation root).
-    SpanRecord parent = null;
-    Iterator<SpanRecord> descending = chain.get(currentChainIndex).descendingIterator();
-    if (descending.hasNext()) {
-      descending.next(); // Skip the current record.
-      if (descending.hasNext()) {
-        parent = descending.next();
-      }
-    }
-    if (parent == null) {
-      for (int i = currentChainIndex + 1; i < chain.size(); i++) {
-        SpanRecord top = chain.get(i).peekLast();
-        if (top != null) {
-          parent = top;
-          break;
-        }
-      }
-    }
-    return SpanIds.create(current.spanId(), parent == null ? null : parent.spanId());
-  }
-
-  public Optional<String> getCurrentSpanId(InvocationContext context) {
-    for (Deque<SpanRecord> stack : branchChain(branchKey(context))) {
-      SpanRecord top = stack.peekLast();
-      if (top != null) {
-        return Optional.of(top.spanId());
-      }
-    }
-    return Optional.empty();
-  }
-
-  private Optional<SpanRecord> findSpanRecord(String spanId) {
-    for (Deque<SpanRecord> stack : stacksByBranch.values()) {
-      // Search from newest to oldest for efficiency.
-      Iterator<SpanRecord> iterator = stack.descendingIterator();
-      while (iterator.hasNext()) {
-        SpanRecord record = iterator.next();
-        if (record.spanId().equals(spanId)) {
-          return Optional.of(record);
-        }
-      }
-    }
-    return Optional.empty();
-  }
-
-  public void recordFirstToken(String spanId) {
-    findSpanRecord(spanId)
-        .ifPresent(record -> record.firstTokenTime().compareAndSet(null, Instant.now()));
-  }
-
-  public Optional<Instant> getStartTime(String spanId) {
-    return findSpanRecord(spanId).map(SpanRecord::startTime);
-  }
-
-  public Optional<Instant> getFirstTokenTime(String spanId) {
-    return findSpanRecord(spanId).map(record -> record.firstTokenTime().get());
+    return keys.build();
   }
 }

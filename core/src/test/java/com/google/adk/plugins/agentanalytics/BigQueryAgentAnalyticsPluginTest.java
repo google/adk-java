@@ -44,6 +44,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.LiveRequestQueue;
+import com.google.adk.agents.RunConfig;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.models.LlmRequest;
@@ -78,11 +80,13 @@ import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Candidate;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
+import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
+import com.google.genai.types.Transcription;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.Tracer;
@@ -90,7 +94,9 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import io.opentelemetry.sdk.testing.junit4.OpenTelemetryRule;
 import io.reactivex.rxjava3.core.Flowable;
+import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -101,9 +107,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -144,6 +152,8 @@ public class BigQueryAgentAnalyticsPluginTest {
   private BigQueryLoggerConfig config;
   private PluginState state;
   private BigQueryAgentAnalyticsPlugin plugin;
+  private Session defaultSession;
+  private final List<BigQueryAgentAnalyticsPlugin> pluginsToClose = new ArrayList<>();
   private Handler mockHandler;
   private Tracer tracer;
 
@@ -185,8 +195,8 @@ public class BigQueryAgentAnalyticsPluginTest {
 
     plugin = new BigQueryAgentAnalyticsPlugin(config, mockBigQuery, state);
 
-    Session session = Session.builder("session_id").appName("test_app").userId("test_user").build();
-    when(mockInvocationContext.session()).thenReturn(session);
+    defaultSession = Session.builder("session_id").appName("test_app").userId("test_user").build();
+    when(mockInvocationContext.session()).thenReturn(defaultSession);
     when(mockInvocationContext.invocationId()).thenReturn("invocation_id");
     when(mockInvocationContext.agent()).thenReturn(fakeAgent);
     when(mockInvocationContext.callbackContextData()).thenReturn(new ConcurrentHashMap<>());
@@ -199,6 +209,10 @@ public class BigQueryAgentAnalyticsPluginTest {
 
   @After
   public void tearDown() {
+    for (BigQueryAgentAnalyticsPlugin recordingPlugin : pluginsToClose) {
+      recordingPlugin.close().blockingAwait();
+    }
+    pluginsToClose.clear();
     Logger logger = Logger.getLogger(BatchProcessor.class.getName());
     if (mockHandler != null) {
       logger.removeHandler(mockHandler);
@@ -2569,5 +2583,1092 @@ public class BigQueryAgentAnalyticsPluginTest {
     // A table check against the missing client would log a WARNING on every event.
     verify(logHandler, never())
         .publish(argThat(record -> record.getLevel().intValue() >= Level.WARNING.intValue()));
+  }
+
+  @Test
+  public void liveCallbackSequence_multipleInputsAndPartialChunks_unwindsAllSpans()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.runConfig())
+        .thenReturn(RunConfig.builder().streamingMode(RunConfig.StreamingMode.BIDI).build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-live-req-1", "evt-live-req-2");
+    Content chunk = Content.fromParts(Part.fromText("Hel"));
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    // A live run screens each typed input, so a second request can start before any answer.
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    livePlugin
+        .afterModelCallback(
+            callbackContext, LlmResponse.builder().content(chunk).partial(true).build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder().author("agent_name").content(chunk).partial(true).build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("Hello")))
+                .build())
+        .blockingSubscribe();
+    livePlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    String invocationSpanId = (String) onlyRow(rows, "INVOCATION_STARTING").get("span_id");
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    ImmutableList<Map<String, Object>> llmRequests = rowsOfType(rows, "LLM_REQUEST");
+    assertEquals(2, llmRequests.size());
+    // The first request never got a final response, so it must not parent the second one.
+    assertEquals(agentSpanId, llmRequests.get(1).get("parent_span_id"));
+    Map<String, Object> llmResponse = onlyRow(rows, "LLM_RESPONSE");
+    assertEquals(llmRequests.get(1).get("span_id"), llmResponse.get("span_id"));
+    assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+    Map<String, Object> agentResponse = onlyRow(rows, "AGENT_RESPONSE");
+    assertEquals(agentSpanId, agentResponse.get("span_id"));
+    assertEquals(invocationSpanId, agentResponse.get("parent_span_id"));
+    Map<String, Object> agentCompleted = onlyRow(rows, "AGENT_COMPLETED");
+    assertClosedSpan(agentCompleted, agentSpanId);
+    assertEquals(invocationSpanId, agentCompleted.get("parent_span_id"));
+    Map<String, Object> invocationCompleted = onlyRow(rows, "INVOCATION_COMPLETED");
+    assertClosedSpan(invocationCompleted, invocationSpanId);
+    assertNull(invocationCompleted.get("parent_span_id"));
+  }
+
+  @Test
+  public void liveCallbackSequence_finishedInputTranscription_keepsLlmRequestSpanOpen()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.runConfig())
+        .thenReturn(RunConfig.builder().streamingMode(RunConfig.StreamingMode.BIDI).build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-spoken-screen");
+    Content chunk = Content.fromParts(Part.fromText("Hel"));
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    // Finished input transcription arrives as a non-partial event after spoken-input screening.
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-input-transcription")
+                .author("user")
+                .inputTranscription(Transcription.builder().text("hi").finished(true).build())
+                .build())
+        .blockingSubscribe();
+    livePlugin
+        .afterModelCallback(
+            callbackContext, LlmResponse.builder().content(chunk).partial(true).build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-output")
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("Hello")))
+                .build())
+        .blockingSubscribe();
+    livePlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    String llmSpanId = (String) onlyRow(rows, "LLM_REQUEST").get("span_id");
+    Map<String, Object> llmResponse = onlyRow(rows, "LLM_RESPONSE");
+    assertEquals(llmSpanId, llmResponse.get("span_id"));
+    assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+    assertEquals(agentSpanId, onlyRow(rows, "AGENT_RESPONSE").get("span_id"));
+    assertClosedSpan(onlyRow(rows, "AGENT_COMPLETED"), agentSpanId);
+  }
+
+  @Test
+  public void liveCallbackSequence_audioChunksAndCallbackWrites_keepsLlmRequestSpanOpen()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.liveRequestQueue()).thenReturn(Optional.of(new LiveRequestQueue()));
+    when(mockInvocationContext.runConfig()).thenReturn(RunConfig.builder().build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-live-audio-req");
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    TraceManager traceManager = livePlugin.getState().getTraceManager("invocation_id");
+    String llmSpanId = traceManager.getCurrentSpanId(mockInvocationContext).orElseThrow();
+
+    // Mid-turn state deltas, audio chunks, and usage updates keep the llm_request span open.
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-delta")
+                .author("agent_name")
+                .actions(EventActions.builder().stateDelta(ImmutableMap.of("k", "v")).build())
+                .build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-audio")
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromBytes(new byte[] {1, 2, 3}, "audio/pcm")))
+                .partial(false)
+                .turnComplete(false)
+                .build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-usage")
+                .author("agent_name")
+                .usageMetadata(
+                    GenerateContentResponseUsageMetadata.builder().totalTokenCount(7).build())
+                .partial(false)
+                .build())
+        .blockingSubscribe();
+    assertEquals(llmSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+
+    livePlugin
+        .afterModelCallback(
+            callbackContext,
+            LlmResponse.builder()
+                .content(Content.fromParts(Part.fromText("Hi")))
+                .partial(true)
+                .build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder().id("evt-turn-done").author("agent_name").turnComplete(true).build())
+        .blockingSubscribe();
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    assertEquals(agentSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+
+    livePlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    Map<String, Object> llmResponse = onlyRow(rows, "LLM_RESPONSE");
+    assertEquals(llmSpanId, llmResponse.get("span_id"));
+    assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+    assertClosedSpan(onlyRow(rows, "AGENT_COMPLETED"), agentSpanId);
+    assertClosedSpan(
+        onlyRow(rows, "INVOCATION_COMPLETED"),
+        (String) onlyRow(rows, "INVOCATION_STARTING").get("span_id"));
+  }
+
+  @Test
+  public void liveCallbackSequence_defaultRunConfigFinalTextEvent_closesLlmRequestOnTurnComplete()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.liveRequestQueue()).thenReturn(Optional.of(new LiveRequestQueue()));
+    // Standard Runner.runLive calls default RunConfig.streamingMode() to NONE.
+    when(mockInvocationContext.runConfig()).thenReturn(RunConfig.builder().build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-live-screen");
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-live-text-reply")
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("All set.")))
+                .build())
+        .blockingSubscribe();
+    // A non-partial text event may be a mid-turn flush, so only the turn_complete closes the span.
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder().id("evt-live-done").author("agent_name").turnComplete(true).build())
+        .blockingSubscribe();
+    String invocationSpanId = (String) onlyRow(rows, "INVOCATION_STARTING").get("span_id");
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    assertEquals(
+        agentSpanId,
+        livePlugin
+            .getState()
+            .getTraceManager("invocation_id")
+            .getCurrentSpanId(mockInvocationContext)
+            .orElse(null));
+    livePlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    Map<String, Object> agentResponse = onlyRow(rows, "AGENT_RESPONSE");
+    assertEquals(agentSpanId, agentResponse.get("span_id"));
+    assertEquals(invocationSpanId, agentResponse.get("parent_span_id"));
+    assertClosedSpan(onlyRow(rows, "AGENT_COMPLETED"), agentSpanId);
+    assertClosedSpan(onlyRow(rows, "INVOCATION_COMPLETED"), invocationSpanId);
+  }
+
+  @Test
+  public void onEventCallback_nonLiveUnmatchedEventId_preservesNextStepLlmRequestSpan()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin seqPlugin = newRowRecordingPlugin(rows);
+    CallbackContext step1Context = mock(CallbackContext.class);
+    when(step1Context.invocationContext()).thenReturn(mockInvocationContext);
+    when(step1Context.eventId()).thenReturn("evt-step-1");
+    CallbackContext step2Context = mock(CallbackContext.class);
+    when(step2Context.invocationContext()).thenReturn(mockInvocationContext);
+    when(step2Context.eventId()).thenReturn("evt-step-2");
+
+    seqPlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    seqPlugin.beforeAgentCallback(fakeAgent, step1Context).blockingSubscribe();
+    seqPlugin.beforeModelCallback(step1Context, LlmRequest.builder()).blockingSubscribe();
+    seqPlugin
+        .afterModelCallback(
+            step1Context,
+            LlmResponse.builder().content(Content.fromParts(Part.fromText("step 1"))).build())
+        .blockingSubscribe();
+    // Simulate step 2 starting as soon as step 1 persists, before onEventCallback runs for step 1.
+    seqPlugin.beforeModelCallback(step2Context, LlmRequest.builder()).blockingSubscribe();
+    seqPlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-step-1")
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("step 1")))
+                .build())
+        .blockingSubscribe();
+    seqPlugin
+        .afterModelCallback(
+            step2Context,
+            LlmResponse.builder().content(Content.fromParts(Part.fromText("step 2"))).build())
+        .blockingSubscribe();
+    seqPlugin.afterAgentCallback(fakeAgent, step2Context).blockingSubscribe();
+    seqPlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    ImmutableList<Map<String, Object>> llmRequests = rowsOfType(rows, "LLM_REQUEST");
+    ImmutableList<Map<String, Object>> llmResponses = rowsOfType(rows, "LLM_RESPONSE");
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    assertEquals(2, llmRequests.size());
+    assertEquals(2, llmResponses.size());
+    assertEquals(llmRequests.get(1).get("span_id"), llmResponses.get(1).get("span_id"));
+    assertEquals(agentSpanId, llmResponses.get(1).get("parent_span_id"));
+  }
+
+  @Test
+  public void onEventCallback_branchedShortCircuitedEvent_popsEventBranchSpan() throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin branchedPlugin = newRowRecordingPlugin(rows);
+    InvocationContext branchedCtx = mock(InvocationContext.class);
+    when(branchedCtx.session()).thenReturn(defaultSession);
+    when(branchedCtx.invocationId()).thenReturn("invocation_id");
+    FakeAgent subAgent = new FakeAgent("subA");
+    when(branchedCtx.agent()).thenReturn(subAgent);
+    when(branchedCtx.callbackContextData()).thenReturn(new ConcurrentHashMap<>());
+    when(branchedCtx.userId()).thenReturn("user_id");
+    when(branchedCtx.branch()).thenReturn(Optional.of("par.subA"));
+    CallbackContext subCallbackContext = mock(CallbackContext.class);
+    when(subCallbackContext.invocationContext()).thenReturn(branchedCtx);
+    when(subCallbackContext.eventId()).thenReturn("evt-sub-short");
+
+    branchedPlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    branchedPlugin.beforeAgentCallback(subAgent, subCallbackContext).blockingSubscribe();
+    branchedPlugin
+        .beforeModelCallback(subCallbackContext, LlmRequest.builder())
+        .blockingSubscribe();
+    // Runner.processEvent invokes onEventCallback with the root context while event carries branch.
+    branchedPlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-sub-short")
+                .author("subA")
+                .branch("par.subA")
+                .content(Content.fromParts(Part.fromText("cached branch reply")))
+                .build())
+        .blockingSubscribe();
+
+    String subAgentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    assertEquals(
+        subAgentSpanId,
+        branchedPlugin
+            .getState()
+            .getTraceManager("invocation_id")
+            .getCurrentSpanId(branchedCtx)
+            .orElse(null));
+    branchedPlugin.afterAgentCallback(subAgent, subCallbackContext).blockingSubscribe();
+    branchedPlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+    assertClosedSpan(onlyRow(rows, "AGENT_COMPLETED"), subAgentSpanId);
+  }
+
+  @Test
+  public void liveCallbackSequence_closedBeforeFinishedTurn_unwindsOpenLlmSpan() throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.runConfig())
+        .thenReturn(RunConfig.builder().streamingMode(RunConfig.StreamingMode.BIDI).build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    LlmResponse chunk =
+        LlmResponse.builder()
+            .content(Content.fromParts(Part.fromText("Hel")))
+            .partial(true)
+            .build();
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    livePlugin.afterModelCallback(callbackContext, chunk).blockingSubscribe();
+    // Simulate closing the run mid-turn before any final model response arrives.
+    livePlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    String invocationSpanId = (String) onlyRow(rows, "INVOCATION_STARTING").get("span_id");
+    Map<String, Object> agentCompleted = onlyRow(rows, "AGENT_COMPLETED");
+    assertClosedSpan(agentCompleted, (String) onlyRow(rows, "AGENT_STARTING").get("span_id"));
+    assertEquals(invocationSpanId, agentCompleted.get("parent_span_id"));
+    assertClosedSpan(onlyRow(rows, "INVOCATION_COMPLETED"), invocationSpanId);
+  }
+
+  @Test
+  public void liveCallbackSequence_cancelledStreamSkippingAfterAgent_unwindsToInvocationSpan()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.runConfig())
+        .thenReturn(RunConfig.builder().streamingMode(RunConfig.StreamingMode.BIDI).build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    // Simulate ending an invocation after beforeModelCallback without running afterAgentCallback.
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    Map<String, Object> invocationCompleted = onlyRow(rows, "INVOCATION_COMPLETED");
+    assertClosedSpan(
+        invocationCompleted, (String) onlyRow(rows, "INVOCATION_STARTING").get("span_id"));
+    assertNull(invocationCompleted.get("parent_span_id"));
+  }
+
+  @Test
+  public void onEventCallback_partialEvent_keepsLlmRequestSpanOpen() throws Exception {
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-partial");
+    plugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    plugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    TraceManager traceManager = state.getTraceManager("invocation_id");
+    String llmSpanId = traceManager.getCurrentSpanId(mockInvocationContext).orElseThrow();
+
+    plugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-partial")
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("Hel")))
+                .partial(true)
+                .build())
+        .blockingSubscribe();
+
+    // A streamed chunk does not end the model call, which still records time to first token.
+    assertEquals(llmSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+  }
+
+  @Test
+  public void liveCallbackSequence_nonPartialThoughtOnlyEvent_keepsLlmRequestSpanOpen()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.runConfig())
+        .thenReturn(RunConfig.builder().streamingMode(RunConfig.StreamingMode.BIDI).build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-live-thought");
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    // Thinking models flush a non-partial thought block before emitting the visible answer.
+    Content thoughtOnly =
+        Content.fromParts(Part.builder().text("reasoning step").thought(true).build());
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder().author("agent_name").content(thoughtOnly).build())
+        .blockingSubscribe();
+    livePlugin
+        .afterModelCallback(
+            callbackContext,
+            LlmResponse.builder()
+                .content(Content.fromParts(Part.fromText("Hel")))
+                .partial(true)
+                .build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("Hello")))
+                .turnComplete(true)
+                .build())
+        .blockingSubscribe();
+    livePlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    String llmSpanId = (String) onlyRow(rows, "LLM_REQUEST").get("span_id");
+    Map<String, Object> llmResponse = onlyRow(rows, "LLM_RESPONSE");
+    assertEquals(llmSpanId, llmResponse.get("span_id"));
+    assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+    assertClosedSpan(onlyRow(rows, "AGENT_COMPLETED"), agentSpanId);
+  }
+
+  @Test
+  public void beforeToolCallback_openLlmRequestSpan_closesLlmRequestAndParentsToolToAgent()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-short-tool");
+    BaseTool tool = mock(BaseTool.class);
+    when(tool.name()).thenReturn("lookup");
+    ToolContext toolContext = mock(ToolContext.class);
+    when(toolContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(toolContext.functionCallId()).thenReturn(Optional.of("fc-1"));
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    // Simulate async session persistence running beforeToolCallback before onEventCallback.
+    livePlugin.beforeToolCallback(tool, ImmutableMap.of(), toolContext).blockingSubscribe();
+    livePlugin
+        .afterToolCallback(tool, ImmutableMap.of(), toolContext, ImmutableMap.of("ok", true))
+        .blockingSubscribe();
+    livePlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    Map<String, Object> toolStarting = onlyRow(rows, "TOOL_STARTING");
+    assertEquals(agentSpanId, toolStarting.get("parent_span_id"));
+    assertClosedSpan(onlyRow(rows, "TOOL_COMPLETED"), (String) toolStarting.get("span_id"));
+    assertClosedSpan(onlyRow(rows, "AGENT_COMPLETED"), agentSpanId);
+  }
+
+  @Test
+  public void liveOnEventCallback_closingSignals_closeLlmRequestSpan() throws Exception {
+    ImmutableList<Event> closingEvents =
+        ImmutableList.of(
+            Event.builder().author("agent_name").interrupted(true).build(),
+            Event.builder()
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("Interrupted partial")))
+                .interrupted(true)
+                .build(),
+            Event.builder()
+                .author("agent_name")
+                .errorCode(new FinishReason(FinishReason.Known.SAFETY))
+                .build());
+    when(mockInvocationContext.runConfig())
+        .thenReturn(RunConfig.builder().streamingMode(RunConfig.StreamingMode.BIDI).build());
+
+    for (Event closingEvent : closingEvents) {
+      List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+      BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+      CallbackContext callbackContext = mock(CallbackContext.class);
+      when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+      when(callbackContext.eventId()).thenReturn("evt-live-close");
+
+      livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+      livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+      livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+      if (closingEvent.interrupted().orElse(false) && closingEvent.content().isEmpty()) {
+        // Ordered audio output alone marks output observed so bare interrupted closes the span.
+        livePlugin
+            .onEventCallback(
+                mockInvocationContext,
+                Event.builder()
+                    .author("agent_name")
+                    .content(Content.fromParts(Part.fromBytes(new byte[] {1, 2}, "audio/pcm")))
+                    .build())
+            .blockingSubscribe();
+      }
+      livePlugin.onEventCallback(mockInvocationContext, closingEvent).blockingSubscribe();
+
+      String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+      assertEquals(
+          agentSpanId,
+          livePlugin
+              .getState()
+              .getTraceManager("invocation_id")
+              .getCurrentSpanId(mockInvocationContext)
+              .orElse(null));
+    }
+
+    // Bare interrupted before output, FunctionCall, transcription, and unknown errors stay open.
+    ImmutableList<Event> nonClosingEvents =
+        ImmutableList.of(
+            Event.builder().author("agent_name").interrupted(true).build(),
+            Event.builder()
+                .author("agent_name")
+                .content(
+                    Content.fromParts(
+                        Part.builder()
+                            .functionCall(
+                                FunctionCall.builder().id("fc-live").name("lookup").build())
+                            .build()))
+                .build(),
+            Event.builder()
+                .author("agent_name")
+                .outputTranscription(Transcription.builder().text("done").finished(true).build())
+                .build(),
+            Event.builder()
+                .author("agent_name")
+                .errorCode(new FinishReason("Unknown server message."))
+                .build());
+    for (Event nonClosingEvent : nonClosingEvents) {
+      List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+      BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+      CallbackContext callbackContext = mock(CallbackContext.class);
+      when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+      when(callbackContext.eventId()).thenReturn("evt-live-keep-open");
+
+      livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+      livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+      livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+      String llmSpanId = (String) onlyRow(rows, "LLM_REQUEST").get("span_id");
+      if (nonClosingEvent.interrupted().orElse(false)) {
+        // Receive-thread output and user-authored events do not mark ordered model output.
+        livePlugin.afterModelCallback(callbackContext, spokenChunk("Raced")).blockingSubscribe();
+        livePlugin
+            .onEventCallback(
+                mockInvocationContext,
+                Event.builder()
+                    .author("user")
+                    .content(Content.fromParts(Part.fromText("typed input")))
+                    .build())
+            .blockingSubscribe();
+      }
+      livePlugin.onEventCallback(mockInvocationContext, nonClosingEvent).blockingSubscribe();
+      if (!nonClosingEvent.functionCalls().isEmpty()) {
+        // A lagging FunctionCall must not mark ordered output so a bare interrupted keeps it open.
+        livePlugin
+            .onEventCallback(
+                mockInvocationContext,
+                Event.builder().author("agent_name").interrupted(true).build())
+            .blockingSubscribe();
+      }
+
+      assertEquals(
+          llmSpanId,
+          livePlugin
+              .getState()
+              .getTraceManager("invocation_id")
+              .getCurrentSpanId(mockInvocationContext)
+              .orElse(null));
+    }
+  }
+
+  @Test
+  public void beforeAgentCallback_openLlmRequestSpan_closesLlmRequestAndParentsAgentToCaller()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin transferPlugin = newRowRecordingPlugin(rows);
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-transfer");
+    BaseAgent worker = new FakeAgent("worker");
+
+    transferPlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    transferPlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    transferPlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    // Simulate async transfer starting the next agent before onEventCallback closes llm_request.
+    transferPlugin.beforeAgentCallback(worker, callbackContext).blockingSubscribe();
+    transferPlugin.afterAgentCallback(worker, callbackContext).blockingSubscribe();
+    transferPlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    transferPlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    ImmutableList<Map<String, Object>> agentStartings = rowsOfType(rows, "AGENT_STARTING");
+    assertEquals(2, agentStartings.size());
+    assertEquals(agentStartings.get(0).get("span_id"), agentStartings.get(1).get("parent_span_id"));
+    ImmutableList<Map<String, Object>> agentCompleteds = rowsOfType(rows, "AGENT_COMPLETED");
+    assertEquals(2, agentCompleteds.size());
+    assertClosedSpan(agentCompleteds.get(0), (String) agentStartings.get(1).get("span_id"));
+    assertClosedSpan(agentCompleteds.get(1), (String) agentStartings.get(0).get("span_id"));
+  }
+
+  @Test
+  public void liveOnEventCallback_functionResponse_reopensLlmRequestUnlessConnectionEnds()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.liveRequestQueue()).thenReturn(Optional.of(new LiveRequestQueue()));
+    when(mockInvocationContext.runConfig()).thenReturn(RunConfig.builder().build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-live-tool-turn");
+    BaseTool tool = mock(BaseTool.class);
+    when(tool.name()).thenReturn("lookup_weather");
+    ToolContext toolContext = mock(ToolContext.class);
+    when(toolContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(toolContext.functionCallId()).thenReturn(Optional.of("fc-weather"));
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    String initialLlmSpanId = (String) onlyRow(rows, "LLM_REQUEST").get("span_id");
+    livePlugin.beforeToolCallback(tool, ImmutableMap.of(), toolContext).blockingSubscribe();
+    livePlugin
+        .afterToolCallback(tool, ImmutableMap.of(), toolContext, ImmutableMap.of("temp_f", 72))
+        .blockingSubscribe();
+
+    // Live FunctionResponse logs its state delta on the agent span, then reopens llm_request.
+    Event ordinaryToolResponse =
+        Event.builder()
+            .id("evt-fr-weather")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("fc-weather")
+                                .name("lookup_weather")
+                                .response(ImmutableMap.of("temp_f", 72))
+                                .build())
+                        .build()))
+            .actions(EventActions.builder().stateDelta(ImmutableMap.of("temp_f", 72)).build())
+            .build();
+    livePlugin.onEventCallback(mockInvocationContext, ordinaryToolResponse).blockingSubscribe();
+
+    TraceManager traceManager = livePlugin.getState().getTraceManager("invocation_id");
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    String reopenedLlmSpanId = traceManager.getCurrentSpanId(mockInvocationContext).orElseThrow();
+    assertNotEquals(agentSpanId, reopenedLlmSpanId);
+    assertNotEquals(initialLlmSpanId, reopenedLlmSpanId);
+    assertEquals(agentSpanId, onlyRow(rows, "STATE_DELTA").get("span_id"));
+
+    livePlugin
+        .afterModelCallback(
+            callbackContext,
+            LlmResponse.builder()
+                .content(Content.fromParts(Part.fromText("72F")))
+                .partial(true)
+                .build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-post-tool-done")
+                .author("agent_name")
+                .turnComplete(true)
+                .build())
+        .blockingSubscribe();
+    assertEquals(agentSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+
+    Map<String, Object> llmResponse = onlyRow(rows, "LLM_RESPONSE");
+    assertEquals(reopenedLlmSpanId, llmResponse.get("span_id"));
+    assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+
+    // Connection-ending FunctionResponses (transfer, task_completed) must not reopen.
+    ImmutableList<Event> connectionEndingResponses =
+        ImmutableList.of(
+            Event.builder()
+                .id("evt-fr-transfer")
+                .author("agent_name")
+                .content(
+                    Content.fromParts(
+                        Part.builder()
+                            .functionResponse(
+                                FunctionResponse.builder()
+                                    .id("fc-transfer")
+                                    .name("transfer_to_agent")
+                                    .response(ImmutableMap.of())
+                                    .build())
+                            .build()))
+                .actions(EventActions.builder().transferToAgent("worker").build())
+                .build(),
+            Event.builder()
+                .id("evt-fr-task-done")
+                .author("agent_name")
+                .content(
+                    Content.fromParts(
+                        Part.builder()
+                            .functionResponse(
+                                FunctionResponse.builder()
+                                    .id("fc-task")
+                                    .name("task_completed")
+                                    .response(ImmutableMap.of())
+                                    .build())
+                            .build()))
+                .build());
+    for (Event endingResponse : connectionEndingResponses) {
+      livePlugin.onEventCallback(mockInvocationContext, endingResponse).blockingSubscribe();
+      assertEquals(agentSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+    }
+
+    livePlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+    assertClosedSpan(onlyRow(rows, "AGENT_COMPLETED"), agentSpanId);
+  }
+
+  @Test
+  public void
+      liveCallbackSequence_afterInterruptedWithoutTurnComplete_replacementTurnClosesBeforeAgentResponse()
+          throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.liveRequestQueue()).thenReturn(Optional.of(new LiveRequestQueue()));
+    when(mockInvocationContext.runConfig()).thenReturn(RunConfig.builder().build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-turn-1", "evt-turn-2");
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    livePlugin
+        .afterModelCallback(
+            callbackContext,
+            LlmResponse.builder()
+                .content(Content.fromParts(Part.fromText("Partial reply")))
+                .partial(true)
+                .build())
+        .blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-turn-1-partial")
+                .author("agent_name")
+                .outputTranscription(
+                    Transcription.builder().text("Partial reply").finished(false).build())
+                .partial(true)
+                .build())
+        .blockingSubscribe();
+    // Turn 1 ends with interrupted=true and no trailing turnComplete.
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder().id("evt-turn-1-int").author("agent_name").interrupted(true).build())
+        .blockingSubscribe();
+    // Turn 2 ends in a single replacement event carrying content + turnComplete=true.
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-turn-2-replacement")
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("Blocked replacement")))
+                .turnComplete(true)
+                .build())
+        .blockingSubscribe();
+
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    assertEquals(
+        agentSpanId,
+        livePlugin
+            .getState()
+            .getTraceManager("invocation_id")
+            .getCurrentSpanId(mockInvocationContext)
+            .orElse(null));
+    assertEquals(agentSpanId, onlyRow(rows, "AGENT_RESPONSE").get("span_id"));
+  }
+
+  @Test
+  public void onEventCallback_nonLiveFunctionResponse_keepsNullCallbackEventIdLlmRequestOpen()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin seqPlugin = newRowRecordingPlugin(rows);
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn(null);
+
+    seqPlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    seqPlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    seqPlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    TraceManager traceManager = seqPlugin.getState().getTraceManager("invocation_id");
+    String llmSpanId = traceManager.getCurrentSpanId(mockInvocationContext).orElseThrow();
+
+    Event functionResponseEvent =
+        Event.builder()
+            .id("evt-fr")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("fc-1")
+                                .name("lookup")
+                                .response(ImmutableMap.of("ok", true))
+                                .build())
+                        .build()))
+            .build();
+    seqPlugin.onEventCallback(mockInvocationContext, functionResponseEvent).blockingSubscribe();
+
+    assertEquals(llmSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+  }
+
+  @Test
+  public void onModelErrorCallback_withRunningAsyncTool_parentsErrorToAgent() throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin errPlugin = newRowRecordingPlugin(rows);
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-model-err");
+    BaseTool tool = mock(BaseTool.class);
+    when(tool.name()).thenReturn("async_tool");
+    ToolContext toolContext = mock(ToolContext.class);
+    when(toolContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(toolContext.functionCallId()).thenReturn(Optional.of("fc-async"));
+
+    errPlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    errPlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    errPlugin.beforeToolCallback(tool, ImmutableMap.of(), toolContext).blockingSubscribe();
+    errPlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    errPlugin
+        .onModelErrorCallback(
+            callbackContext, LlmRequest.builder(), new IllegalStateException("model boom"))
+        .blockingSubscribe();
+    errPlugin
+        .afterToolCallback(tool, ImmutableMap.of(), toolContext, ImmutableMap.of("done", true))
+        .blockingSubscribe();
+    errPlugin.afterAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    errPlugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    Map<String, Object> llmError = onlyRow(rows, "LLM_ERROR");
+    assertEquals(onlyRow(rows, "LLM_REQUEST").get("span_id"), llmError.get("span_id"));
+    assertEquals(agentSpanId, llmError.get("parent_span_id"));
+  }
+
+  @Test
+  public void liveOnEventCallback_mixedFunctionResponseAndText_doesNotReopenLlmRequestSpan()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    when(mockInvocationContext.liveRequestQueue()).thenReturn(Optional.of(new LiveRequestQueue()));
+    when(mockInvocationContext.runConfig()).thenReturn(RunConfig.builder().build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    TraceManager traceManager = livePlugin.getState().getTraceManager("invocation_id");
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+
+    Event mixedEvent =
+        Event.builder()
+            .id("evt-mixed-fr")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("fc-1")
+                                .name("lookup")
+                                .response(ImmutableMap.of("ok", true))
+                                .build())
+                        .build(),
+                    Part.fromText("extra text")))
+            .build();
+    livePlugin.onEventCallback(mockInvocationContext, mixedEvent).blockingSubscribe();
+    // Mixed FunctionResponse + text uses beforeModelCallback, so do not reopen llm_request.
+    assertEquals(agentSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+
+    Event pureFunctionResponse =
+        Event.builder()
+            .id("evt-pure-fr")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("fc-2")
+                                .name("lookup")
+                                .response(ImmutableMap.of("ok", true))
+                                .build())
+                        .build()))
+            .build();
+    livePlugin.onEventCallback(mockInvocationContext, pureFunctionResponse).blockingSubscribe();
+    assertNotEquals(agentSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+  }
+
+  @Test
+  public void liveCallbackSequence_midTurnTextFlush_keepsLlmRequestSpanOpenUntilTurnComplete()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    AtomicLong clockMillis = new AtomicLong(100L);
+    when(mockInvocationContext.now())
+        .thenAnswer(invocation -> Instant.ofEpochMilli(clockMillis.get()));
+    when(mockInvocationContext.liveRequestQueue()).thenReturn(Optional.of(new LiveRequestQueue()));
+    when(mockInvocationContext.runConfig()).thenReturn(RunConfig.builder().build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-turn-1");
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    TraceManager traceManager = livePlugin.getState().getTraceManager("invocation_id");
+    String llmSpanId = (String) onlyRow(rows, "LLM_REQUEST").get("span_id");
+    clockMillis.set(150L);
+    livePlugin.afterModelCallback(callbackContext, spokenChunk("Let me")).blockingSubscribe();
+    // The connection re-emits streamed text in full when the model switches part kinds mid-turn.
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder()
+                .id("evt-text-flush")
+                .author("agent_name")
+                .content(Content.fromParts(Part.fromText("Let me check.")))
+                .build())
+        .blockingSubscribe();
+    assertEquals(llmSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+
+    clockMillis.set(200L);
+    livePlugin.afterModelCallback(callbackContext, spokenChunk("It is sunny")).blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder().id("evt-turn-1-done").author("agent_name").turnComplete(true).build())
+        .blockingSubscribe();
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    assertEquals(agentSpanId, traceManager.getCurrentSpanId(mockInvocationContext).orElse(null));
+
+    ImmutableList<Map<String, Object>> llmResponses = rowsOfType(rows, "LLM_RESPONSE");
+    assertEquals(2, llmResponses.size());
+    assertEquals(llmSpanId, llmResponses.get(0).get("span_id"));
+    assertEquals(llmSpanId, llmResponses.get(1).get("span_id"));
+    // The chunk after the flush still measures from the request start and the first chunk.
+    JsonNode latencyAfterFlush = (JsonNode) llmResponses.get(1).get("latency_ms");
+    assertEquals(100L, latencyAfterFlush.get("total_ms").asLong());
+    assertEquals(50L, latencyAfterFlush.get("time_to_first_token_ms").asLong());
+  }
+
+  @Test
+  public void afterModelCallback_livePartialAndSyntheticResponses_logAtomicSpanAndLatency()
+      throws Exception {
+    List<Map<String, Object>> rows = new CopyOnWriteArrayList<>();
+    BigQueryAgentAnalyticsPlugin livePlugin = newRowRecordingPlugin(rows);
+    AtomicLong clockMillis = new AtomicLong(100L);
+    when(mockInvocationContext.now())
+        .thenAnswer(invocation -> Instant.ofEpochMilli(clockMillis.get()));
+    when(mockInvocationContext.liveRequestQueue()).thenReturn(Optional.of(new LiveRequestQueue()));
+    when(mockInvocationContext.runConfig()).thenReturn(RunConfig.builder().build());
+    CallbackContext callbackContext = mock(CallbackContext.class);
+    when(callbackContext.invocationContext()).thenReturn(mockInvocationContext);
+    when(callbackContext.eventId()).thenReturn("evt-live-1");
+
+    livePlugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    livePlugin.beforeAgentCallback(fakeAgent, callbackContext).blockingSubscribe();
+    livePlugin.beforeModelCallback(callbackContext, LlmRequest.builder()).blockingSubscribe();
+    String agentSpanId = (String) onlyRow(rows, "AGENT_STARTING").get("span_id");
+    String reqSpanId = (String) onlyRow(rows, "LLM_REQUEST").get("span_id");
+
+    clockMillis.set(140L);
+    livePlugin.afterModelCallback(callbackContext, spokenChunk("First")).blockingSubscribe();
+    clockMillis.set(210L);
+    livePlugin.afterModelCallback(callbackContext, spokenChunk("Second")).blockingSubscribe();
+    livePlugin
+        .onEventCallback(
+            mockInvocationContext,
+            Event.builder().id("evt-live-done").author("agent_name").turnComplete(true).build())
+        .blockingSubscribe();
+    // Output with no open llm_request opens a synthetic span and omits distorted latency.
+    clockMillis.set(300L);
+    livePlugin.afterModelCallback(callbackContext, spokenChunk("Synthetic")).blockingSubscribe();
+
+    ImmutableList<Map<String, Object>> llmResponses = rowsOfType(rows, "LLM_RESPONSE");
+    assertEquals(3, llmResponses.size());
+    assertEquals(reqSpanId, llmResponses.get(0).get("span_id"));
+    assertEquals(agentSpanId, llmResponses.get(0).get("parent_span_id"));
+    JsonNode firstLatency = (JsonNode) llmResponses.get(0).get("latency_ms");
+    assertEquals(40L, firstLatency.get("total_ms").asLong());
+    assertEquals(40L, firstLatency.get("time_to_first_token_ms").asLong());
+    JsonNode secondLatency = (JsonNode) llmResponses.get(1).get("latency_ms");
+    assertEquals(110L, secondLatency.get("total_ms").asLong());
+    assertEquals(40L, secondLatency.get("time_to_first_token_ms").asLong());
+    assertNotEquals(reqSpanId, llmResponses.get(2).get("span_id"));
+    assertEquals(agentSpanId, llmResponses.get(2).get("parent_span_id"));
+    assertNull(llmResponses.get(2).get("latency_ms"));
+  }
+
+  /** Returns a partial live response carrying one chunk of the model's spoken output. */
+  private static LlmResponse spokenChunk(String text) {
+    return LlmResponse.builder()
+        .outputTranscription(Transcription.builder().text(text).finished(false).build())
+        .partial(true)
+        .build();
+  }
+
+  /** Returns a plugin whose state also records every appended row, in append order. */
+  private BigQueryAgentAnalyticsPlugin newRowRecordingPlugin(List<Map<String, Object>> rows)
+      throws IOException {
+    PluginState recordingState =
+        new PluginState(config) {
+          @Override
+          protected BigQueryWriteClient createWriteClient(BigQueryLoggerConfig config) {
+            return mockWriteClient;
+          }
+
+          @Override
+          protected StreamWriter createWriter() {
+            return mockWriter;
+          }
+
+          @Override
+          void appendRow(
+              InvocationLifecycle lifecycle, String invocationId, Map<String, Object> row) {
+            rows.add(row);
+            super.appendRow(lifecycle, invocationId, row);
+          }
+        };
+    BigQueryAgentAnalyticsPlugin recordingPlugin =
+        new BigQueryAgentAnalyticsPlugin(config, mockBigQuery, recordingState);
+    pluginsToClose.add(recordingPlugin);
+    return recordingPlugin;
+  }
+
+  private static ImmutableList<Map<String, Object>> rowsOfType(
+      List<Map<String, Object>> rows, String eventType) {
+    return rows.stream()
+        .filter(row -> eventType.equals(row.get("event_type")))
+        .collect(toImmutableList());
+  }
+
+  private static Map<String, Object> onlyRow(List<Map<String, Object>> rows, String eventType) {
+    ImmutableList<Map<String, Object>> matching = rowsOfType(rows, eventType);
+    assertEquals("Number of " + eventType + " rows", 1, matching.size());
+    return matching.get(0);
+  }
+
+  /** Asserts that a completion row closed {@code spanId} and recorded the span's latency. */
+  private static void assertClosedSpan(Map<String, Object> completedRow, String spanId) {
+    assertEquals(spanId, completedRow.get("span_id"));
+    assertNotNull("latency_ms should be recorded", completedRow.get("latency_ms"));
   }
 }
