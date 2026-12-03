@@ -126,6 +126,16 @@
           <release>${java.version}</release>
         </configuration>
       </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <!-- Lets tests that use RecordingLogs.rule() check what is logged. -->
+          <systemPropertyVariables>
+            <slf4j.provider>com.google.adk.a2a.converters.RecordingLogs</slf4j.provider>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
     </plugins>
   </build>
 </project>

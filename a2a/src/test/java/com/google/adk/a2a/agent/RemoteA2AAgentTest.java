@@ -35,6 +35,7 @@ import com.google.adk.a2a.common.A2AMetadata;
 import com.google.adk.a2a.converters.EventConverter;
 import com.google.adk.a2a.converters.FileUriPolicy;
 import com.google.adk.a2a.converters.PartConverter;
+import com.google.adk.a2a.converters.RecordingLogs;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.Callbacks;
@@ -97,13 +98,18 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.ExternalResource;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.event.Level;
 
 @RunWith(JUnit4.class)
 public final class RemoteA2AAgentTest {
+
+  @Rule public final ExternalResource logs = RecordingLogs.rule();
 
   private static final ImmutableMap<String, Object> AUTH_CONFIG =
       ImmutableMap.of("authScheme", "oauth2", "rawAuthCredential", "secret");
@@ -2329,6 +2335,106 @@ public final class RemoteA2AAgentTest {
         TaskState.WORKING,
         true,
         false);
+  }
+
+  @Test
+  public void runAsync_requestThatFailsToSerialize_logsOnlyTheExceptionType() {
+    String secret = "PEER-SECRET-8e4f";
+    Message message =
+        sendAnswer(
+            functionCall("fn", "call-1"),
+            ImmutableList.of(),
+            functionResponse(
+                "fn", "call-1", ImmutableMap.of("result", new ThrowingGetter(secret))));
+
+    assertThat(message.getParts()).hasSize(1);
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN, "Failed to serialize request (JsonMappingException)", null));
+  }
+
+  @Test
+  public void runAsync_responseThatFailsToSerialize_logsOnlyTheExceptionType() {
+    mockStreamResponse(
+        consumer -> consumer.accept(new TaskEvent(taskWithUnserializableMetadata()), agentCard));
+
+    var unused = createAgent().runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN, "Failed to serialize response metadata (JsonMappingException)", null));
+  }
+
+  @Test
+  public void runAsync_aggregatedResponseThatFailsToSerialize_logsOnlyTheExceptionType() {
+    // A completing last chunk marked partial converts to no event, so the buffered text becomes a
+    // merged event that records that chunk as its response.
+    Artifact lastChunk =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(ImmutableList.of(new TextPart("is")))
+            .metadata(ImmutableMap.of("note", new ThrowingGetter("PEER-SECRET-8e4f")))
+            .build();
+    Task completedTask =
+        new Task.Builder()
+            .id("task-1")
+            .contextId("context-1")
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .build();
+    TaskArtifactUpdateEvent lastChunkUpdate =
+        new TaskArtifactUpdateEvent.Builder()
+            .append(true)
+            .lastChunk(true)
+            .contextId("context-1")
+            .artifact(lastChunk)
+            .taskId("task-1")
+            .metadata(ImmutableMap.of("adk_partial", true))
+            .build();
+    mockStreamResponse(consumer -> {
+      consumer.accept(createPartialEvent("Par", true, false), agentCard);
+      consumer.accept(new TaskUpdateEvent(completedTask, lastChunkUpdate), agentCard);
+    });
+
+    var unused = createAgent().runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN,
+                "Failed to serialize response metadata for aggregated event (JsonMappingException)",
+                null));
+  }
+
+  /** A completed task whose artifact metadata holds a value Jackson cannot serialize. */
+  private static Task taskWithUnserializableMetadata() {
+    Artifact artifact =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(ImmutableList.of(new TextPart("Paris")))
+            .metadata(ImmutableMap.of("note", new ThrowingGetter("PEER-SECRET-8e4f")))
+            .build();
+    return new Task.Builder()
+        .id("task-1")
+        .contextId("context-1")
+        .status(new TaskStatus(TaskState.COMPLETED))
+        .artifacts(ImmutableList.of(artifact))
+        .build();
+  }
+
+  /** A value Jackson cannot serialize: its getter throws with {@code secret}. */
+  public static final class ThrowingGetter {
+    private final String secret;
+
+    ThrowingGetter(String secret) {
+      this.secret = secret;
+    }
+
+    @SuppressWarnings("DoNotCallSuggester") // Jackson calls it; throwing is the point.
+    public String getValue() {
+      throw new IllegalStateException("cannot read " + secret);
+    }
   }
 
   private ClientEvent createFinalEvent(String text) {
