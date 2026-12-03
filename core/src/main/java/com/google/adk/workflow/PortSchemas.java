@@ -68,8 +68,7 @@ final class PortSchemas {
           String.class, CharSequence.class, Character.class, byte[].class, char[].class);
   private static final ImmutableSet<Class<?>> INTEGERS =
       ImmutableSet.of(Integer.class, Long.class, Short.class, Byte.class, BigInteger.class);
-  private static final ImmutableSet<Class<?>> NUMBERS =
-      ImmutableSet.of(Float.class, Double.class, BigDecimal.class, Number.class);
+  private static final ImmutableSet<Class<?>> NUMBERS = ImmutableSet.of(Float.class, Double.class);
   private static final SerializationConfig CONFIG = PortCodec.MAPPER.getSerializationConfig();
   private static final AnnotationIntrospector ANNOTATIONS = CONFIG.getAnnotationIntrospector();
 
@@ -107,8 +106,12 @@ final class PortSchemas {
     if (INTEGERS.contains(raw)) {
       return typed(Type.Known.INTEGER);
     }
-    if (NUMBERS.contains(raw)) {
+    if (NUMBERS.contains(raw) || (raw == BigDecimal.class && output)) {
       return typed(Type.Known.NUMBER);
+    }
+    // A BigDecimal reads any number exactly, and a Number holds either kind.
+    if (raw == BigDecimal.class || raw == Number.class) {
+      return Schema.builder().anyOf(typed(Type.Known.INTEGER), typed(Type.Known.NUMBER)).build();
     }
     if (raw.isEnum()) {
       return describeEnum(raw);

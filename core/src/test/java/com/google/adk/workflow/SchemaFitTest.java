@@ -68,8 +68,7 @@ public final class SchemaFitTest {
         ImmutableMap.<String, ImmutableSet<String>>builder()
             .put(
                 "integer",
-                ImmutableSet.of(
-                    "integer", "number", "untyped", "integer or string", "nullable integer"))
+                ImmutableSet.of("integer", "untyped", "integer or string", "nullable integer"))
             .put("number", ImmutableSet.of("number", "untyped"))
             .put("string", ImmutableSet.of("string", "untyped", "integer or string"))
             .put("untyped", shapes.keySet())
@@ -212,6 +211,8 @@ public final class SchemaFitTest {
 
     // Act / Assert
     assertThat(fits(integerId, ID_ONLY)).isFalse();
+    // An integer does not fit a number, which could not hold every long.
+    assertThat(fits(integerId, object(ImmutableMap.of("id", NUMBER), "id"))).isFalse();
     assertThat(fits(ID_ONLY, ID_AND_NOTE.toBuilder().required("id", "note").build())).isFalse();
     assertThat(fits(requiresId, ID_ONLY)).isFalse();
     assertThat(SchemaFit.fits(requiresId, noteOnly, /* closed= */ true)).isFalse();
@@ -231,14 +232,11 @@ public final class SchemaFitTest {
     Schema orderWithOptionalNote =
         object(ImmutableMap.of("id", STRING, "total", NUMBER, "note", STRING), "id", "total");
     Schema requiresIdAndNote = ID_AND_NOTE.toBuilder().required("id", "note").build();
-    Schema integerId = object(ImmutableMap.of("id", INTEGER), "id");
-    Schema numberId = object(ImmutableMap.of("id", NUMBER), "id");
 
     // Act / Assert
     assertThat(SchemaFit.fits(basicOrder, orderWithOptionalNote, /* closed= */ true)).isTrue();
     assertThat(SchemaFit.fits(ID_ONLY, ID_AND_NOTE, /* closed= */ true)).isTrue();
     assertThat(SchemaFit.fits(requiresIdAndNote, ID_AND_NOTE, /* closed= */ true)).isTrue();
-    assertThat(SchemaFit.fits(integerId, numberId, /* closed= */ true)).isTrue();
   }
 
   @Test

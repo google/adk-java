@@ -63,12 +63,15 @@ final class SchemaFit {
               || fits(source.toBuilder().clearNullable().build(), target, closed));
     }
     if (type == null && source.enum_().isPresent()) {
-      // Each value must fit as each of its readings, such as 1 for "1".
+      // Each value must fit as each of its readings, such as 1 for "1"; a whole number may also
+      // fit as a number.
       return source.enum_().get().stream()
           .allMatch(value ->
               readings(value).stream()
                   .allMatch(reading ->
-                      fits(source.toBuilder().type(reading).enum_(value).build(), target, closed)));
+                      fitsAs(source, value, reading, target, closed)
+                          || (reading == Type.Known.INTEGER
+                              && fitsAs(source, value, Type.Known.NUMBER, target, closed))));
     }
     if (target.anyOf().isPresent()) {
       return fits(source, target.toBuilder().clearAnyOf().build(), closed)
@@ -83,9 +86,8 @@ final class SchemaFit {
       return false;
     }
     Type.Known targetType = declaredType(target);
-    if (targetType != null
-        && targetType != type
-        && !(type == Type.Known.INTEGER && targetType == Type.Known.NUMBER)) {
+    // Types must match, as in ADK Python and Go.
+    if (targetType != null && targetType != type) {
       return false;
     }
     return switch (type) {
@@ -219,6 +221,11 @@ final class SchemaFit {
                 .anyOf()
                 .map(branches -> branches.stream().anyMatch(SchemaFit::acceptsNull))
                 .orElse(true));
+  }
+
+  private static boolean fitsAs(
+      Schema source, @Nullable String value, Type.Known type, Schema target, boolean closed) {
+    return fits(source.toBuilder().type(type).enum_(value).build(), target, closed);
   }
 
   /**

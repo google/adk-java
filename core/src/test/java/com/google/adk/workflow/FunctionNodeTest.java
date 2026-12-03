@@ -4036,6 +4036,7 @@ public final class FunctionNodeTest {
   public void inputSchema_scalarAndArrayTypes_mapToTheirJsonTypes() {
     // Arrange: as in ADK Kotlin, a long is an INTEGER, unlike in a tool declaration.
     Schema number = typed(Type.Known.NUMBER);
+    Schema integerOrNumber = Schema.builder().anyOf(INTEGER, number).build();
     ImmutableMap<Class<?>, Schema> expected =
         ImmutableMap.<Class<?>, Schema>builder()
             .put(String.class, STRING)
@@ -4048,7 +4049,8 @@ public final class FunctionNodeTest {
             .put(Double.class, number)
             .put(
                 Measure.class,
-                object(ImmutableMap.of("amount", number, "unit", STRING), "amount", "unit"))
+                object(
+                    ImmutableMap.of("amount", integerOrNumber, "unit", STRING), "amount", "unit"))
             .buildOrThrow();
 
     // Act
@@ -4277,6 +4279,24 @@ public final class FunctionNodeTest {
   }
 
   @Test
+  public void schemas_bigIntegerBigDecimalAndNumber_areThePreciseNumberSchemas() {
+    // Arrange
+    Schema integer = typed(Type.Known.INTEGER);
+    Schema number = typed(Type.Known.NUMBER);
+    Schema integerOrNumber = Schema.builder().anyOf(integer, number).build();
+
+    // Act / Assert: a BigDecimal reads any number exactly but writes a decimal.
+    assertThat(inputSchema(BigInteger.class)).hasValue(integer);
+    assertThat(outputSchema(BigInteger.class)).hasValue(integer);
+    assertThat(inputSchema(BigDecimal.class)).hasValue(integerOrNumber);
+    assertThat(outputSchema(BigDecimal.class)).hasValue(number);
+    assertThat(inputSchema(Price.class))
+        .hasValue(object(ImmutableMap.of("amount", integerOrNumber), "amount"));
+    assertThat(outputSchema(Price.class))
+        .hasValue(object(ImmutableMap.of("amount", integerOrNumber), "amount"));
+  }
+
+  @Test
   public void inputSchema_recursiveTypes_areEmptyUnlikeNestedGenerics() {
     // Act
     Optional<Schema> tree = inputSchema(TreeNode.class);
@@ -4442,6 +4462,138 @@ public final class FunctionNodeTest {
     // Assert
     result.assertCompleted();
     assertThat(result.outputAt("wf@1/increment@1")).isEqualTo(101);
+  }
+
+  @Test
+  public void build_wholeNumberPortIntoADoublePort_failsButIntegerIntoLongBuilds() {
+    // Act: a NUMBER input takes no INTEGER output, which could pass a long a double cannot hold.
+    WorkflowConfigurationException longIntoDouble =
+        assertThrows(
+            WorkflowConfigurationException.class, () -> chain(constant(Long.class, 3L), halving()));
+    WorkflowConfigurationException integerIntoDouble =
+        assertThrows(
+            WorkflowConfigurationException.class,
+            () -> chain(constant(Integer.class, 3), halving()));
+    WorkflowConfigurationException doubleIntoInteger =
+        assertThrows(
+            WorkflowConfigurationException.class,
+            () ->
+                chain(
+                    constant(Double.class, 2.5),
+                    FunctionNodes.of("half", Integer.class, Integer.class, (ctx, n) -> n / 2)));
+    RunResult integerIntoLong =
+        run(
+            chain(
+                constant(Integer.class, 3),
+                FunctionNodes.of("half", Long.class, Long.class, (ctx, n) -> n / 2)));
+
+    // Assert
+    assertThat(longIntoDouble)
+        .hasMessageThat()
+        .startsWith("Schema mismatch on edge count -> half.");
+    assertThat(integerIntoDouble)
+        .hasMessageThat()
+        .startsWith("Schema mismatch on edge count -> half.");
+    assertThat(doubleIntoInteger)
+        .hasMessageThat()
+        .startsWith("Schema mismatch on edge count -> half.");
+    integerIntoLong.assertCompleted();
+    assertThat(integerIntoLong.outputAt("wf@1/half@1")).isEqualTo(1);
+  }
+
+  @Test
+  public void build_untypedEnumOfNumberTextIntoADoublePort_buildsButOfAWordFails() {
+    // Arrange: "1.0" spells a whole number, which an untyped enum may feed to a NUMBER port, as in
+    // ADK Kotlin.
+    FunctionNode<Content, String> ratios =
+        FunctionNodes.builder(Content.class, String.class)
+            .name("constant")
+            .outputSchema(Schema.builder().enum_("0.5", "1.0", "1.5").build())
+            .body((ctx, message) -> "1.0")
+            .build();
+
+    // Act
+    RunResult numbers = run(chain(ratios, halving()));
+    WorkflowConfigurationException word =
+        assertThrows(
+            WorkflowConfigurationException.class, () -> chain(untypedEnumNode("abc"), halving()));
+
+    // Assert
+    numbers.assertCompleted();
+    assertThat(numbers.outputAt("wf@1/half@1")).isEqualTo(0.5);
+    assertThat(word).hasMessageThat().startsWith("Schema mismatch on edge constant -> half.");
+  }
+
+  @Test
+  public void build_wholeNumberPortIntoABigDecimalPort_buildsAndKeepsEveryDigit() {
+    // Arrange: a BigDecimal holds every whole number exactly, unlike a double.
+    long pastTheDoubles = 9007199254740993L;
+
+    // Act
+    RunResult fromLong = run(chain(constant(Long.class, pastTheDoubles), plainDecimal()));
+    RunResult fromMaxLong = run(chain(constant(Long.class, Long.MAX_VALUE), plainDecimal()));
+    RunResult fromBigInteger =
+        run(chain(constant(BigInteger.class, BigInteger.valueOf(Long.MAX_VALUE)), plainDecimal()));
+    RunResult fromDouble = run(chain(constant(Double.class, 2.5), plainDecimal()));
+
+    // Assert
+    assertThat(fromDouble.outputAt("wf@1/plain@1")).isEqualTo("2.5");
+    assertThat(fromLong.outputAt("wf@1/plain@1")).isEqualTo("9007199254740993");
+    assertThat(fromMaxLong.outputAt("wf@1/plain@1")).isEqualTo("9223372036854775807");
+    assertThat(fromBigInteger.outputAt("wf@1/plain@1")).isEqualTo("9223372036854775807");
+  }
+
+  @Test
+  public void build_bigNumberPorts_connectOnlyToTheirNumberKind() {
+    // Act: a BigInteger is an INTEGER and a BigDecimal writes a NUMBER.
+    WorkflowConfigurationException bigIntegerIntoDouble =
+        assertThrows(
+            WorkflowConfigurationException.class,
+            () -> chain(constant(BigInteger.class, BigInteger.TEN), halving()));
+    WorkflowConfigurationException bigDecimalIntoInteger =
+        assertThrows(
+            WorkflowConfigurationException.class,
+            () -> chain(constant(BigDecimal.class, BigDecimal.TEN), describing(Integer.class)));
+    WorkflowConfigurationException bigDecimalIntoLong =
+        assertThrows(
+            WorkflowConfigurationException.class,
+            () -> chain(constant(BigDecimal.class, BigDecimal.TEN), describing(Long.class)));
+    WorkflowConfigurationException stringIntoBigDecimal =
+        assertThrows(
+            WorkflowConfigurationException.class,
+            () -> chain(constant(String.class, "10"), plainDecimal()));
+    RunResult bigDecimalIntoDouble =
+        run(
+            chain(
+                constant(BigDecimal.class, new BigDecimal("9007199254740993")),
+                describing(Double.class)));
+    RunResult bigIntegerIntoInteger =
+        run(chain(constant(BigInteger.class, BigInteger.TEN), describing(Integer.class)));
+    RunResult pastTheIntRange =
+        run(
+            chain(
+                constant(BigInteger.class, BigInteger.valueOf(Integer.MAX_VALUE + 1L)),
+                describing(Integer.class)));
+
+    // Assert
+    assertThat(bigIntegerIntoDouble)
+        .hasMessageThat()
+        .startsWith("Schema mismatch on edge count -> half.");
+    assertThat(bigDecimalIntoInteger)
+        .hasMessageThat()
+        .startsWith("Schema mismatch on edge count -> read.");
+    assertThat(bigDecimalIntoLong)
+        .hasMessageThat()
+        .startsWith("Schema mismatch on edge count -> read.");
+    assertThat(stringIntoBigDecimal)
+        .hasMessageThat()
+        .startsWith("Schema mismatch on edge count -> plain.");
+    // The nearest double.
+    assertThat(bigDecimalIntoDouble.outputAt("wf@1/read@1"))
+        .isEqualTo("Double:9.007199254740992E15");
+    assertThat(bigIntegerIntoInteger.outputAt("wf@1/read@1")).isEqualTo("Integer:10");
+    assertThat(pastTheIntRange.errorMessage("NodeInputValidationException"))
+        .isEqualTo("validation error: input of node 'read' does not match java.lang.Integer.");
   }
 
   @Test
@@ -9625,6 +9777,21 @@ public final class FunctionNodeTest {
   private static <T> FunctionNode<T, String> describing(Class<T> type) {
     return FunctionNodes.of(
         "read", type, String.class, (ctx, in) -> in.getClass().getSimpleName() + ":" + in);
+  }
+
+  /** Returns a node named {@code count} that outputs {@code value} as a {@code type}. */
+  private static <T> FunctionNode<Content, T> constant(Class<T> type, T value) {
+    return FunctionNodes.of("count", Content.class, type, (ctx, message) -> value);
+  }
+
+  /** Returns a node named {@code plain} that outputs the BigDecimal it gets as plain text. */
+  private static FunctionNode<BigDecimal, String> plainDecimal() {
+    return FunctionNodes.of("plain", BigDecimal.class, String.class, (ctx, n) -> n.toPlainString());
+  }
+
+  /** Returns a node named {@code half} that halves a {@code Double}. */
+  private static FunctionNode<Double, Double> halving() {
+    return FunctionNodes.of("half", Double.class, Double.class, (ctx, n) -> n / 2);
   }
 
   /**
