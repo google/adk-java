@@ -559,7 +559,11 @@ public final class ResponseConverter {
         return objectMapper.convertValue(metadata, type);
       }
     } catch (IllegalArgumentException | JsonProcessingException e) {
-      logDroppedMetadata(key, e);
+      // The parser's message quotes the peer's bytes, so log only the key and the exception type.
+      logger.warn(
+          "Dropping unparseable A2A metadata for key {} ({})",
+          key.getType(),
+          e.getClass().getSimpleName());
       return null;
     }
   }
@@ -586,22 +590,6 @@ public final class ResponseConverter {
     } catch (JsonProcessingException e) {
       return new FinishReason(value);
     }
-  }
-
-  /**
-   * Reports a dropped metadata value.
-   *
-   * <p>The parser's message quotes the peer's bytes, so the warning carries only the key and the
-   * exception type. A peer that streams malformed metadata would otherwise be able to write
-   * arbitrary content and a stack trace into the log on every event. The full exception is
-   * available at debug level.
-   */
-  private static void logDroppedMetadata(A2AMetadataKey key, Exception e) {
-    logger.warn(
-        "Dropping unparseable A2A metadata for key {} ({})",
-        key.getType(),
-        e.getClass().getSimpleName());
-    logger.debug("Unparseable A2A metadata for key {}", key.getType(), e);
   }
 
   private static Event emptyEvent(InvocationContext invocationContext) {
