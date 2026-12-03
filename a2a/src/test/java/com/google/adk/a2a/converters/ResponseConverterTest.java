@@ -65,12 +65,17 @@ import java.util.Map;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.ExternalResource;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.slf4j.event.Level;
 
 @RunWith(JUnit4.class)
 public final class ResponseConverterTest {
+
+  @Rule public final ExternalResource logs = RecordingLogs.rule();
   // Invocation metadata an ADK Python agent writes on every task and update; no event field.
   private static final ImmutableMap<String, Object> INVOCATION_METADATA =
       ImmutableMap.of("adk_app_name", "app", "adk_user_id", "user", "adk_session_id", "session");
@@ -467,6 +472,30 @@ public final class ResponseConverterTest {
 
       assertWithMessage(text).that(event.errorCode()).hasValue(new FinishReason(text));
     }
+  }
+
+  @Test
+  public void taskToEvent_withUnparseableUsage_logsOnlyKeyAndExceptionType() {
+    String secret = "PEER-SECRET-7f3a";
+    Task task =
+        testTask()
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .metadata(
+                ImmutableMap.of(
+                    A2AMetadataKey.USAGE_METADATA.getType(),
+                    "{\"totalTokenCount\": \"" + secret + "\"}"))
+            .build();
+
+    Event event = ResponseConverter.taskToEvent(task, invocationContext);
+
+    assertThat(event.usageMetadata()).isEmpty();
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN,
+                "Dropping unparseable A2A metadata for key adk_usage_metadata"
+                    + " (InvalidFormatException)",
+                null));
   }
 
   @Test
