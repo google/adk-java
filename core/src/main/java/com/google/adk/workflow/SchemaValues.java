@@ -82,7 +82,16 @@ final class SchemaValues {
    * @throws IllegalArgumentException if the value has no JSON form or does not match {@code schema}
    */
   static @Nullable Object check(@Nullable Object value, Schema schema, String what) {
-    Object checked = ValueCoercer.coerceValue(jsonForm(value, what), schema, what);
+    return check(value, schema, what, /* closed= */ false);
+  }
+
+  /**
+   * Like {@link #check(Object, Schema, String)}; with {@code closed}, an object schema that lists
+   * properties also rejects any key it does not declare.
+   */
+  static @Nullable Object check(
+      @Nullable Object value, Schema schema, String what, boolean closed) {
+    Object checked = ValueCoercer.coerceValue(jsonForm(value, what), schema, what, closed);
     // The coercer returns mutable copies and a Long for a converted integer.
     return checked instanceof Event ? checked : sessionForm(checked, what, /* nullable= */ false);
   }

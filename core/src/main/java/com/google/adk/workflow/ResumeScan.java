@@ -272,11 +272,12 @@ final class ResumeScan {
   }
 
   /**
-   * Unwraps the answer {@code response} to interrupt {@code interruptId} and returns it converted
-   * to {@code schema}'s types. A {@code {"result": value}} envelope is unwrapped, and a string
-   * value inside it is read as JSON unless {@code schema} accepts a string (where a JSON-quoted
-   * enum value still reads as the value). An undeclared key is kept, except in the answer to a tool
-   * confirmation request, whose schema is closed.
+   * Unwraps the answer {@code response} to interrupt {@code interruptId} and, given a {@code
+   * schema}, returns it converted to the schema's types in the form a stored session reads back. A
+   * {@code {"result": value}} envelope is unwrapped, and a string value inside it is read as JSON
+   * unless {@code schema} accepts a string (where a JSON-quoted enum value still reads as the
+   * value). An undeclared key is kept, except in the answer to a tool confirmation request, whose
+   * schema is closed.
    *
    * @throws IllegalArgumentException if the answer does not match {@code schema}, or a confirmation
    *     answer has an undeclared key
@@ -289,7 +290,7 @@ final class ResumeScan {
     }
     boolean closed = interruptId.startsWith(ToolConfirmations.INTERRUPT_ID_PREFIX);
     try {
-      return ValueCoercer.coerceValue(answer, schema, "answer", closed);
+      return SchemaValues.check(answer, schema, "answer", closed);
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException(
           "Validation failed for interrupt " + interruptId + ": " + e.getMessage(), e);

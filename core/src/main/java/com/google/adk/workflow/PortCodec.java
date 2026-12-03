@@ -692,9 +692,7 @@ final class PortCodec<T> {
       return Collections.unmodifiableList(list);
     }
     if (node.isIntegralNumber()) {
-      return node.canConvertToInt()
-          ? node.intValue()
-          : node.canConvertToLong() ? node.longValue() : node.bigIntegerValue();
+      return MessageReader.wholeNumber(node);
     }
     if (node.isNumber()) {
       // Widening a float adds digits it never had.

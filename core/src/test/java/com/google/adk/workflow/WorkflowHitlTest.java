@@ -141,7 +141,7 @@ public final class WorkflowHitlTest {
         session.turn(requestAnswer("ask_1", ImmutableMap.of("age", "25")));
 
     // Assert
-    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25L));
+    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("age", 25));
   }
 
   @Test

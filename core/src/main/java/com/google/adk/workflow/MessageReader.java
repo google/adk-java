@@ -182,8 +182,9 @@ final class MessageReader {
 
   /**
    * Reads {@code text} as strict JSON into new mutable maps and lists, or returns {@link #NOT_JSON}
-   * if it is not JSON. A whole number reads as a {@code Long}, or an exact {@code BigInteger} past
-   * the long range, and a number that is not finite makes the text not JSON.
+   * if it is not JSON. A whole number reads as an {@code Integer}, a {@code Long} past the int
+   * range, or an exact {@code BigInteger} past the long range, and a number that is not finite
+   * makes the text not JSON.
    */
   static @Nullable Object readJson(String text) {
     JsonNode tree;
@@ -233,7 +234,7 @@ final class MessageReader {
       return list;
     }
     if (node.isIntegralNumber()) {
-      return node.canConvertToLong() ? node.longValue() : node.bigIntegerValue();
+      return wholeNumber(node);
     }
     if (node.isNumber()) {
       double number = node.doubleValue();
@@ -243,5 +244,15 @@ final class MessageReader {
       return node.booleanValue();
     }
     return node.isNull() ? null : node.asText();
+  }
+
+  /**
+   * Returns the whole number {@code node} as an {@code Integer}, a {@code Long} past the int range,
+   * or an exact {@code BigInteger} past the long range, as a stored session reads it back.
+   */
+  static Number wholeNumber(JsonNode node) {
+    return node.canConvertToInt()
+        ? node.intValue()
+        : node.canConvertToLong() ? node.longValue() : node.bigIntegerValue();
   }
 }

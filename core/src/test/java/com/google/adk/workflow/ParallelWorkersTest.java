@@ -726,25 +726,25 @@ public final class ParallelWorkersTest {
     Run run =
         run(ParallelWorkers.parallelNode(echo()), Content.fromParts(Part.fromText("[1, 2, 3]")));
 
-    assertThat(run.output()).isEqualTo(ImmutableList.of(1L, 2L, 3L));
+    assertThat(run.output()).isEqualTo(ImmutableList.of(1, 2, 3));
   }
 
   @Test
   public void runNode_textContentWithJsonScalar_runsOnTheParsedValue() {
     Run run = run(ParallelWorkers.parallelNode(echo()), Content.fromParts(Part.fromText("5")));
 
-    assertThat(run.output()).isEqualTo(ImmutableList.of(5L));
+    assertThat(run.output()).isEqualTo(ImmutableList.of(5));
   }
 
   @Test
-  public void runNode_textContentWithWholeNumbers_readsThemAsLongOrExactBigInteger() {
+  public void runNode_textContentWithWholeNumbers_readsThemAsIntegerLongOrExactBigInteger() {
     Run run =
         run(
             ParallelWorkers.parallelNode(echo()),
-            Content.fromParts(Part.fromText("[1, 12345678901234567890]")));
+            Content.fromParts(Part.fromText("[1, 3000000000, 12345678901234567890]")));
 
     assertThat(run.output())
-        .isEqualTo(ImmutableList.of(1L, new BigInteger("12345678901234567890")));
+        .isEqualTo(ImmutableList.of(1, 3000000000L, new BigInteger("12345678901234567890")));
   }
 
   @Test
@@ -788,7 +788,7 @@ public final class ParallelWorkersTest {
 
     Run run = run(ParallelWorkers.parallelNode(echo()), message);
 
-    assertThat(run.output()).isEqualTo(ImmutableList.of(1L, 2L, 3L));
+    assertThat(run.output()).isEqualTo(ImmutableList.of(1, 2, 3));
   }
 
   @Test
