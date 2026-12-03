@@ -384,6 +384,13 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
     assertEquals(llmRequests.get(0).get("span_id"), llmResponses.get(0).get("span_id"));
     assertEquals(llmRequests.get(1).get("span_id"), llmResponses.get(1).get("span_id"));
     assertEquals(agentStartings.get(1).get("span_id"), llmResponses.get(1).get("parent_span_id"));
+    // The coordinator's reply is logged with the worker's spans open, yet keeps its own span.
+    ImmutableList<Map<String, Object>> agentResponses = rowsOfType("AGENT_RESPONSE");
+    assertEquals(2, agentResponses.size());
+    assertTrue(((String) agentResponses.get(0).get("content")).contains("handing off"));
+    assertEquals(agentStartings.get(0).get("span_id"), agentResponses.get(0).get("span_id"));
+    assertTrue(((String) agentResponses.get(1).get("content")).contains("worker answer"));
+    assertEquals(agentStartings.get(1).get("span_id"), agentResponses.get(1).get("span_id"));
     assertEquals(2, rowsOfType("AGENT_COMPLETED").size());
     assertNotNull(
         "INVOCATION_COMPLETED should record latency",
@@ -620,6 +627,83 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
   }
 
   @Test
+  public void
+      runLive_toolCall_ignoresEmptyTranscriptionAndPreOutputTurnCompleteBeforePostToolReply()
+          throws Exception {
+    try (LiveTestHarness live = newLiveTestHarness()) {
+      FakeLiveModel model = new FakeLiveModel();
+      LlmAgent agent =
+          LlmAgent.builder()
+              .name("weather_agent")
+              .model(model)
+              .executor(Runnable::run)
+              .tools(new FixedTool("lookup_weather", ImmutableMap.of("temp_f", 72)))
+              .build();
+      Runner liveRunner =
+          Runner.builder().agent(agent).appName("test_app").plugins(live.plugin).build();
+      Session session = liveRunner.sessionService().createSession("test_app", "user").blockingGet();
+      LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+
+      TestSubscriber<Event> testSubscriber =
+          liveRunner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+      FakeLiveTransport transport = model.awaitConnection(0);
+
+      liveRequestQueue.content(Content.fromParts(Part.fromText("What is the weather?")));
+      await(
+          "initial typed request",
+          () ->
+              transport.clientContents.size() == 1
+                  && rowsOfType(live.rows, "LLM_REQUEST").size() == 1);
+      String invocationId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("invocation_id");
+      String invocationSpanId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("span_id");
+      String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
+
+      transport.push(toolCall("fc-weather", "lookup_weather"));
+      await(
+          "tool execution and forwarded function response",
+          () ->
+              transport.toolResponses.size() == 1
+                  && rowsOfType(live.rows, "TOOL_COMPLETED").size() == 1
+                  && testSubscriber.values().stream()
+                      .anyMatch(event -> !event.functionResponses().isEmpty()));
+      String postToolLlmSpanId = live.currentRootSpanId(invocationId).orElseThrow();
+      assertNotEquals(agentSpanId, postToolLlmSpanId);
+
+      // The server ends the tool-call turn after the tool response, before the reply starts.
+      transport.push(spokenFinished(""));
+      transport.push(turnComplete());
+      await(
+          "empty transcription and tool-call turn complete",
+          () ->
+              testSubscriber.values().stream().anyMatch(e -> hasOutputTranscription(e, ""))
+                  && testSubscriber.values().stream()
+                      .anyMatch(e -> e.turnComplete().orElse(false)));
+      assertEquals(postToolLlmSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      transport.push(spoken("It is 72 degrees."));
+      await("post-tool speech", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
+      transport.push(turnComplete());
+      await(
+          "post-tool turn complete",
+          () ->
+              testSubscriber.values().stream().filter(e -> e.turnComplete().orElse(false)).count()
+                  == 2);
+      assertEquals(agentSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      liveRequestQueue.close();
+      assertTrue(testSubscriber.await(5, SECONDS));
+      testSubscriber.assertComplete();
+
+      // The reply is measured on the reopened span rather than a synthetic one without latency.
+      Map<String, Object> llmResponse = onlyRow(live.rows, "LLM_RESPONSE");
+      assertEquals(postToolLlmSpanId, llmResponse.get("span_id"));
+      assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+      assertNotNull(llmResponse.get("latency_ms"));
+      live.assertCleanFinalization(invocationSpanId, agentSpanId);
+    }
+  }
+
+  @Test
   public void runLive_delayedFunctionCallPersistence_preservesPostToolLlmRequestSpan()
       throws Exception {
     CompletableFuture<Void> functionCallAppendEntered = new CompletableFuture<>();
@@ -711,6 +795,206 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
       live.assertCleanFinalization(invocationSpanId, agentSpanId);
     } finally {
       releaseFunctionCallAppend.complete(null);
+      liveRequestQueue.close();
+    }
+  }
+
+  @Test
+  public void runLive_delayedToolCallTurnCompletePersistence_preservesPostToolLlmRequestSpan()
+      throws Exception {
+    CompletableFuture<Void> turnCompleteAppendEntered = new CompletableFuture<>();
+    CompletableFuture<Void> releaseTurnCompleteAppend = new CompletableFuture<>();
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    try (LiveTestHarness live = newLiveTestHarness()) {
+      FakeLiveModel model = new FakeLiveModel();
+      LlmAgent agent =
+          LlmAgent.builder()
+              .name("weather_agent")
+              .model(model)
+              .executor(Runnable::run)
+              .tools(new FixedTool("lookup_weather", ImmutableMap.of("temp_f", 72)))
+              .build();
+      InMemorySessionService delegate = new InMemorySessionService();
+      Runner liveRunner =
+          Runner.builder()
+              .agent(agent)
+              .appName("test_app")
+              .sessionService(
+                  new DelayedAppendSessionService(
+                      delegate,
+                      event -> event.turnComplete().orElse(false),
+                      turnCompleteAppendEntered,
+                      releaseTurnCompleteAppend))
+              .plugins(live.plugin)
+              .build();
+      Session session = delegate.createSession("test_app", "user").blockingGet();
+
+      TestSubscriber<Event> testSubscriber =
+          liveRunner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+      FakeLiveTransport transport = model.awaitConnection(0);
+
+      liveRequestQueue.content(Content.fromParts(Part.fromText("What is the weather?")));
+      await(
+          "initial typed request",
+          () ->
+              transport.clientContents.size() == 1
+                  && rowsOfType(live.rows, "LLM_REQUEST").size() == 1);
+      String invocationId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("invocation_id");
+      String invocationSpanId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("span_id");
+      String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
+
+      transport.push(toolCall("fc-weather", "lookup_weather"));
+      await(
+          "tool execution and forwarded function response",
+          () ->
+              transport.toolResponses.size() == 1
+                  && rowsOfType(live.rows, "TOOL_COMPLETED").size() == 1
+                  && testSubscriber.values().stream()
+                      .anyMatch(event -> !event.functionResponses().isEmpty()));
+      String postToolLlmSpanId = live.currentRootSpanId(invocationId).orElseThrow();
+      assertNotEquals(agentSpanId, postToolLlmSpanId);
+
+      // Hold the tool-call turn's turn_complete while the reply's first chunk is screened.
+      transport.push(spokenFinished(""));
+      transport.push(turnComplete());
+      turnCompleteAppendEntered.get(5, SECONDS);
+      transport.push(spoken("It is "));
+      await("post-tool chunk 1", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
+
+      // A response already logged on the span must not let the stale turn_complete close it.
+      releaseTurnCompleteAppend.complete(null);
+      await(
+          "delayed turn complete and post-tool chunk 1 events",
+          () ->
+              testSubscriber.values().stream().anyMatch(e -> e.turnComplete().orElse(false))
+                  && testSubscriber.values().stream()
+                      .anyMatch(e -> hasOutputTranscription(e, "It is ")));
+      assertEquals(postToolLlmSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      transport.push(spoken("72 degrees."));
+      await("post-tool chunk 2", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 2);
+      transport.push(turnComplete());
+      await(
+          "post-tool turn complete",
+          () ->
+              testSubscriber.values().stream().filter(e -> e.turnComplete().orElse(false)).count()
+                  == 2);
+      assertEquals(agentSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      liveRequestQueue.close();
+      assertTrue(testSubscriber.await(5, SECONDS));
+      testSubscriber.assertComplete();
+
+      ImmutableList<Map<String, Object>> llmResponses = rowsOfType(live.rows, "LLM_RESPONSE");
+      assertEquals(2, llmResponses.size());
+      for (Map<String, Object> llmResponse : llmResponses) {
+        assertEquals(postToolLlmSpanId, llmResponse.get("span_id"));
+        assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+        assertNotNull(llmResponse.get("latency_ms"));
+      }
+      live.assertCleanFinalization(invocationSpanId, agentSpanId);
+    } finally {
+      releaseTurnCompleteAppend.complete(null);
+      liveRequestQueue.close();
+    }
+  }
+
+  @Test
+  public void
+      runLive_delayedFunctionResponsePersistence_preservesSharedSpanAcrossStaleTurnComplete()
+          throws Exception {
+    CompletableFuture<Void> functionResponseAppendEntered = new CompletableFuture<>();
+    CompletableFuture<Void> releaseFunctionResponseAppend = new CompletableFuture<>();
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    try (LiveTestHarness live = newLiveTestHarness()) {
+      FakeLiveModel model = new FakeLiveModel();
+      LlmAgent agent =
+          LlmAgent.builder()
+              .name("weather_agent")
+              .model(model)
+              .executor(Runnable::run)
+              .tools(new FixedTool("lookup_weather", ImmutableMap.of("temp_f", 72)))
+              .build();
+      InMemorySessionService delegate = new InMemorySessionService();
+      Runner liveRunner =
+          Runner.builder()
+              .agent(agent)
+              .appName("test_app")
+              .sessionService(
+                  new DelayedAppendSessionService(
+                      delegate,
+                      event -> !event.functionResponses().isEmpty(),
+                      functionResponseAppendEntered,
+                      releaseFunctionResponseAppend))
+              .plugins(live.plugin)
+              .build();
+      Session session = delegate.createSession("test_app", "user").blockingGet();
+
+      TestSubscriber<Event> testSubscriber =
+          liveRunner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+      FakeLiveTransport transport = model.awaitConnection(0);
+
+      liveRequestQueue.content(Content.fromParts(Part.fromText("What is the weather?")));
+      await(
+          "initial typed request",
+          () ->
+              transport.clientContents.size() == 1
+                  && rowsOfType(live.rows, "LLM_REQUEST").size() == 1);
+      String invocationId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("invocation_id");
+      String invocationSpanId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("span_id");
+      String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
+
+      // Hold the tool response's persistence while the tool-call turn ends and the reply starts.
+      transport.push(toolCall("fc-weather", "lookup_weather"));
+      functionResponseAppendEntered.get(5, SECONDS);
+      await(
+          "forwarded function response",
+          () ->
+              transport.toolResponses.size() == 1
+                  && rowsOfType(live.rows, "TOOL_COMPLETED").size() == 1);
+      transport.push(spokenFinished(""));
+      transport.push(turnComplete());
+      transport.push(spoken("It is "));
+      await("post-tool chunk 1", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
+      String postToolLlmSpanId = live.currentRootSpanId(invocationId).orElseThrow();
+      assertNotEquals(agentSpanId, postToolLlmSpanId);
+
+      // The tool response finds the reply's span open, so the stale turn_complete keeps it open.
+      releaseFunctionResponseAppend.complete(null);
+      await(
+          "delayed function response, turn complete and post-tool chunk 1 events",
+          () ->
+              testSubscriber.values().stream().anyMatch(e -> !e.functionResponses().isEmpty())
+                  && testSubscriber.values().stream().anyMatch(e -> e.turnComplete().orElse(false))
+                  && testSubscriber.values().stream()
+                      .anyMatch(e -> hasOutputTranscription(e, "It is ")));
+      assertEquals(postToolLlmSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      transport.push(spoken("72 degrees."));
+      await("post-tool chunk 2", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 2);
+      transport.push(turnComplete());
+      await(
+          "post-tool turn complete",
+          () ->
+              testSubscriber.values().stream().filter(e -> e.turnComplete().orElse(false)).count()
+                  == 2);
+      assertEquals(agentSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      liveRequestQueue.close();
+      assertTrue(testSubscriber.await(5, SECONDS));
+      testSubscriber.assertComplete();
+
+      // First output opened the shared span, so it has no request start to measure from.
+      ImmutableList<Map<String, Object>> llmResponses = rowsOfType(live.rows, "LLM_RESPONSE");
+      assertEquals(2, llmResponses.size());
+      for (Map<String, Object> llmResponse : llmResponses) {
+        assertEquals(postToolLlmSpanId, llmResponse.get("span_id"));
+        assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+        assertNull(llmResponse.get("latency_ms"));
+      }
+      live.assertCleanFinalization(invocationSpanId, agentSpanId);
+    } finally {
+      releaseFunctionResponseAppend.complete(null);
       liveRequestQueue.close();
     }
   }
@@ -938,6 +1222,10 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
             part.inlineData().flatMap(Blob::mimeType).map("audio/pcm"::equals).orElse(false));
   }
 
+  private static boolean hasOutputTranscription(Event event, String text) {
+    return event.outputTranscription().flatMap(Transcription::text).map(text::equals).orElse(false);
+  }
+
   private static LiveServerMessage audioChunk(byte[] pcmBytes) {
     return LiveServerMessage.builder()
         .serverContent(
@@ -966,6 +1254,15 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
         .serverContent(
             LiveServerContent.builder()
                 .outputTranscription(Transcription.builder().text(text).finished(false).build())
+                .build())
+        .build();
+  }
+
+  private static LiveServerMessage spokenFinished(String text) {
+    return LiveServerMessage.builder()
+        .serverContent(
+            LiveServerContent.builder()
+                .outputTranscription(Transcription.builder().text(text).finished(true).build())
                 .build())
         .build();
   }
