@@ -672,7 +672,8 @@ public final class PartConverter {
       try {
         return objectMapper.readValue(str, Map.class);
       } catch (JsonProcessingException e) {
-        logger.warn("Failed to parse map from string payload", e);
+        // The parser's message quotes the peer's text, so only the exception's type is logged.
+        logger.warn("Failed to parse map from string payload ({})", e.getClass().getSimpleName());
         Map<String, Object> fallback = new HashMap<>();
         fallback.put("value", str);
         return fallback;

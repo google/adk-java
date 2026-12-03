@@ -411,7 +411,8 @@ public class RemoteA2AAgent extends BaseAgent {
     try {
       return objectMapper.writeValueAsString(message);
     } catch (JsonProcessingException e) {
-      logger.warn("Failed to serialize request", e);
+      // The exception can quote the request's content, so only its type is logged.
+      logger.warn("Failed to serialize request ({})", e.getClass().getSimpleName());
       return null;
     }
   }
@@ -628,8 +629,9 @@ public class RemoteA2AAgent extends BaseAgent {
                   .build());
         }
       } catch (JsonProcessingException e) {
-        // metadata serialization is not critical for agent execution, so we just log and continue.
-        logger.warn("Failed to serialize response metadata", e);
+        // Metadata serialization is not critical for agent execution, so we just log and continue.
+        // The exception can quote the peer's response, so only its type is logged.
+        logger.warn("Failed to serialize response metadata ({})", e.getClass().getSimpleName());
       }
       event.setCustomMetadata(eventMetadataBuilder.build());
     }
@@ -775,7 +777,9 @@ public class RemoteA2AAgent extends BaseAgent {
                   .stringValue(objectMapper.writeValueAsString(triggerEvent))
                   .build());
         } catch (JsonProcessingException e) {
-          logger.warn("Failed to serialize response metadata for aggregated event", e);
+          logger.warn(
+              "Failed to serialize response metadata for aggregated event ({})",
+              e.getClass().getSimpleName());
         }
       }
 
