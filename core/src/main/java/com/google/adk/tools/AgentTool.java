@@ -208,7 +208,7 @@ public class AgentTool extends BaseTool {
             .instantSource(parentContext.instantSource())
             .uuidProvider(parentContext.uuidProvider())
             .build();
-    // Follow the caller's RunConfig but run unary: only the last event becomes the result.
+    // Follow the caller's RunConfig but run unary, so the result is not read from partial chunks.
     RunConfig callerRunConfig = parentContext.runConfig();
     RunConfig runConfig =
         callerRunConfig.streamingMode() == StreamingMode.NONE
@@ -226,21 +226,14 @@ public class AgentTool extends BaseTool {
             updateState(event.actions().stateDelta(), toolContext.state());
           }
         })
-        .lastElement()
-        .map(Optional::of)
-        .defaultIfEmpty(Optional.empty())
-        .map(optionalLastEvent -> {
-          if (optionalLastEvent.isEmpty()) {
-            return ImmutableMap.of();
-          }
-          Event lastEvent = optionalLastEvent.get();
-          Optional<String> outputText = lastEvent.content().map(Content::text);
+        .reduce(RunOutcome.EMPTY, RunOutcome::with)
+        .map(outcome -> {
+          Optional<String> outputText = outcome.lastContent().map(Content::text);
 
-          // A run that ends with an error and no text reports the error, as in ADK Python, so the
-          // model sees the failure instead of an empty result.
-          String errorMessage = lastEvent.errorMessage().orElse("");
-          if (outputText.orElse("").isEmpty() && !errorMessage.isEmpty()) {
-            return ImmutableMap.of("result", errorMessage);
+          // A run that ends without text reports its last error, as in ADK Python, so the model
+          // sees the failure instead of an empty result.
+          if (outputText.orElse("").isEmpty() && !outcome.lastErrorMessage().isEmpty()) {
+            return ImmutableMap.of("result", outcome.lastErrorMessage());
           }
           if (outputText.isEmpty()) {
             return ImmutableMap.of();
@@ -260,6 +253,25 @@ public class AgentTool extends BaseTool {
             return ImmutableMap.of("result", output);
           }
         });
+  }
+
+  /**
+   * The content of the run's last non-partial event that has content, and the run's last non-empty
+   * error message. As in ADK Python and Kotlin, a later event without content, such as a state-only
+   * event from an after-agent callback, does not hide them.
+   */
+  private record RunOutcome(Optional<Content> lastContent, String lastErrorMessage) {
+    static final RunOutcome EMPTY = new RunOutcome(Optional.empty(), "");
+
+    RunOutcome with(Event event) {
+      // A partial chunk is not the answer: a streamed answer ends with its merged event, and a
+      // stream that fails part way ends with an error event instead.
+      Optional<Content> content =
+          event.partial().orElse(false) ? Optional.empty() : event.content();
+      return new RunOutcome(
+          content.or(() -> lastContent),
+          event.errorMessage().filter(message -> !message.isEmpty()).orElse(lastErrorMessage));
+    }
   }
 
   /**

@@ -551,8 +551,7 @@ public final class AgentToolTest {
   }
 
   @Test
-  public void call_textAfterEarlierError_withAfterAgentStateEvent_doesNotReturnError()
-      throws Exception {
+  public void call_textAfterEarlierError_withAfterAgentStateEvent_returnsText() throws Exception {
     Event failure =
         Event.builder()
             .id("failure")
@@ -578,8 +577,116 @@ public final class AgentToolTest {
     Map<String, Object> result =
         agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
 
-    // The run's last event is the state-only one, which has neither text nor an error.
-    assertThat(result).isEmpty();
+    // The state-only event the callback adds last does not hide the answer.
+    assertThat(result).containsExactly("result", "content for event answer");
+  }
+
+  @Test
+  public void call_errorWithAfterAgentStateEvent_returnsErrorMessage() throws Exception {
+    Event failure =
+        Event.builder()
+            .id("failure")
+            .invocationId("invocationId")
+            .author("remote_agent")
+            .errorMessage("Failed to communicate with the remote agent (A2AClientException)")
+            .build();
+    AfterAgentCallback writesState =
+        callbackContext -> {
+          callbackContext.state().put("done", true);
+          return Maybe.empty();
+        };
+    BaseAgent testAgent =
+        new TestBaseAgent(
+            "remote_agent",
+            "agent description",
+            /* beforeAgentCallbacks= */ null,
+            ImmutableList.of(writesState),
+            () -> Flowable.just(failure));
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result)
+        .containsExactly(
+            "result", "Failed to communicate with the remote agent (A2AClientException)");
+  }
+
+  @Test
+  public void call_streamFailsAfterPartialChunks_returnsErrorMessage() throws Exception {
+    BaseAgent testAgent =
+        createSubAgent(
+            "remote_agent",
+            partialEvent("chunk-1", "The capital "),
+            partialEvent("chunk-2", "of France"),
+            errorEvent("failure", "Failed to communicate with the remote agent (IOException)"));
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result)
+        .containsExactly("result", "Failed to communicate with the remote agent (IOException)");
+  }
+
+  @Test
+  public void call_streamedChunksThenMergedEvent_returnsMergedText() throws Exception {
+    BaseAgent testAgent =
+        createSubAgent(
+            "remote_agent",
+            partialEvent("chunk-1", "The capital "),
+            partialEvent("chunk-2", "is Paris"),
+            Event.builder()
+                .id("merged")
+                .invocationId("invocationId")
+                .author("remote_agent")
+                .content(Content.fromParts(Part.fromText("The capital is Paris")))
+                .build());
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "The capital is Paris");
+  }
+
+  @Test
+  public void call_severalErrors_returnsLastNonEmptyOne() throws Exception {
+    BaseAgent testAgent =
+        createSubAgent(
+            "agent_name",
+            errorEvent("first", "First failure"),
+            errorEvent("second", "Second failure"),
+            errorEvent("third", ""));
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "Second failure");
+  }
+
+  @Test
+  public void call_errorAfterText_returnsText() throws Exception {
+    Event failure =
+        Event.builder()
+            .id("failure")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .errorMessage("Transient failure")
+            .build();
+    BaseAgent testAgent = createSubAgent("agent_name", createEvent("answer"), failure);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "content for event answer");
   }
 
   @Test
@@ -1310,5 +1417,24 @@ public final class AgentToolTest {
     assertThat(declaration.get().name()).hasValue("TestAgent");
     // Matches the Python, Go, and Kotlin ports: a missing description becomes an empty string.
     assertThat(declaration.get().description()).hasValue("");
+  }
+
+  private static Event partialEvent(String id, String text) {
+    return Event.builder()
+        .id(id)
+        .invocationId("invocationId")
+        .author("remote_agent")
+        .partial(true)
+        .content(Content.fromParts(Part.fromText(text)))
+        .build();
+  }
+
+  private static Event errorEvent(String id, String errorMessage) {
+    return Event.builder()
+        .id(id)
+        .invocationId("invocationId")
+        .author("agent_name")
+        .errorMessage(errorMessage)
+        .build();
   }
 }
