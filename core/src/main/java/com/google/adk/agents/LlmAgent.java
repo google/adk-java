@@ -17,6 +17,7 @@
 package com.google.adk.agents;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static java.util.Objects.requireNonNullElse;
@@ -47,6 +48,7 @@ import com.google.adk.agents.Callbacks.OnToolErrorCallbackBase;
 import com.google.adk.agents.Callbacks.OnToolErrorCallbackSync;
 import com.google.adk.agents.ConfigAgentUtils.ConfigurationException;
 import com.google.adk.annotations.Experimental;
+import com.google.adk.apps.App;
 import com.google.adk.codeexecutors.BaseCodeExecutor;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
@@ -61,8 +63,11 @@ import com.google.adk.sessions.Session;
 import com.google.adk.sessions.StateSchemaException;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
+import com.google.adk.workflow.Node;
+import com.google.adk.workflow.NodeConfig;
 import com.google.adk.workflow.NodeExecutionState;
 import com.google.adk.workflow.NodeInfo;
+import com.google.adk.workflow.RetryConfig;
 import com.google.adk.workflow.RunNodeConfig;
 import com.google.adk.workflow.WorkflowConfigurationException;
 import com.google.common.base.Preconditions;
@@ -143,6 +148,7 @@ public class LlmAgent extends BaseAgent {
   private final Optional<String> outputKey;
   private final Optional<BaseCodeExecutor> codeExecutor;
   private final Optional<AgentMode> mode;
+  private final NodeConfig nodeConfig;
 
   private volatile Model resolvedModel;
   private final BaseLlmFlow llmFlow;
@@ -198,6 +204,7 @@ public class LlmAgent extends BaseAgent {
     this.toolsets = extractToolsets(this.toolsUnion);
     this.codeExecutor = Optional.ofNullable(builder.codeExecutor);
     this.mode = Optional.ofNullable(builder.mode);
+    this.nodeConfig = requireNonNullElse(builder.nodeConfig, NodeConfig.builder().build());
 
     this.llmFlow = determineLlmFlow();
 
@@ -243,6 +250,7 @@ public class LlmAgent extends BaseAgent {
     private String outputKey;
     private BaseCodeExecutor codeExecutor;
     private AgentMode mode;
+    private NodeConfig nodeConfig;
 
     @CanIgnoreReturnValue
     public Builder model(String model) {
@@ -628,6 +636,34 @@ public class LlmAgent extends BaseAgent {
     @Experimental
     public Builder mode(AgentMode mode) {
       this.mode = mode;
+      return this;
+    }
+
+    /**
+     * Sets the retry policy and timeout for each run of this agent as a workflow node. A timeout
+     * cuts the attempt short and fails it. A retry reruns the agent on the same session with a
+     * fresh {@link #maxSteps(int)} budget, keeping the failed attempt's events, state changes, and
+     * tool side effects. Set {@link RetryConfig#exceptions()} or {@link
+     * RetryConfig#exceptionClasses()} to retry only transient errors. In {@code runAsync}:
+     *
+     * <ul>
+     *   <li>{@link AgentMode#SINGLE_TURN}: timeout limits the turn on the node input (including its
+     *       model and tool calls); retry reruns that turn.
+     *   <li>{@link AgentMode#TASK}: timeout limits each turn's work on the task (including
+     *       delegated tasks), but not the wait for the user's next message; retry reruns that turn.
+     *   <li>{@link AgentMode#CHAT}: timeout limits each reply (including delegated tasks); retry
+     *       reruns that reply.
+     * </ul>
+     *
+     * <p>In {@code runLive}, this config has no effect in any mode because live runs do not run
+     * workflow nodes. In {@code runAsync}, it also applies to an agent set via {@link
+     * App.Builder#rootNode(Node)}; it has no effect under {@link App.Builder#rootAgent(BaseAgent)}
+     * or as a child of a {@link SequentialAgent}, {@link ParallelAgent}, or {@link LoopAgent}.
+     */
+    @CanIgnoreReturnValue
+    @Experimental
+    public Builder nodeConfig(NodeConfig nodeConfig) {
+      this.nodeConfig = checkNotNull(nodeConfig);
       return this;
     }
 
@@ -2062,6 +2098,12 @@ public class LlmAgent extends BaseAgent {
   @Override
   public Optional<Schema> outputSchema() {
     return outputSchema;
+  }
+
+  /** Returns the retry policy and per-attempt timeout this agent uses as a workflow node. */
+  @Override
+  public NodeConfig config() {
+    return nodeConfig;
   }
 
   /**

@@ -54,6 +54,8 @@ import com.google.adk.testing.TestUtils.EchoTool;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
 import com.google.adk.tools.ExampleTool;
+import com.google.adk.workflow.NodeConfig;
+import com.google.adk.workflow.RetryConfig;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -71,6 +73,7 @@ import io.opentelemetry.sdk.trace.data.SpanData;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -1127,5 +1130,38 @@ public final class LlmAgentTest {
     // The transferred peer runs; agent_a does not re-run itself.
     assertThat(simplifyEvents(events)).contains("agent_b: agent B response");
     assertThat(simplifyEvents(events)).doesNotContain("agent_a: agent A should not re-run");
+  }
+
+  @Test
+  public void builder_nodeConfig_isTheAgentsNodeConfig() {
+    NodeConfig nodeConfig =
+        NodeConfig.builder()
+            .retryConfig(RetryConfig.builder().maxAttempts(3).build())
+            .timeout(Duration.ofSeconds(5))
+            .build();
+
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(createTestLlm(createTextLlmResponse("hi")))
+            .nodeConfig(nodeConfig)
+            .build();
+
+    assertThat(agent.config()).isEqualTo(nodeConfig);
+  }
+
+  @Test
+  public void builder_noNodeConfig_usesTheDefault() {
+    LlmAgent agent =
+        LlmAgent.builder().name("agent").model(createTestLlm(createTextLlmResponse("hi"))).build();
+
+    assertThat(agent.config()).isEqualTo(NodeConfig.builder().build());
+  }
+
+  @Test
+  public void builder_nullNodeConfig_throws() {
+    LlmAgent.Builder builder = LlmAgent.builder();
+
+    assertThrows(NullPointerException.class, () -> builder.nodeConfig(null));
   }
 }
