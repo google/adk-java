@@ -16,10 +16,14 @@
 
 package com.google.adk.runner;
 
+import static com.google.adk.testing.ResumabilityTestUtils.textAgent;
+import static com.google.adk.testing.TestUtils.createFunctionCallLlmResponse;
 import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.adk.testing.TestUtils.createTextLlmResponse;
+import static com.google.adk.testing.WorkflowTestNodes.dispatcher;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSetMultimap.toImmutableSetMultimap;
 import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
@@ -28,17 +32,21 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
 import static org.junit.Assert.assertThrows;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.NodeViewAgent;
+import com.google.adk.agents.ParallelAgent;
 import com.google.adk.agents.RunConfig;
+import com.google.adk.agents.SequentialAgent;
 import com.google.adk.apps.App;
 import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
+import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.BasePlugin;
 import com.google.adk.plugins.Plugin;
 import com.google.adk.sessions.InMemorySessionService;
@@ -56,6 +64,7 @@ import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSetMultimap;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
@@ -338,11 +347,91 @@ public final class RunnerRootNodeTest {
 
     runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
 
-    String secondRequestText =
-        secondModel.getLastRequest().contents().stream()
-            .map(TestUtils::formatContent)
-            .collect(joining("\n"));
-    assertThat(secondRequestText).contains("from first");
+    assertThat(lastRequestText(secondModel)).contains("from first");
+  }
+
+  @Test
+  public void runAsync_sequenceNodeOnASubBranch_showsTheSecondStepTheFirstStepsReply() {
+    TestLlm secondModel = createTestLlm(createTextLlmResponse("from second"));
+    SequentialAgent sequence =
+        SequentialAgent.builder()
+            .name("sequence")
+            .subAgents(
+                textAgent("first", "from first"),
+                createTestAgentBuilder(secondModel).name("second").build())
+            .build();
+    Runner runner = runner(fannedOut(sequence));
+    Session session = newSession(runner);
+
+    List<Event> events =
+        runner.runAsync(USER_ID, session.id(), USER_MESSAGE).toList().blockingGet();
+
+    assertThat(lastRequestText(secondModel)).contains("from first");
+    assertThat(branchesByAuthor(events))
+        .containsExactly("first", "sequence@1", "second", "sequence@1");
+  }
+
+  @Test
+  public void runAsync_chatAgentAfterASequenceOnTheSameBranch_seesTheStepsReplies() {
+    SequentialAgent sequence =
+        SequentialAgent.builder()
+            .name("sequence")
+            .subAgents(textAgent("first", "from first"), textAgent("second", "from second"))
+            .build();
+    TestLlm reviewerModel = createTestLlm(createTextLlmResponse("from reviewer"));
+    Runner runner = runner(fannedOut(runsThenReviews(sequence, reviewerModel)));
+    Session session = newSession(runner);
+
+    runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
+
+    assertThat(lastRequestText(reviewerModel)).contains("from first");
+    assertThat(lastRequestText(reviewerModel)).contains("from second");
+  }
+
+  @Test
+  public void runAsync_chatAgentAfterAnInlineTransferOnTheSameBranch_seesTheTargetsReply() {
+    LlmAgent router =
+        createTestAgentBuilder(createTestLlm(transferTo("specialist")))
+            .name("router")
+            .mode(AgentMode.SINGLE_TURN)
+            .subAgents(textAgent("specialist", "from specialist"))
+            .build();
+    TestLlm reviewerModel = createTestLlm(createTextLlmResponse("from reviewer"));
+    Runner runner = runner(fannedOut(runsThenReviews(router, reviewerModel)));
+    Session session = newSession(runner);
+
+    runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
+
+    assertThat(lastRequestText(reviewerModel)).contains("from specialist");
+  }
+
+  @Test
+  public void runAsync_sequenceInAParallelNode_showsTheSecondStepOnlyItsOwnBranchsReplies() {
+    TestLlm secondModel = createTestLlm(createTextLlmResponse("from second"));
+    SequentialAgent sequence =
+        SequentialAgent.builder()
+            .name("sequence")
+            .subAgents(
+                textAgent("first", "from first"),
+                createTestAgentBuilder(secondModel).name("second").build())
+            .build();
+    ParallelAgent fanout =
+        ParallelAgent.builder()
+            .name("fanout")
+            .subAgents(sequence, textAgent("other", "from other"))
+            .build();
+    Runner runner =
+        runner(Workflow.builder().name("flow").edges(new Edge(Start.INSTANCE, fanout)).build());
+    Session session = newSession(runner);
+
+    List<Event> events =
+        runner.runAsync(USER_ID, session.id(), USER_MESSAGE).toList().blockingGet();
+
+    assertThat(lastRequestText(secondModel)).contains("from first");
+    assertThat(lastRequestText(secondModel)).doesNotContain("from other");
+    assertThat(branchesByAuthor(events))
+        .containsExactly(
+            "first", "fanout.sequence", "second", "fanout.sequence", "other", "fanout.other");
   }
 
   @Test
@@ -1086,6 +1175,46 @@ public final class RunnerRootNodeTest {
 
   private static ImmutableList<String> texts(List<Event> events) {
     return events.stream().map(Event::stringifyContent).collect(toImmutableList());
+  }
+
+  /** Returns the contents of {@code model}'s last request as text. */
+  private static String lastRequestText(TestLlm model) {
+    return model.getLastRequest().contents().stream()
+        .map(TestUtils::formatContent)
+        .collect(joining("\n"));
+  }
+
+  /** Returns the branches that the content events of each author in {@code events} carry. */
+  private static ImmutableSetMultimap<String, String> branchesByAuthor(List<Event> events) {
+    return events.stream()
+        .filter(event -> event.content().isPresent())
+        .collect(toImmutableSetMultimap(Event::author, event -> event.branch().orElse("")));
+  }
+
+  private static LlmResponse transferTo(String agentName) {
+    return createFunctionCallLlmResponse(
+        "transfer-" + agentName, "transfer_to_agent", ImmutableMap.of("agent_name", agentName));
+  }
+
+  /** Returns a workflow that runs {@code node} beside another node, so on a sub-branch. */
+  private static Workflow fannedOut(Node node) {
+    return Workflow.builder()
+        .name("flow")
+        .edges(new Edge(Start.INSTANCE, node), new Edge(Start.INSTANCE, TestNode.of("sibling")))
+        .build();
+  }
+
+  /**
+   * Returns a node that runs {@code agent} and then a chat agent answering with {@code
+   * reviewerModel}, both as its children on its own branch.
+   */
+  private static Node runsThenReviews(BaseAgent agent, TestLlm reviewerModel) {
+    LlmAgent reviewer =
+        createTestAgentBuilder(reviewerModel).name("reviewer").mode(AgentMode.CHAT).build();
+    return dispatcher(
+        "driver",
+        (context, input) ->
+            context.runNode(agent).ignoreElement().andThen(context.runNode(reviewer)).toFlowable());
   }
 
   /**

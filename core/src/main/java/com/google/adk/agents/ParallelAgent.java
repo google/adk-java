@@ -177,6 +177,19 @@ public class ParallelAgent extends BaseAgent {
   }
 
   /**
+   * Returns the context that {@code subAgent} runs in, on its own branch below this agent's. In a
+   * workflow node a sub-agent keeps the branch it is given, so this sets its full branch, as in
+   * Python; elsewhere the sub-agent appends its own name.
+   */
+  private InvocationContext subAgentContext(
+      BaseAgent subAgent, InvocationContext invocationContext) {
+    InvocationContext parallelContext = setBranchForCurrentAgent(this, invocationContext);
+    return invocationContext.nodePath().isPresent()
+        ? setBranchForCurrentAgent(subAgent, parallelContext)
+        : parallelContext;
+  }
+
+  /**
    * Runs sub-agents in parallel and emits their events.
    *
    * <p>Sets the branch and merges event streams from all sub-agents.
@@ -199,76 +212,70 @@ public class ParallelAgent extends BaseAgent {
 
     Scheduler fanOutScheduler = schedulerFor(invocationContext);
     if (!invocationContext.isResumable()) {
-      var updatedInvocationContext = setBranchForCurrentAgent(this, invocationContext);
       List<Flowable<Event>> agentFlowables = new ArrayList<>();
       for (BaseAgent subAgent : currentSubAgents) {
         agentFlowables.add(
-            subAgent.runAsync(updatedInvocationContext).subscribeOn(fanOutScheduler));
+            subAgent
+                .runAsync(subAgentContext(subAgent, invocationContext))
+                .subscribeOn(fanOutScheduler));
       }
       return Flowable.merge(agentFlowables)
           .takeUntil((Event event) -> asksThisAgentToExit(event, directSubAgentNames));
     }
 
     // Resumable: skip finished branches, checkpoint the start, pause instead of ending.
-    return Flowable.defer(
-        () -> {
-          List<BaseAgent> activeSubAgents = new ArrayList<>();
-          for (BaseAgent subAgent : currentSubAgents) {
-            if (!invocationContext.endOfAgents().getOrDefault(subAgent.name(), false)) {
-              activeSubAgents.add(subAgent);
-            }
-          }
+    return Flowable.defer(() -> {
+      List<BaseAgent> activeSubAgents = new ArrayList<>();
+      for (BaseAgent subAgent : currentSubAgents) {
+        if (!invocationContext.endOfAgents().getOrDefault(subAgent.name(), false)) {
+          activeSubAgents.add(subAgent);
+        }
+      }
 
-          Flowable<Event> initialCheckpoint = Flowable.empty();
-          if (!invocationContext.agentStates().containsKey(name())) {
-            initialCheckpoint = checkpointAndRecord(invocationContext, ImmutableMap.of());
-          }
+      Flowable<Event> initialCheckpoint = Flowable.empty();
+      if (!invocationContext.agentStates().containsKey(name())) {
+        initialCheckpoint = checkpointAndRecord(invocationContext, ImmutableMap.of());
+      }
 
-          var updatedInvocationContext = setBranchForCurrentAgent(this, invocationContext);
-          AtomicBoolean paused = new AtomicBoolean(false);
-          AtomicBoolean escalated = new AtomicBoolean(false);
-          List<Flowable<Event>> agentFlowables = new ArrayList<>();
-          for (BaseAgent subAgent : activeSubAgents) {
-            agentFlowables.add(
-                subAgent
-                    .runAsync(updatedInvocationContext)
-                    .subscribeOn(fanOutScheduler)
-                    .doOnNext(
-                        event -> {
-                          if (invocationContext.shouldPauseInvocation(event)) {
-                            paused.set(true);
-                          }
-                          if (asksThisAgentToExit(event, directSubAgentNames)) {
-                            escalated.set(true);
-                          }
-                        }));
-          }
-          Flowable<Event> merged =
-              Flowable.merge(agentFlowables)
-                  .takeUntil((Event event) -> asksThisAgentToExit(event, directSubAgentNames));
+      AtomicBoolean paused = new AtomicBoolean(false);
+      AtomicBoolean escalated = new AtomicBoolean(false);
+      List<Flowable<Event>> agentFlowables = new ArrayList<>();
+      for (BaseAgent subAgent : activeSubAgents) {
+        agentFlowables.add(
+            subAgent
+                .runAsync(subAgentContext(subAgent, invocationContext))
+                .subscribeOn(fanOutScheduler)
+                .doOnNext(event -> {
+                  if (invocationContext.shouldPauseInvocation(event)) {
+                    paused.set(true);
+                  }
+                  if (asksThisAgentToExit(event, directSubAgentNames)) {
+                    escalated.set(true);
+                  }
+                }));
+      }
+      Flowable<Event> merged =
+          Flowable.merge(agentFlowables)
+              .takeUntil((Event event) -> asksThisAgentToExit(event, directSubAgentNames));
 
-          return initialCheckpoint
-              .concatWith(merged)
-              .concatWith(
-                  Flowable.defer(
-                      () -> {
-                        if (paused.get()) {
-                          return Flowable.<Event>empty();
-                        }
-                        // A sub-agent that never records endOfAgent keeps this agent from ending.
-                        boolean allEnded =
-                            activeSubAgents.stream()
-                                .allMatch(
-                                    a ->
-                                        invocationContext
-                                            .endOfAgents()
-                                            .getOrDefault(a.name(), false));
-                        if (escalated.get() || allEnded) {
-                          return endOfAgentAndRecord(invocationContext);
-                        }
-                        return Flowable.empty();
-                      }));
-        });
+      return initialCheckpoint
+          .concatWith(merged)
+          .concatWith(
+              Flowable.defer(() -> {
+                if (paused.get()) {
+                  return Flowable.<Event>empty();
+                }
+                // A sub-agent that never records endOfAgent keeps this agent from ending.
+                boolean allEnded =
+                    activeSubAgents.stream()
+                        .allMatch(
+                            a -> invocationContext.endOfAgents().getOrDefault(a.name(), false));
+                if (escalated.get() || allEnded) {
+                  return endOfAgentAndRecord(invocationContext);
+                }
+                return Flowable.empty();
+              }));
+    });
   }
 
   /**

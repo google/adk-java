@@ -273,20 +273,21 @@ public abstract class BaseAgent extends BaseNode {
    * instance.
    *
    * @param parentContext Parent context to copy.
-   * @param keepBranch Whether to keep the parent's branch instead of appending this agent's name.
+   * @param asNode Whether this agent runs as the workflow node of {@code parentContext}.
    * @return the new context for this agent.
    */
   private InvocationContext createInvocationContext(
-      InvocationContext parentContext, boolean keepBranch) {
+      InvocationContext parentContext, boolean asNode) {
     InvocationContext.Builder builder = parentContext.toBuilder();
     // An agent's context runs that agent, not the node that its parent context ran.
     builder.agent(this).node(null);
-    if (!keepBranch) {
-      // Only the node's agent, or the target it runs inline in single-turn mode, runs children.
-      if (!runsInlineInASingleTurnNode(parentContext)) {
-        builder.nodeContext(null);
-      }
-      // Check for branch to be truthy (not None, not empty string),
+    // Only the node's agent, or the target it runs inline in single-turn mode, runs children.
+    if (!asNode && !runsInlineInASingleTurnNode(parentContext)) {
+      builder.nodeContext(null);
+    }
+    // In a workflow node an agent keeps its parent's branch, as in Python; outside one it appends
+    // its name to a non-empty branch.
+    if (parentContext.nodePath().isEmpty()) {
       parentContext
           .branch()
           .filter(s -> !s.isEmpty())
@@ -315,26 +316,26 @@ public abstract class BaseAgent extends BaseNode {
    * @return stream of agent-generated events.
    */
   public Flowable<Event> runAsync(InvocationContext parentContext) {
-    return runWithCallbacks(parentContext, /* keepBranch= */ false, this::runAsyncImpl);
+    return runWithCallbacks(parentContext, /* asNode= */ false, this::runAsyncImpl);
   }
 
   /**
    * Runs the agent with the given implementation.
    *
    * @param parentContext Parent context to inherit.
-   * @param keepBranch Whether to keep the parent's branch instead of appending this agent's name.
+   * @param asNode Whether this agent runs as the workflow node of {@code parentContext}.
    * @param runImplementation The agent-specific logic to run.
    * @return stream of agent-generated events.
    */
   private Flowable<Event> runWithCallbacks(
       InvocationContext parentContext,
-      boolean keepBranch,
+      boolean asNode,
       Function<InvocationContext, Flowable<Event>> runImplementation) {
     return Flowable.using(
         () -> {
           Context otelContext = Context.current();
           return Instrumentation.recordAgentInvocation(
-              createInvocationContext(parentContext, keepBranch), this, otelContext);
+              createInvocationContext(parentContext, asNode), this, otelContext);
         },
         agentInvocation -> {
           InvocationContext invocationContext = agentInvocation.getCtx();
@@ -343,31 +344,27 @@ public abstract class BaseAgent extends BaseNode {
               Flowable.defer(() -> runImplementation.apply(invocationContext))
                   .compose(Tracing.withContext(otelContext))
                   .concatWith(
-                      Flowable.defer(
-                              () ->
-                                  callCallback(
-                                          afterCallbacksToFunctions(
-                                              invocationContext.pluginManager(),
-                                              afterAgentCallback),
-                                          invocationContext)
-                                      .toFlowable())
+                      Flowable.defer(() ->
+                              callCallback(
+                                      afterCallbacksToFunctions(
+                                          invocationContext.pluginManager(), afterAgentCallback),
+                                      invocationContext)
+                                  .toFlowable())
                           .compose(Tracing.withContext(otelContext)));
 
-          return Flowable.defer(
-                  () ->
-                      callCallback(
-                              beforeCallbacksToFunctions(
-                                  invocationContext.pluginManager(), beforeAgentCallback),
-                              invocationContext)
-                          .compose(Tracing.withContext(otelContext))
-                          .flatMapPublisher(
-                              beforeEvent -> {
-                                if (invocationContext.endInvocation()) {
-                                  return Flowable.just(beforeEvent);
-                                }
-                                return Flowable.just(beforeEvent).concatWith(mainAndAfterEvents);
-                              })
-                          .switchIfEmpty(mainAndAfterEvents))
+          return Flowable.defer(() ->
+                  callCallback(
+                          beforeCallbacksToFunctions(
+                              invocationContext.pluginManager(), beforeAgentCallback),
+                          invocationContext)
+                      .compose(Tracing.withContext(otelContext))
+                      .flatMapPublisher(beforeEvent -> {
+                        if (invocationContext.endInvocation()) {
+                          return Flowable.just(beforeEvent);
+                        }
+                        return Flowable.just(beforeEvent).concatWith(mainAndAfterEvents);
+                      })
+                      .switchIfEmpty(mainAndAfterEvents))
               .doOnNext(agentInvocation::addEvent)
               .doOnError(agentInvocation::setError)
               .compose(Tracing.withContext(otelContext));
@@ -474,7 +471,7 @@ public abstract class BaseAgent extends BaseNode {
    * @return stream of agent-generated events.
    */
   public Flowable<Event> runLive(InvocationContext parentContext) {
-    return runWithCallbacks(parentContext, /* keepBranch= */ false, this::runLiveImpl);
+    return runWithCallbacks(parentContext, /* asNode= */ false, this::runLiveImpl);
   }
 
   /**
@@ -576,7 +573,7 @@ public abstract class BaseAgent extends BaseNode {
                 .isolationScope(nodeState.isolationScope().orElse(null))
                 .nodeContext(context)
                 .build(),
-            /* keepBranch= */ true,
+            /* asNode= */ true,
             this::runAsyncImpl)
         .doOnNext(event -> {
           if (!isNullOrEmpty(event.author())) {
