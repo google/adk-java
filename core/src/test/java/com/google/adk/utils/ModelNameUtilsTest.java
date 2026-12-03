@@ -150,6 +150,24 @@ public class ModelNameUtilsTest {
   }
 
   @Test
+  public void isGemini3OrAbove_withGemini3AndLaterModels_returnsTrue() {
+    assertThat(ModelNameUtils.isGemini3OrAbove("gemini-3.8-flash")).isTrue();
+    assertThat(ModelNameUtils.isGemini3OrAbove("gemini-4-hydrogen")).isTrue();
+    assertThat(
+            ModelNameUtils.isGemini3OrAbove(
+                "projects/p/locations/global/publishers/google/models/gemini-3.0-pro"))
+        .isTrue();
+  }
+
+  @Test
+  public void isGemini3OrAbove_withGemini2OrUnversionedModels_returnsFalse() {
+    assertThat(ModelNameUtils.isGemini3OrAbove("gemini-2.5-computer-use-preview-10-2025"))
+        .isFalse();
+    assertThat(ModelNameUtils.isGemini3OrAbove("gemini-flash-latest")).isFalse();
+    assertThat(ModelNameUtils.isGemini3OrAbove(null)).isFalse();
+  }
+
+  @Test
   public void isGeminiModel_withGeminiModel_returnsTrue() {
     assertThat(ModelNameUtils.isGeminiModel("gemini-1.5-flash")).isTrue();
   }

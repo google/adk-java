@@ -18,6 +18,7 @@ package com.google.adk.tools.computeruse;
 
 import static java.lang.String.format;
 
+import com.google.adk.events.ToolConfirmation;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
@@ -31,6 +32,9 @@ import java.lang.reflect.Method;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,21 +53,32 @@ public class ComputerUseTool extends FunctionTool {
   private final int[] screenSize;
   private final int[] coordinateSpace;
   private final boolean predefined;
+  private final @Nullable ComputerActionQueue actionQueue;
 
   public ComputerUseTool(Object instance, Method func, int[] screenSize, int[] virtualScreenSize) {
-    this(instance, func, screenSize, virtualScreenSize, /* predefined= */ false);
-  }
-
-  /**
-   * Creates a tool that, when {@code predefined} is true, is one of the model's built-in computer
-   * use actions, sent without a function declaration when the request configures computer use.
-   */
-  ComputerUseTool(
-      Object instance, Method func, int[] screenSize, int[] virtualScreenSize, boolean predefined) {
     super(instance, func, /* isLongRunning= */ false);
     this.screenSize = screenSize;
     this.coordinateSpace = virtualScreenSize;
-    this.predefined = predefined;
+    this.predefined = false;
+    this.actionQueue = null;
+  }
+
+  /**
+   * Creates one of the model's built-in computer use actions on {@code computer}. It is sent
+   * without a function declaration when the request configures computer use, and runs after the
+   * actions already started on the same computer.
+   */
+  ComputerUseTool(
+      Object instance,
+      Method func,
+      int[] screenSize,
+      int[] virtualScreenSize,
+      BaseComputer computer) {
+    super(instance, func, /* isLongRunning= */ false);
+    this.screenSize = screenSize;
+    this.coordinateSpace = virtualScreenSize;
+    this.predefined = true;
+    this.actionQueue = ComputerActionQueue.forComputer(computer);
   }
 
   private int normalize(Object object, String coordinateName, int index) {
@@ -101,19 +116,38 @@ public class ComputerUseTool extends FunctionTool {
 
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
-    Map<String, Object> normalizedArgs = new HashMap<>(args);
+    Optional<ToolConfirmation> confirmation = toolContext.toolConfirmation();
+    // As in Python, only a flagged action waits; other actions in the same response still run.
+    if (confirmation.isEmpty()) {
+      Optional<String> hint = confirmationHint(args);
+      if (hint.isPresent()) {
+        toolContext.requestConfirmation(hint.get());
+        toolContext.eventActions().setSkipSummarization(true);
+        return Single.just(
+            ImmutableMap.of(
+                "error", "This tool call requires confirmation, please approve or reject."));
+      }
+    } else if (!confirmation.get().confirmed()) {
+      return Single.just(ImmutableMap.of("error", "This tool call is rejected."));
+    }
 
-    if (args.containsKey("x")) {
-      normalizedArgs.put("x", normalizeX(args.get("x")));
+    Map<String, Object> normalizedArgs = new HashMap<>(args);
+    for (String xName : ImmutableList.of("x", "destination_x", "start_x", "end_x")) {
+      if (normalizedArgs.containsKey(xName)) {
+        normalizedArgs.put(xName, normalizeX(normalizedArgs.get(xName)));
+      }
     }
-    if (args.containsKey("y")) {
-      normalizedArgs.put("y", normalizeY(args.get("y")));
+    for (String yName : ImmutableList.of("y", "destination_y", "start_y", "end_y")) {
+      if (normalizedArgs.containsKey(yName)) {
+        normalizedArgs.put(yName, normalizeY(normalizedArgs.get(yName)));
+      }
     }
-    if (args.containsKey("destination_x")) {
-      normalizedArgs.put("destination_x", normalizeX(args.get("destination_x")));
-    }
-    if (args.containsKey("destination_y")) {
-      normalizedArgs.put("destination_y", normalizeY(args.get("destination_y")));
+    // Gemini 3.x drag_and_drop names its coordinates start_x/start_y and end_x/end_y.
+    if (predefined && name().equals("drag_and_drop")) {
+      moveArg(normalizedArgs, "start_x", "x");
+      moveArg(normalizedArgs, "start_y", "y");
+      moveArg(normalizedArgs, "end_x", "destination_x");
+      moveArg(normalizedArgs, "end_y", "destination_y");
     }
     // The legacy computer use actions send key_combination keys as one "control+c" string and may
     // omit the scroll_at magnitude.
@@ -126,29 +160,64 @@ public class ComputerUseTool extends FunctionTool {
       normalizedArgs.putIfAbsent("magnitude", DEFAULT_SCROLL_MAGNITUDE);
     }
 
-    return super.runAsync(normalizedArgs, toolContext)
-        .map(
-            result -> {
-              // If the underlying tool method returned a structure containing a "screenshot" field
-              // (e.g., a ComputerState object), FunctionTool.runAsync will have converted it to a
-              // Map. This post-processing step transforms the byte array "screenshot" field into
-              // an "image" map with a mimetype and Base64 encoded data, as expected by some
-              // consuming systems.
-              if (result.containsKey("screenshot") && result.get("screenshot") instanceof byte[]) {
-                byte[] screenshot = (byte[]) result.get("screenshot");
-                ImmutableMap<String, Object> imageMap =
-                    ImmutableMap.of(
-                        "mimetype",
-                        "image/png",
-                        "data",
-                        Base64.getEncoder().encodeToString(screenshot));
-                Map<String, Object> finalResult = new HashMap<>(result);
-                finalResult.remove("screenshot");
-                finalResult.put("image", imageMap);
-                return finalResult;
-              }
-              return result;
-            });
+    // Deferred so the computer method is called only once the queue lets the action run.
+    Single<Map<String, Object>> action =
+        Single.defer(() -> super.runAsync(normalizedArgs, toolContext));
+    if (actionQueue != null) {
+      action = actionQueue.enqueue(action);
+    }
+    return action
+        .map(result -> withSafetyAcknowledgement(result, confirmation))
+        .map(result -> {
+          // If the underlying tool method returned a structure containing a "screenshot" field
+          // (e.g., a ComputerState object), FunctionTool.runAsync will have converted it to a
+          // Map. This post-processing step transforms the byte array "screenshot" field into
+          // an "image" map with a mimetype and Base64 encoded data, as expected by some
+          // consuming systems.
+          if (result.containsKey("screenshot") && result.get("screenshot") instanceof byte[]) {
+            byte[] screenshot = (byte[]) result.get("screenshot");
+            ImmutableMap<String, Object> imageMap =
+                ImmutableMap.of(
+                    "mimetype",
+                    "image/png",
+                    "data",
+                    Base64.getEncoder().encodeToString(screenshot));
+            Map<String, Object> finalResult = new HashMap<>(result);
+            finalResult.remove("screenshot");
+            finalResult.put("image", imageMap);
+            return finalResult;
+          }
+          return result;
+        });
+  }
+
+  /** Returns the confirmation hint when the model's safety decision requires confirmation. */
+  private static Optional<String> confirmationHint(Map<String, Object> args) {
+    if (!(args.get("safety_decision") instanceof Map<?, ?> safetyDecision)
+        || !Objects.equals(safetyDecision.get("decision"), "require_confirmation")) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        safetyDecision.get("explanation") instanceof String explanation && !explanation.isEmpty()
+            ? explanation
+            : "This computer use action requires safety confirmation.");
+  }
+
+  /** Tells the model that the user confirmed the action it flagged for confirmation. */
+  private static Map<String, Object> withSafetyAcknowledgement(
+      Map<String, Object> result, Optional<ToolConfirmation> confirmation) {
+    if (confirmation.isEmpty() || !confirmation.get().confirmed()) {
+      return result;
+    }
+    Map<String, Object> acknowledged = new HashMap<>(result);
+    acknowledged.put("safety_acknowledgement", "true");
+    return acknowledged;
+  }
+
+  private static void moveArg(Map<String, Object> args, String from, String to) {
+    if (args.containsKey(from) && !args.containsKey(to)) {
+      args.put(to, args.remove(from));
+    }
   }
 
   /**

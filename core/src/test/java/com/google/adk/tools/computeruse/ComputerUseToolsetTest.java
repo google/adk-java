@@ -22,17 +22,24 @@ import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.ReadonlyContext;
+import com.google.adk.agents.RunConfig;
+import com.google.adk.agents.RunConfig.ToolExecutionMode;
 import com.google.adk.events.Event;
+import com.google.adk.events.ToolConfirmation;
+import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.models.LlmRequest;
+import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestLlm;
+import com.google.adk.tools.Annotations.Schema;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
@@ -40,6 +47,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Content;
 import com.google.genai.types.Environment;
+import com.google.genai.types.FunctionCall;
+import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.FunctionResponseBlob;
 import com.google.genai.types.GenerateContentConfig;
@@ -49,8 +58,14 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -102,13 +117,21 @@ public final class ComputerUseToolsetTest {
             "type_text_at",
             "scroll_document",
             "scroll_at",
-            "wait_5_seconds",
             "go_back",
             "go_forward",
             "search",
             "navigate",
             "key_combination",
-            "drag_and_drop");
+            "drag_and_drop",
+            "click",
+            "hotkey",
+            "move",
+            "press_key",
+            "scroll",
+            "take_screenshot",
+            "type",
+            "wait",
+            "wait_5_seconds");
   }
 
   @Test
@@ -466,6 +489,461 @@ public final class ComputerUseToolsetTest {
   }
 
   @Test
+  public void runAsync_gemini3Actions_runTheMatchingComputerMethods() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse("c1", "click", ImmutableMap.of("x", 500, "y", 500)),
+            createFunctionCallLlmResponse("c2", "move", ImmutableMap.of("x", 250, "y", 750)),
+            createFunctionCallLlmResponse("c3", "press_key", ImmutableMap.of("key", "Enter")),
+            createFunctionCallLlmResponse(
+                "c4", "hotkey", ImmutableMap.of("keys", ImmutableList.of("Control", "a"))),
+            createFunctionCallLlmResponse(
+                "c5", "scroll", ImmutableMap.of("x", 500, "y", 500, "direction", "up")),
+            createFunctionCallLlmResponse("c6", "take_screenshot", ImmutableMap.of()),
+            createFunctionCallLlmResponse("c7", "wait", ImmutableMap.of("seconds", 2.5)),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+
+    List<Event> unused = runAgent(agent);
+
+    assertThat(mockComputer.lastClick).isEqualTo(new int[] {960, 540});
+    assertThat(mockComputer.lastHover).isEqualTo(new int[] {480, 810});
+    assertThat(mockComputer.keyPresses)
+        .containsExactly(ImmutableList.of("Enter"), ImmutableList.of("Control", "a"))
+        .inOrder();
+    assertThat(mockComputer.lastScrollDirection).isEqualTo("up");
+    assertThat(mockComputer.lastScrollMagnitude).isEqualTo(300);
+    assertThat(mockComputer.currentStateCalls).isEqualTo(1);
+    assertThat(mockComputer.lastWait).isEqualTo(Duration.ofSeconds(3));
+  }
+
+  @Test
+  public void runAsync_gemini3DragAndDrop_mapsAndNormalizesStartAndEnd() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "c1",
+                "drag_and_drop",
+                ImmutableMap.of("start_x", 100, "start_y", 200, "end_x", 500, "end_y", 1000)),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+
+    List<Event> unused = runAgent(agent);
+
+    assertThat(mockComputer.lastDrag).isEqualTo(new int[] {192, 216, 960, 1079});
+  }
+
+  @Test
+  public void runAsync_dragAndDropWithLegacyAndStartCoordinates_keepsLegacyCoordinates() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "c1",
+                "drag_and_drop",
+                ImmutableMap.of(
+                    "x",
+                    100,
+                    "y",
+                    200,
+                    "destination_x",
+                    500,
+                    "destination_y",
+                    1000,
+                    "start_x",
+                    900)),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+
+    List<Event> unused = runAgent(agent);
+
+    assertThat(mockComputer.lastDrag).isEqualTo(new int[] {192, 216, 960, 1079});
+  }
+
+  @Test
+  public void runAsync_gemini3Type_typesEachCharacterAndPressesEnter() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "c1", "type", ImmutableMap.of("text", "hi", "press_enter", true)),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+
+    List<Event> unused = runAgent(agent);
+
+    assertThat(mockComputer.keyPresses)
+        .containsExactly(ImmutableList.of("h"), ImmutableList.of("i"), ImmutableList.of("Enter"))
+        .inOrder();
+  }
+
+  @Test
+  public void processLlmRequest_gemini3Model_excludesUnimplementedActions() {
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-3.8-flash");
+
+    toolset.processLlmRequest(builder, toolContext).blockingAwait();
+
+    assertThat(
+            builder
+                .build()
+                .config()
+                .get()
+                .tools()
+                .get()
+                .get(0)
+                .computerUse()
+                .get()
+                .excludedPredefinedFunctions()
+                .get())
+        .containsExactly(
+            "double_click",
+            "triple_click",
+            "middle_click",
+            "right_click",
+            "mouse_down",
+            "mouse_up",
+            "key_down",
+            "key_up");
+  }
+
+  @Test
+  public void processLlmRequest_gemini2Model_excludesNothing() {
+    LlmRequest.Builder builder =
+        LlmRequest.builder().model("gemini-2.5-computer-use-preview-10-2025");
+
+    toolset.processLlmRequest(builder, toolContext).blockingAwait();
+
+    assertThat(
+            builder
+                .build()
+                .config()
+                .get()
+                .tools()
+                .get()
+                .get(0)
+                .computerUse()
+                .get()
+                .excludedPredefinedFunctions())
+        .isEmpty();
+  }
+
+  @Test
+  public void runAsync_safetyDecisionRequiresConfirmation_runsActionOnlyAfterApproval() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse("c1", "click", requireConfirmationArgs()),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    List<Event> before = runTurn(runner, session, Content.fromParts(Part.fromText("click")));
+
+    assertThat(mockComputer.lastClick).isNull();
+    assertThat(testLlm.getRequests()).hasSize(1);
+    FunctionCall confirmationCall = confirmationCall(before);
+    assertThat(requestedHint(before)).isEqualTo("Clicking accepts the terms.");
+
+    List<Event> unused = runTurn(runner, session, confirmationResponse(confirmationCall, true));
+
+    assertThat(mockComputer.lastClick).isEqualTo(new int[] {960, 540});
+    FunctionResponse response = lastFunctionResponse(testLlm);
+    assertThat(response.response().get()).containsEntry("safety_acknowledgement", "true");
+  }
+
+  @Test
+  public void runAsync_flaggedActionWithOtherActions_runsOnlyTheOthersBeforeApproval() {
+    TestLlm testLlm =
+        createTestLlm(
+            LlmResponse.builder()
+                .content(
+                    Content.builder()
+                        .role("model")
+                        .parts(
+                            Part.builder()
+                                .functionCall(
+                                    FunctionCall.builder()
+                                        .id("c1")
+                                        .name("click")
+                                        .args(requireConfirmationArgs())
+                                        .build())
+                                .build(),
+                            Part.builder()
+                                .functionCall(
+                                    FunctionCall.builder()
+                                        .id("c2")
+                                        .name("press_key")
+                                        .args(ImmutableMap.of("key", "Enter"))
+                                        .build())
+                                .build())
+                        .build())
+                .build(),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    List<Event> unused = runTurn(runner, session, Content.fromParts(Part.fromText("click")));
+
+    // As in Python, only the flagged action waits for the user.
+    assertThat(mockComputer.lastClick).isNull();
+    assertThat(mockComputer.keyPresses).containsExactly(ImmutableList.of("Enter"));
+  }
+
+  @Test
+  public void runAsync_severalActionsInOneResponse_runOneAtATimeInOrder() {
+    SlowComputer slowComputer = new SlowComputer();
+    TestLlm testLlm =
+        createTestLlm(
+            LlmResponse.builder()
+                .content(
+                    Content.builder()
+                        .role("model")
+                        .parts(
+                            functionCallPart("c1", "click", ImmutableMap.of("x", 100, "y", 100)),
+                            functionCallPart("c2", "move", ImmutableMap.of("x", 200, "y", 200)),
+                            functionCallPart("c3", "click", ImmutableMap.of("x", 300, "y", 300)))
+                        .build())
+                .build(),
+            createTextLlmResponse("done"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(testLlm)
+            .tools(new ComputerUseToolset(slowComputer))
+            .build();
+
+    List<Event> unused = runAgent(agent);
+
+    assertThat(slowComputer.maxConcurrentActions.get()).isEqualTo(1);
+    assertThat(slowComputer.actions)
+        .containsExactly("click 192", "hover 384", "click 576")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_parallelSubscribe_runsActionsInModelOrder() {
+    ExecutorService executor = Executors.newFixedThreadPool(4);
+    try {
+      for (int attempt = 0; attempt < 20; attempt++) {
+        SlowComputer slowComputer = new SlowComputer();
+        TestLlm testLlm =
+            createTestLlm(
+                LlmResponse.builder()
+                    .content(
+                        Content.builder()
+                            .role("model")
+                            .parts(
+                                functionCallPart(
+                                    "c1", "click", ImmutableMap.of("x", 100, "y", 100)),
+                                functionCallPart("c2", "move", ImmutableMap.of("x", 200, "y", 200)),
+                                functionCallPart(
+                                    "c3", "click", ImmutableMap.of("x", 300, "y", 300)),
+                                functionCallPart("c4", "move", ImmutableMap.of("x", 400, "y", 400)))
+                            .build())
+                    .build(),
+                createTextLlmResponse("done"));
+        LlmAgent agent =
+            LlmAgent.builder()
+                .name("agent")
+                .model(testLlm)
+                .executor(executor)
+                .tools(new ComputerUseToolset(slowComputer))
+                .build();
+        InMemoryRunner runner = new InMemoryRunner(agent);
+        Session session =
+            runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+        List<Event> unused =
+            runner
+                .runAsync(
+                    session.userId(),
+                    session.id(),
+                    Content.fromParts(Part.fromText("go")),
+                    RunConfig.builder()
+                        .toolExecutionMode(ToolExecutionMode.PARALLEL_SUBSCRIBE)
+                        .build())
+                .toList()
+                .blockingGet();
+
+        assertThat(slowComputer.maxConcurrentActions.get()).isEqualTo(1);
+        assertThat(slowComputer.actions)
+            .containsExactly("click 192", "hover 384", "click 576", "hover 768")
+            .inOrder();
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void runAsync_parallelSubscribeSiblingToolFails_laterActionsDoNotStart() {
+    ExecutorService executor = Executors.newFixedThreadPool(4);
+    try {
+      SlowComputer slowComputer = new SlowComputer();
+      BaseTool failingTool =
+          new BaseTool("fail", "Always fails.") {
+            @Override
+            public Optional<FunctionDeclaration> declaration() {
+              return Optional.of(FunctionDeclaration.builder().name("fail").build());
+            }
+
+            @Override
+            public Single<Map<String, Object>> runAsync(
+                Map<String, Object> args, ToolContext toolContext) {
+              return Single.error(new IllegalStateException("boom"));
+            }
+          };
+      TestLlm testLlm =
+          createTestLlm(
+              LlmResponse.builder()
+                  .content(
+                      Content.builder()
+                          .role("model")
+                          .parts(
+                              functionCallPart("c1", "click", ImmutableMap.of("x", 100, "y", 100)),
+                              functionCallPart("c2", "fail", ImmutableMap.of()),
+                              functionCallPart("c3", "move", ImmutableMap.of("x", 200, "y", 200)))
+                          .build())
+                  .build());
+      LlmAgent agent =
+          LlmAgent.builder()
+              .name("agent")
+              .model(testLlm)
+              .executor(executor)
+              .tools(new ComputerUseToolset(slowComputer), failingTool)
+              .build();
+      InMemoryRunner runner = new InMemoryRunner(agent);
+      Session session =
+          runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+      assertThrows(
+          RuntimeException.class,
+          () ->
+              runner
+                  .runAsync(
+                      session.userId(),
+                      session.id(),
+                      Content.fromParts(Part.fromText("go")),
+                      RunConfig.builder()
+                          .toolExecutionMode(ToolExecutionMode.PARALLEL_SUBSCRIBE)
+                          .build())
+                  .blockingSubscribe());
+      // Let any wrongly released action reach the computer before checking.
+      Thread.sleep(200);
+
+      assertThat(slowComputer.actions).doesNotContain("hover 384");
+    } catch (InterruptedException e) {
+      throw new AssertionError(e);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void runAsync_safetyDecisionRejected_doesNotRunAction() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse("c1", "click", requireConfirmationArgs()),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    List<Event> before = runTurn(runner, session, Content.fromParts(Part.fromText("click")));
+    List<Event> unused =
+        runTurn(runner, session, confirmationResponse(confirmationCall(before), false));
+
+    assertThat(mockComputer.lastClick).isNull();
+    assertThat(lastFunctionResponse(testLlm).response().get())
+        .containsEntry("error", "This tool call is rejected.");
+  }
+
+  @Test
+  public void runAsync_gemini3ActionsWithoutOptionalArgs_useDefaults() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse("c1", "scroll", ImmutableMap.of("x", 500, "y", 500)),
+            createFunctionCallLlmResponse("c2", "wait", ImmutableMap.of()),
+            createFunctionCallLlmResponse("c3", "type", ImmutableMap.of("text", "a")),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+
+    List<Event> unused = runAgent(agent);
+
+    assertThat(mockComputer.lastScrollDirection).isEqualTo("down");
+    assertThat(mockComputer.lastScrollMagnitude).isEqualTo(300);
+    assertThat(mockComputer.lastWait).isEqualTo(Duration.ofSeconds(1));
+    assertThat(mockComputer.keyPresses).containsExactly(ImmutableList.of("a"));
+  }
+
+  @Test
+  public void runAsync_waitWithNegativeSeconds_waitsZero() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse("c1", "wait", ImmutableMap.of("seconds", -2)),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+
+    List<Event> unused = runAgent(agent);
+
+    assertThat(mockComputer.lastWait).isEqualTo(Duration.ZERO);
+  }
+
+  @Test
+  public void typeText_emptyText_returnsCurrentState() {
+    ComputerState unused = mockComputer.typeText("", false).blockingGet();
+
+    assertThat(mockComputer.keyPresses).isEmpty();
+    assertThat(mockComputer.currentStateCalls).isEqualTo(1);
+  }
+
+  @Test
+  public void runAsync_safetyDecisionWithoutExplanation_usesDefaultHint() {
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "c1",
+                "click",
+                ImmutableMap.of(
+                    "x",
+                    500,
+                    "y",
+                    500,
+                    "safety_decision",
+                    ImmutableMap.of("decision", "require_confirmation"))),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(toolset).build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    List<Event> events = runTurn(runner, session, Content.fromParts(Part.fromText("click")));
+
+    assertThat(requestedHint(events))
+        .isEqualTo("This computer use action requires safety confirmation.");
+  }
+
+  @Test
+  public void runAsync_customToolDeclaringStartX_keepsNormalizedStartCoordinates()
+      throws Exception {
+    CustomDrag customDrag = new CustomDrag();
+    ComputerUseTool tool =
+        new ComputerUseTool(
+            customDrag,
+            CustomDrag.class.getMethod("dragAndDrop", int.class, int.class),
+            new int[] {1920, 1080},
+            new int[] {1000, 1000});
+    TestLlm testLlm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "c1", "drag_and_drop", ImmutableMap.of("start_x", 500, "start_y", 500)),
+            createTextLlmResponse("done"));
+    LlmAgent agent = LlmAgent.builder().name("agent").model(testLlm).tools(tool).build();
+
+    List<Event> unused = runAgent(agent);
+
+    assertThat(customDrag.lastStart).isEqualTo(new int[] {960, 540});
+  }
+
+  @Test
   public void testProcessLlmRequest_withComputerError() {
     mockComputer.nextError = new RuntimeException("Computer failure");
     LlmRequest.Builder builder =
@@ -492,6 +970,51 @@ public final class ComputerUseToolsetTest {
         .collect(toImmutableList());
   }
 
+  private static ImmutableMap<String, Object> requireConfirmationArgs() {
+    return ImmutableMap.of(
+        "x",
+        500,
+        "y",
+        500,
+        "safety_decision",
+        ImmutableMap.of(
+            "decision", "require_confirmation", "explanation", "Clicking accepts the terms."));
+  }
+
+  private static List<Event> runTurn(InMemoryRunner runner, Session session, Content message) {
+    return runner.runAsync(session.userId(), session.id(), message).toList().blockingGet();
+  }
+
+  private static FunctionCall confirmationCall(List<Event> events) {
+    return events.stream()
+        .flatMap(e -> Functions.getAskUserConfirmationFunctionCalls(e).stream())
+        .collect(onlyElement());
+  }
+
+  private static Part functionCallPart(String id, String name, ImmutableMap<String, Object> args) {
+    return Part.builder()
+        .functionCall(FunctionCall.builder().id(id).name(name).args(args).build())
+        .build();
+  }
+
+  private static String requestedHint(List<Event> events) {
+    return events.stream()
+        .flatMap(e -> e.actions().requestedToolConfirmations().values().stream())
+        .map(ToolConfirmation::hint)
+        .collect(onlyElement());
+  }
+
+  private static Content confirmationResponse(FunctionCall confirmationCall, boolean confirmed) {
+    return Content.fromParts(
+        Part.builder()
+            .functionResponse(
+                FunctionResponse.builder()
+                    .id(confirmationCall.id().get())
+                    .name(confirmationCall.name().get())
+                    .response(ImmutableMap.of("confirmed", confirmed)))
+            .build());
+  }
+
   private static FunctionResponse lastFunctionResponse(TestLlm testLlm) {
     return testLlm.getLastRequest().contents().stream()
         .flatMap(c -> c.parts().orElse(ImmutableList.of()).stream())
@@ -515,6 +1038,18 @@ public final class ComputerUseToolsetTest {
     }
   }
 
+  /** A custom drag action that takes the Gemini 3.x start coordinates. */
+  public static final class CustomDrag {
+    int[] lastStart;
+
+    @Schema(name = "drag_and_drop")
+    public Single<ComputerState> dragAndDrop(
+        @Schema(name = "start_x") int startX, @Schema(name = "start_y") int startY) {
+      lastStart = new int[] {startX, startY};
+      return Single.just(ComputerState.create(SCREENSHOT, "https://example.com"));
+    }
+  }
+
   /** A custom action outside {@link BaseComputer}. */
   public static final class CustomAction {
     public Single<ComputerState> refresh() {
@@ -522,11 +1057,44 @@ public final class ComputerUseToolsetTest {
     }
   }
 
+  /** A computer whose actions finish asynchronously, recording any overlap between them. */
+  private static final class SlowComputer extends MockComputer {
+    final List<String> actions = Collections.synchronizedList(new ArrayList<>());
+    final AtomicInteger runningActions = new AtomicInteger();
+    final AtomicInteger maxConcurrentActions = new AtomicInteger();
+
+    private Single<ComputerState> slowAction(String action) {
+      return Single.defer(() -> {
+        maxConcurrentActions.accumulateAndGet(runningActions.incrementAndGet(), Math::max);
+        actions.add(action);
+        return Single.timer(50, MILLISECONDS)
+            .map(unused -> ComputerState.create(SCREENSHOT, "https://example.com"))
+            // Counted as finished before the result reaches the next action.
+            .doOnEvent((state, error) -> runningActions.decrementAndGet());
+      });
+    }
+
+    @Override
+    public Single<ComputerState> clickAt(int x, int y) {
+      return slowAction("click " + x);
+    }
+
+    @Override
+    public Single<ComputerState> hoverAt(int x, int y) {
+      return slowAction("hover " + x);
+    }
+  }
+
   private static class MockComputer implements BaseComputer {
     int initializeCallCount = 0;
     int[] lastClick;
+    int[] lastHover;
+    int[] lastDrag;
     List<String> lastKeys;
+    final List<List<String>> keyPresses = new ArrayList<>();
+    int currentStateCalls;
     Integer lastScrollMagnitude;
+    String lastScrollDirection;
     Duration lastWait;
     Throwable nextError = null;
 
@@ -568,6 +1136,7 @@ public final class ComputerUseToolsetTest {
 
     @Override
     public Single<ComputerState> hoverAt(int x, int y) {
+      lastHover = new int[] {x, y};
       return Single.just(ComputerState.builder().screenshot(new byte[0]).build());
     }
 
@@ -584,6 +1153,7 @@ public final class ComputerUseToolsetTest {
 
     @Override
     public Single<ComputerState> scrollAt(int x, int y, String direction, int magnitude) {
+      lastScrollDirection = direction;
       lastScrollMagnitude = magnitude;
       return Single.just(ComputerState.builder().screenshot(new byte[0]).build());
     }
@@ -617,16 +1187,19 @@ public final class ComputerUseToolsetTest {
     @Override
     public Single<ComputerState> keyCombination(List<String> keys) {
       lastKeys = keys;
+      keyPresses.add(keys);
       return Single.just(ComputerState.builder().screenshot(new byte[0]).build());
     }
 
     @Override
     public Single<ComputerState> dragAndDrop(int x, int y, int destinationX, int destinationY) {
+      lastDrag = new int[] {x, y, destinationX, destinationY};
       return Single.just(ComputerState.builder().screenshot(new byte[0]).build());
     }
 
     @Override
     public Single<ComputerState> currentState() {
+      currentStateCalls++;
       return Single.just(ComputerState.builder().screenshot(new byte[0]).build());
     }
 

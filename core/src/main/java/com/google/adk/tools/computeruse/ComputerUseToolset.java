@@ -18,10 +18,10 @@ package com.google.adk.tools.computeruse;
 
 import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.models.LlmRequest;
-import com.google.adk.tools.Annotations.Schema;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
 import com.google.adk.tools.ToolContext;
+import com.google.adk.utils.ModelNameUtils;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.ComputerUse;
@@ -32,7 +32,6 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
 import java.lang.reflect.Method;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import org.slf4j.Logger;
@@ -54,6 +53,7 @@ public class ComputerUseToolset implements BaseToolset {
           "close",
           "initialize",
           "currentState",
+          "typeText",
           "getClass",
           "equals",
           "hashCode",
@@ -61,6 +61,18 @@ public class ComputerUseToolset implements BaseToolset {
           "wait",
           "notify",
           "notifyAll");
+
+  /** Gemini 3.x actions with no {@link BaseComputer} counterpart, hidden from those models. */
+  private static final ImmutableList<String> UNIMPLEMENTED_MODERN_ACTIONS =
+      ImmutableList.of(
+          "double_click",
+          "triple_click",
+          "middle_click",
+          "right_click",
+          "mouse_down",
+          "mouse_up",
+          "key_down",
+          "key_up");
 
   private final BaseComputer computer;
   private final int[] virtualScreenSize;
@@ -105,20 +117,15 @@ public class ComputerUseToolset implements BaseToolset {
               if (!EXCLUDED_METHODS.contains(method.getName())) {
                 tools.add(
                     new ComputerUseTool(
-                        computer,
-                        method,
-                        actualScreenSize,
-                        virtualScreenSize,
-                        /* predefined= */ true));
+                        computer, method, actualScreenSize, virtualScreenSize, computer));
               }
             }
-            tools.add(
-                new ComputerUseTool(
-                    new FixedWait(computer),
-                    FixedWait.METHOD,
-                    actualScreenSize,
-                    virtualScreenSize,
-                    /* predefined= */ true));
+            ComputerActions actions = new ComputerActions(computer);
+            for (Method method : ComputerActions.METHODS) {
+              tools.add(
+                  new ComputerUseTool(
+                      actions, method, actualScreenSize, virtualScreenSize, computer));
+            }
           }
           return Flowable.fromIterable(tools);
         });
@@ -178,41 +185,15 @@ public class ComputerUseToolset implements BaseToolset {
 
     // Configure the computer
     Environment.Known knownEnv = getEnvironment(computerEnvironment);
-    Tool computerUseTool =
-        Tool.builder().computerUse(ComputerUse.builder().environment(knownEnv).build()).build();
+    ComputerUse.Builder computerUse = ComputerUse.builder().environment(knownEnv);
+    if (ModelNameUtils.isGemini3OrAbove(llmRequestBuilder.build().model().orElse(null))) {
+      computerUse.excludedPredefinedFunctions(UNIMPLEMENTED_MODERN_ACTIONS);
+    }
+    Tool computerUseTool = Tool.builder().computerUse(computerUse.build()).build();
     // Add the computer use tool to the list of tools in the config
     List<Tool> currentTools = new ArrayList<>(config.tools().orElse(ImmutableList.of()));
     currentTools.add(computerUseTool);
     llmRequestBuilder.config(config.toBuilder().tools(ImmutableList.copyOf(currentTools)).build());
     logger.debug("Added computer use tool with environment: {}", knownEnv);
-  }
-
-  /**
-   * Backs the predefined {@code wait_5_seconds} action with {@link BaseComputer#wait(Duration)}.
-   */
-  private static final class FixedWait {
-    private static final Method METHOD = waitMethod();
-
-    private final BaseComputer computer;
-
-    private FixedWait(BaseComputer computer) {
-      this.computer = computer;
-    }
-
-    @Schema(name = "wait_5_seconds")
-    public Single<ComputerState> waitFiveSeconds() {
-      return computer.wait(Duration.ofSeconds(5));
-    }
-
-    private static Method waitMethod() {
-      try {
-        Method method = FixedWait.class.getMethod("waitFiveSeconds");
-        // FunctionTool invokes it from another package, and this class is not public.
-        method.setAccessible(true);
-        return method;
-      } catch (NoSuchMethodException e) {
-        throw new LinkageError("FixedWait.waitFiveSeconds is missing", e);
-      }
-    }
   }
 }

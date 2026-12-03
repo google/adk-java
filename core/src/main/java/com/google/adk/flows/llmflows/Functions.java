@@ -52,6 +52,7 @@ import com.google.genai.types.FunctionResponsePart;
 import com.google.genai.types.Part;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Observable;
@@ -60,6 +61,7 @@ import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.SerialDisposable;
 import io.reactivex.rxjava3.functions.Function;
 import io.reactivex.rxjava3.schedulers.Schedulers;
+import io.reactivex.rxjava3.subjects.CompletableSubject;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
@@ -72,6 +74,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -192,6 +195,7 @@ public final class Functions {
         buildToolExecutionObservable(
             invocationContext,
             validFunctionCalls,
+            tools,
             call ->
                 functionCallMapper
                     .apply(call)
@@ -263,7 +267,8 @@ public final class Functions {
         getFunctionCallMapper(invocationContext, tools, toolConfirmations, true, parentContext);
 
     Observable<Event> responseEventsObservable =
-        buildToolExecutionObservable(invocationContext, validFunctionCalls, functionCallMapper);
+        buildToolExecutionObservable(
+            invocationContext, validFunctionCalls, tools, functionCallMapper);
 
     return responseEventsObservable
         .toList()
@@ -289,14 +294,16 @@ public final class Functions {
    *       tools that block the subscribing thread still execute sequentially. This matches the
    *       historical behavior of the default mode.
    *   <li>{@link ToolExecutionMode#PARALLEL_SUBSCRIBE} uses {@code concatMapEager} and additionally
-   *       subscribes each tool on a worker scheduler, so blocking tools also run concurrently.
-   *       {@code concatMapEager} preserves input order required by {@link
+   *       subscribes each tool on a worker scheduler, so blocking tools also run concurrently. Each
+   *       computer use action still starts after the previous one finishes, in model order. {@code
+   *       concatMapEager} preserves input order required by {@link
    *       #mergeParallelFunctionResponseEvents}.
    * </ul>
    */
   private static Observable<Event> buildToolExecutionObservable(
       InvocationContext invocationContext,
       List<FunctionCall> validFunctionCalls,
+      Map<String, BaseTool> tools,
       Function<FunctionCall, Maybe<Event>> functionCallMapper) {
     ToolExecutionMode mode = invocationContext.runConfig().toolExecutionMode();
     boolean sequential = mode == ToolExecutionMode.SEQUENTIAL || validFunctionCalls.size() <= 1;
@@ -305,9 +312,25 @@ public final class Functions {
     }
     if (mode == ToolExecutionMode.PARALLEL_SUBSCRIBE) {
       Scheduler scheduler = resolveWorkerScheduler(invocationContext);
-      return Observable.fromIterable(validFunctionCalls)
-          .concatMapEager(
-              call -> functionCallMapper.apply(call).toObservable().subscribeOn(scheduler));
+      return Observable.defer(() -> {
+        // Computer use actions would otherwise start in whatever order the workers pick them
+        // up, so each one waits for the previous one to finish, keeping the model's order.
+        AtomicReference<Completable> previousComputerAction =
+            new AtomicReference<>(Completable.complete());
+        return Observable.fromIterable(validFunctionCalls)
+            .concatMapEager(call -> {
+              Observable<Event> onWorker =
+                  functionCallMapper.apply(call).toObservable().subscribeOn(scheduler);
+              if (!(tools.get(call.name().get()) instanceof ComputerUseTool)) {
+                return onWorker;
+              }
+              CompletableSubject done = CompletableSubject.create();
+              Completable previous = previousComputerAction.getAndSet(done);
+              // Only a finished action releases the next one; an error or a disposal ends the
+              // whole batch, so the actions after it never start.
+              return previous.andThen(onWorker).doOnComplete(done::onComplete);
+            });
+      });
     }
     // PARALLEL (and NONE, which defaults to PARALLEL): eager subscribe on the caller thread,
     // without offloading to a worker. Async tools run concurrently; blocking tools still block.

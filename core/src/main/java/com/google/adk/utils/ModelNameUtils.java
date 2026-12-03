@@ -46,6 +46,11 @@ public final class ModelNameUtils {
     return isGeminiVersionOrAbove(modelString, 2, 0);
   }
 
+  /** Returns whether the model is a Gemini 3.0 or later model. */
+  public static boolean isGemini3OrAbove(@Nullable String modelString) {
+    return isGeminiVersionOrAbove(modelString, 3, 0);
+  }
+
   private static boolean isGeminiVersionOrAbove(
       @Nullable String modelString, int minMajor, int minMinor) {
     if (modelString == null) {

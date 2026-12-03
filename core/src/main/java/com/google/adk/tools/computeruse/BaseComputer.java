@@ -17,9 +17,12 @@
 package com.google.adk.tools.computeruse;
 
 import com.google.adk.tools.Annotations.Schema;
+import com.google.common.collect.ImmutableList;
 import io.reactivex.rxjava3.core.Completable;
+import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -97,6 +100,24 @@ public interface BaseComputer {
 
   /** Returns current state. */
   Single<ComputerState> currentState();
+
+  /**
+   * Types text into the currently focused element, pressing Enter afterwards if {@code pressEnter}.
+   *
+   * <p>The default presses each character with {@link #keyCombination}, taking one round trip per
+   * character. Override it to use the environment's bulk text input.
+   */
+  default Single<ComputerState> typeText(String text, boolean pressEnter) {
+    List<String> keys = new ArrayList<>();
+    text.codePoints().forEach(codePoint -> keys.add(new String(Character.toChars(codePoint))));
+    if (pressEnter) {
+      keys.add("Enter");
+    }
+    return Flowable.fromIterable(keys)
+        .concatMapSingle(key -> keyCombination(ImmutableList.of(key)))
+        .lastElement()
+        .switchIfEmpty(Single.defer(this::currentState));
+  }
 
   /** Initialize the computer. */
   Completable initialize();
