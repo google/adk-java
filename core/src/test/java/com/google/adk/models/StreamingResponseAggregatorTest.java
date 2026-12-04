@@ -17,6 +17,7 @@ package com.google.adk.models;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -1081,6 +1082,16 @@ public final class StreamingResponseAggregatorTest {
   }
 
   @Test
+  public void processResponse_null_throwsAndKeepsTheEarlierChunks() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    process(aggregator, chunk(Part.fromText("Hello")));
+
+    assertThrows(NullPointerException.class, () -> aggregator.processResponse(null));
+
+    assertThat(aggregator.aggregate().get().content().get().text()).isEqualTo("Hello");
+  }
+
+  @Test
   public void aggregate_noContentAndNoFinishReason_returnsFinalWithoutContent() {
     StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
     GenerateContentResponseUsageMetadata usage = usage(5);
@@ -1259,6 +1270,56 @@ public final class StreamingResponseAggregatorTest {
     LlmResponse aggregated = aggregator.aggregate().get();
 
     assertThat(aggregated.groundingMetadata()).hasValue(grounding);
+  }
+
+  @Test
+  public void aggregate_errorChunkWithMessageThenTrailingChunk_keepsTheMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    process(
+        aggregator,
+        chunk(Part.fromText("Cut sho")).toBuilder()
+            .finishReason(MAX_TOKENS)
+            .errorCode(MAX_TOKENS)
+            .errorMessage("Maximum tokens reached")
+            .build(),
+        trailingUsageChunk(usage(7)));
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorCode()).hasValue(MAX_TOKENS);
+    assertThat(aggregated.errorMessage()).hasValue("Maximum tokens reached");
+  }
+
+  @Test
+  public void aggregate_laterErrorChunkWithoutMessage_dropsTheEarlierMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    process(
+        aggregator,
+        chunk(Part.fromText("Cut")).toBuilder()
+            .finishReason(MAX_TOKENS)
+            .errorMessage("Maximum tokens reached")
+            .build(),
+        chunk(Part.fromText(" off")).toBuilder().finishReason(MAX_TOKENS).build());
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorCode()).hasValue(MAX_TOKENS);
+    assertThat(aggregated.errorMessage()).isEmpty();
+  }
+
+  @Test
+  public void aggregate_stopChunkWithMessage_hasNoErrorMessage() {
+    StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
+    process(
+        aggregator,
+        chunk(Part.fromText("Done.")).toBuilder()
+            .finishReason(STOP)
+            .errorMessage("Model finished.")
+            .build());
+
+    LlmResponse aggregated = aggregator.aggregate().get();
+
+    assertThat(aggregated.errorMessage()).isEmpty();
   }
 
   @Test

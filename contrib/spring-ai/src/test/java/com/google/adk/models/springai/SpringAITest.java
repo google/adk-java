@@ -21,8 +21,15 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.RunConfig;
+import com.google.adk.events.Event;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.models.springai.integrations.tools.WeatherTool;
+import com.google.adk.runner.InMemoryRunner;
+import com.google.adk.sessions.Session;
+import com.google.adk.tools.FunctionTool;
 import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
@@ -317,9 +324,24 @@ class SpringAITest {
         .extracting(response -> response.content().get().text())
         .containsExactly("Hello there.", " How are", " you?");
     LlmResponse aggregated = responses.get(3);
-    assertThat(aggregated.partial().orElse(false)).isFalse();
+    assertThat(aggregated.partial()).hasValue(false);
     assertThat(aggregated.turnComplete()).hasValue(true);
     assertThat(aggregated.content().get().text()).isEqualTo("Hello there. How are you?");
+  }
+
+  @Test
+  void generateContent_streaming_aggregatedPartsAreMutable() {
+    when(mockStreamingChatModel.stream(any(Prompt.class)))
+        .thenReturn(Flux.just(createStreamingChatResponse("Hello")));
+    SpringAI springAI = new SpringAI(mockStreamingChatModel);
+
+    TestSubscriber<LlmResponse> testObserver = springAI.generateContent(testRequest, true).test();
+
+    testObserver.awaitDone(5, TimeUnit.SECONDS);
+    List<Part> parts =
+        testObserver.values().get(testObserver.values().size() - 1).content().get().parts().get();
+    parts.add(Part.fromText(" there"));
+    assertThat(parts).hasSize(2);
   }
 
   @Test
@@ -359,7 +381,10 @@ class SpringAITest {
     testObserver.awaitDone(5, TimeUnit.SECONDS);
     List<LlmResponse> responses = testObserver.values();
     assertThat(responses.subList(0, responses.size() - 1))
-        .allSatisfy(response -> assertThat(response.errorCode()).isEmpty());
+        .allSatisfy(response -> {
+          assertThat(response.errorCode()).isEmpty();
+          assertThat(response.errorMessage()).isEmpty();
+        });
     LlmResponse aggregated = responses.get(responses.size() - 1);
     assertThat(aggregated.partial().orElse(false)).isFalse();
     assertThat(aggregated.finishReason().map(FinishReason::knownEnum))
@@ -407,9 +432,9 @@ class SpringAITest {
     List<Part> parts =
         testObserver.values().get(testObserver.values().size() - 1).content().get().parts().get();
     assertThat(parts)
-        .extracting(part -> part.text().get())
-        .containsExactly("Let me think.", "Hello there.");
-    assertThat(parts).extracting(part -> part.thought().orElse(false)).containsExactly(true, false);
+        .containsExactly(
+            Part.builder().text("Let me think.").thought(true).build(),
+            Part.fromText("Hello there."));
   }
 
   @Test
@@ -568,6 +593,140 @@ class SpringAITest {
     springAI.generateContent(testRequest, true).test().cancel();
 
     assertThat(cancelled).isTrue();
+  }
+
+  @Test
+  void generateContent_streamingCallRepeatingAProviderId_aggregatedKeepsTheFirst() {
+    when(mockStreamingChatModel.stream(any(Prompt.class)))
+        .thenReturn(
+            Flux.just(
+                createToolCallChatResponse("call_1", "get_weather"),
+                createToolCallChatResponse("call_1", "get_time")));
+    SpringAI springAI = new SpringAI(mockStreamingChatModel);
+
+    TestSubscriber<LlmResponse> testObserver = springAI.generateContent(testRequest, true).test();
+
+    testObserver.awaitDone(5, TimeUnit.SECONDS);
+    LlmResponse aggregated = testObserver.values().get(testObserver.values().size() - 1);
+    assertThat(onlyFunctionCall(aggregated).name()).hasValue("get_weather");
+  }
+
+  @Test
+  void generateContent_streamingCallWithEmptyName_aggregatedLeavesItOut() {
+    when(mockStreamingChatModel.stream(any(Prompt.class)))
+        .thenReturn(
+            Flux.just(
+                createStreamingChatResponse("Checking."),
+                createToolCallChatResponse("call_1", "")));
+    SpringAI springAI = new SpringAI(mockStreamingChatModel);
+
+    TestSubscriber<LlmResponse> testObserver = springAI.generateContent(testRequest, true).test();
+
+    testObserver.awaitDone(5, TimeUnit.SECONDS);
+    LlmResponse aggregated = testObserver.values().get(testObserver.values().size() - 1);
+    assertThat(aggregated.content().get().parts().get())
+        .containsExactly(Part.fromText("Checking."));
+  }
+
+  @Test
+  void generateContent_streamingUsageOnlyLastChunk_aggregatedIsTurnComplete() {
+    ChatResponse usageOnly =
+        new ChatResponse(
+            List.of(), ChatResponseMetadata.builder().usage(new DefaultUsage(3, 1, 4)).build());
+    when(mockStreamingChatModel.stream(any(Prompt.class)))
+        .thenReturn(Flux.just(createStreamingChatResponse("Hi"), usageOnly));
+    SpringAI springAI = new SpringAI(mockStreamingChatModel);
+
+    TestSubscriber<LlmResponse> testObserver = springAI.generateContent(testRequest, true).test();
+
+    testObserver.awaitDone(5, TimeUnit.SECONDS);
+    LlmResponse aggregated = testObserver.values().get(testObserver.values().size() - 1);
+    assertThat(aggregated.turnComplete()).hasValue(true);
+    assertThat(aggregated.usageMetadata().get().totalTokenCount()).hasValue(4);
+  }
+
+  @Test
+  void generateContent_streamingModelVersionOnEarlierChunk_aggregatedKeepsIt() {
+    ChatResponse firstChunk =
+        new ChatResponse(
+            List.of(new Generation(new AssistantMessage("Hi"))),
+            ChatResponseMetadata.builder().model("gemini-test-001").build());
+    when(mockStreamingChatModel.stream(any(Prompt.class)))
+        .thenReturn(Flux.just(firstChunk, createStreamingChatResponse(" there")));
+    SpringAI springAI = new SpringAI(mockStreamingChatModel);
+
+    TestSubscriber<LlmResponse> testObserver = springAI.generateContent(testRequest, true).test();
+
+    testObserver.awaitDone(5, TimeUnit.SECONDS);
+    LlmResponse aggregated = testObserver.values().get(testObserver.values().size() - 1);
+    assertThat(aggregated.modelVersion()).hasValue("gemini-test-001");
+  }
+
+  @Test
+  void runner_sseTurnWithACallRepeatingAProviderId_runsTheToolOnce() {
+    when(mockStreamingChatModel.stream(any(Prompt.class)))
+        .thenReturn(
+            Flux.just(
+                createToolCallChatResponse("call_1", "getWeather"),
+                createToolCallChatResponse("call_1", "getWeather")))
+        .thenReturn(Flux.just(createStreamingChatResponse("Sunny.")));
+    InMemoryRunner runner =
+        new InMemoryRunner(
+            LlmAgent.builder()
+                .name("agent")
+                .model(new SpringAI(mockStreamingChatModel))
+                .tools(FunctionTool.create(WeatherTool.class, "getWeather"))
+                .build(),
+            "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync(
+                "user",
+                session.id(),
+                Content.fromParts(Part.fromText("hello")),
+                RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+            .toList()
+            .blockingGet();
+
+    assertThat(events.stream().flatMap(event -> event.functionResponses().stream()))
+        .extracting(response -> response.id().get())
+        .containsExactly("call_1");
+  }
+
+  @Test
+  void runner_sseTurnCutShort_savesOneEventWithTheFinishMessage() {
+    ChatResponse cutShort =
+        new ChatResponse(
+            List.of(
+                new Generation(
+                    new AssistantMessage(" sho"),
+                    ChatGenerationMetadata.builder().finishReason("MAX_TOKENS").build())));
+    when(mockStreamingChatModel.stream(any(Prompt.class)))
+        .thenReturn(Flux.just(createStreamingChatResponse("Cut"), cutShort));
+    InMemoryRunner runner =
+        new InMemoryRunner(
+            LlmAgent.builder().name("agent").model(new SpringAI(mockStreamingChatModel)).build(),
+            "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync(
+                "user",
+                session.id(),
+                Content.fromParts(Part.fromText("hello")),
+                RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+            .toList()
+            .blockingGet();
+
+    List<Event> finals = events.stream().filter(event -> !event.partial().orElse(false)).toList();
+    assertThat(finals).hasSize(1);
+    assertThat(finals.get(0).errorCode().map(FinishReason::knownEnum))
+        .hasValue(FinishReason.Known.MAX_TOKENS);
+    assertThat(finals.get(0).errorMessage()).hasValue("Maximum tokens reached");
+    assertThat(finals.get(0).content().get().text()).isEqualTo("Cut sho");
   }
 
   private static FunctionCall onlyFunctionCall(LlmResponse response) {
