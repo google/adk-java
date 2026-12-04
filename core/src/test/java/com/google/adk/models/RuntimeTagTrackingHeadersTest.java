@@ -20,12 +20,18 @@ import static com.google.adk.models.LocalModelServer.CHAT_COMPLETION_JSON;
 import static com.google.adk.models.LocalModelServer.GENERATE_CONTENT_JSON;
 import static com.google.adk.models.LocalModelServer.adkTags;
 import static com.google.adk.models.LocalModelServer.headersSentToLocalServer;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assume.assumeNotNull;
 
+import com.google.adk.models.FakeGeminiApi.Kind;
+import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableList;
 import com.google.genai.Client;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.HttpOptions;
+import com.google.genai.types.LiveConnectConfig;
 import com.sun.net.httpserver.Headers;
 import org.junit.Before;
 import org.junit.Test;
@@ -102,6 +108,34 @@ public final class RuntimeTagTrackingHeadersTest {
         TrackingHeaders.ADK_TAG);
   }
 
+  @Test
+  public void connect_callerClient_sendsTheRuntimeTag() {
+    FakeGeminiApi api = new FakeGeminiApi();
+    okhttp3.Headers headers =
+        liveHandshakeHeaders(
+            api, new Gemini("gemini-test", api.client()), LiveConnectConfig.builder().build());
+
+    for (String name : TrackingHeaders.HEADER_NAMES) {
+      assertThat(liveAdkTags(headers, name)).containsExactly(CLOUD_RUN_ADK_TAG);
+    }
+  }
+
+  @Test
+  public void connect_connectionBaseUrlOutsideGoogleApis_sendsNoRuntimeTag() {
+    FakeGeminiApi api = new FakeGeminiApi();
+    okhttp3.Headers headers =
+        liveHandshakeHeaders(
+            api,
+            new Gemini("gemini-test", api.client()),
+            LiveConnectConfig.builder()
+                .httpOptions(HttpOptions.builder().baseUrl("https://proxy.example.com").build())
+                .build());
+
+    for (String name : TrackingHeaders.HEADER_NAMES) {
+      assertThat(liveAdkTags(headers, name)).containsExactly(TrackingHeaders.ADK_TAG);
+    }
+  }
+
   private static BaseLlm apigee(String modelName, String proxyUrl) {
     return ApigeeLlm.builder().modelName(modelName).proxyUrl(proxyUrl).build();
   }
@@ -111,5 +145,26 @@ public final class RuntimeTagTrackingHeadersTest {
     for (String name : TrackingHeaders.HEADER_NAMES) {
       assertThat(adkTags(headers, name)).containsExactly(adkTag);
     }
+  }
+
+  /**
+   * Connects {@code gemini} to {@code api} with {@code config} and returns the handshake headers.
+   */
+  private static okhttp3.Headers liveHandshakeHeaders(
+      FakeGeminiApi api, Gemini gemini, LiveConnectConfig config) {
+    BaseLlmConnection connection =
+        gemini.connect(LlmRequest.builder().liveConnectConfig(config).build());
+    connection.receive().test().awaitDone(5, SECONDS).assertError(Throwable.class);
+    connection.close();
+    ImmutableList<okhttp3.Headers> headers = api.headers(Kind.LIVE_CONNECT);
+    assertThat(headers).hasSize(1);
+    return headers.get(0);
+  }
+
+  private static ImmutableList<String> liveAdkTags(okhttp3.Headers headers, String name) {
+    return Splitter.on(' ')
+        .splitToStream(headers.get(name))
+        .filter(tag -> tag.startsWith("google-adk/"))
+        .collect(toImmutableList());
   }
 }
