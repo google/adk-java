@@ -18,12 +18,12 @@ package com.google.adk.a2a.executor;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.adk.a2a.converters.A2APartConverter;
-import com.google.adk.a2a.converters.FileUriPolicy;
 import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.a2a.executor.Callbacks.AfterEventCallback;
 import com.google.adk.a2a.executor.Callbacks.AfterExecuteCallback;
 import com.google.adk.a2a.executor.Callbacks.BeforeExecuteCallback;
 import com.google.adk.agents.RunConfig;
+import com.google.adk.models.FileUriPolicy;
 import com.google.auto.value.AutoValue;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import org.jspecify.annotations.Nullable;

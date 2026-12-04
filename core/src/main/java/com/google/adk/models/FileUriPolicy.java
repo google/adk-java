@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package com.google.adk.a2a.converters;
+package com.google.adk.models;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
@@ -36,7 +36,7 @@ import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Decides which file URIs received over A2A may reach the model.
+ * Decides which file URIs from a caller or a remote agent may reach the model.
  *
  * <p>A model backend fetches a file URI with the agent's own credentials, so a URI chosen by a
  * caller or a remote agent can read anything the agent can. {@link #denyAll()} admits none.
@@ -54,8 +54,8 @@ public final class FileUriPolicy {
   }
 
   /**
-   * A file reference received over A2A, as seen by a policy predicate, with the ADK session it
-   * arrived in when the converter knows it.
+   * A file reference as seen by a policy predicate, with the ADK session it arrived in when the
+   * caller knows it.
    */
   public static final class FileUriContext {
     private final String uri;
@@ -217,7 +217,7 @@ public final class FileUriPolicy {
    * that are never safe: loopback and IP-literal hosts, the cloud metadata server, and paths that
    * climb out of their directory. Other schemes need a prefix or a predicate.
    *
-   * <p>Use this only when every A2A caller and remote agent is trusted with the agent's access.
+   * <p>Use this only when every caller and remote agent is trusted with the agent's access.
    */
   public static FileUriPolicy allowAll() {
     return ALLOW_ALL;
@@ -506,9 +506,8 @@ public final class FileUriPolicy {
      * from the caller's context id, so a caller can name the artifacts of any context whose id it
      * knows, just as it can already continue that conversation; ADK's A2A servers refuse context
      * ids that contain {@code /} under such a policy, since those would blur where one session's
-     * artifacts end. File references converted without a session, such as by {@link
-     * PartConverter#defaultConverter(FileUriPolicy)} with a policy that was not bound through
-     * {@link #forSession}, are not admitted.
+     * artifacts end. File references checked without a session, by a policy that was not bound
+     * through {@link #forSession}, are not admitted.
      *
      * @throws IllegalArgumentException if {@code bucket} is not a valid lowercase bucket name
      */
