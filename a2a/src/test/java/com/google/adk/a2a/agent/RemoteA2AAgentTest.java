@@ -1102,6 +1102,31 @@ public final class RemoteA2AAgentTest {
   }
 
   @Test
+  public void runAsync_answeringRemoteCallAfterStateOnlyEvent_sendsAnswerInItsTask() {
+    // A before-agent callback that only wrote state left an event after the user's answer.
+    Message message =
+        sendAndCapture(
+            historyContext(
+                event("remote-agent", functionCall("fn", "call-1")).toBuilder()
+                    .customMetadata(
+                        ImmutableList.of(
+                            metadata("a2a:task_id", "task-1"),
+                            metadata("a2a:context_id", "context-1")))
+                    .build(),
+                event("user", functionResponse("fn", "call-1", ImmutableMap.of("result", "ok"))),
+                Event.builder()
+                    .author("remote-agent")
+                    .invocationId(invocationContext.invocationId())
+                    .build()));
+
+    assertThat(message.getTaskId()).isEqualTo("task-1");
+    assertThat(message.getContextId()).isEqualTo("context-1");
+    DataPart answer = (DataPart) Iterables.getOnlyElement(message.getParts());
+    assertThat(answer.getMetadata()).containsEntry("adk_type", "function_response");
+    assertThat(answer.getData()).containsEntry("id", "call-1");
+  }
+
+  @Test
   public void runAsync_answeringRemoteCallWithoutIds_sendsNoIds() {
     Message message =
         sendAnswer(
@@ -2250,6 +2275,80 @@ public final class RemoteA2AAgentTest {
         .filter(event -> event.author().equals("remote-agent"))
         .flatMap(event -> event.errorCode().stream())
         .collect(ImmutableList.toImmutableList());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_afterStateOnlyBeforeAgentCallback_sendsTheUserMessage() {
+    // A before-agent callback that only writes state lets the agent run, but leaves an event of
+    // this agent with no content in the session.
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .beforeAgentCallback(
+                ImmutableList.<Callbacks.BeforeAgentCallback>of(
+                    (CallbackContext callbackContext) -> {
+                      callbackContext.state().put("seen", true);
+                      return Maybe.empty();
+                    }))
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+    mockStreamResponse(consumer -> consumer.accept(createFinalEvent("hi"), agentCard));
+
+    var unused =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("hello")))
+            .toList()
+            .blockingGet();
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient)
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    assertThat(((TextPart) messageCaptor.getValue().getParts().get(0)).getText())
+        .isEqualTo("hello");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_afterTurnBlockedByStateOnlyCallback_doesNotSendBlockedInput() {
+    // The guard blocks "blocked input" without replying: it writes state and ends the invocation.
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .beforeAgentCallback(
+                ImmutableList.<Callbacks.BeforeAgentCallback>of(
+                    (CallbackContext callbackContext) -> {
+                      boolean blocked =
+                          callbackContext.userContent().flatMap(Content::parts).stream()
+                              .flatMap(List::stream)
+                              .anyMatch(part -> part.text().orElse("").equals("blocked input"));
+                      if (blocked) {
+                        callbackContext.state().put("blocked", true);
+                        callbackContext.invocationContext().setEndInvocation(true);
+                      }
+                      return Maybe.empty();
+                    }))
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+    mockStreamResponse(consumer -> consumer.accept(createFinalEvent("ok"), agentCard));
+
+    for (String text : ImmutableList.of("first question", "blocked input", "next question")) {
+      var unused =
+          runner
+              .runAsync("user", session.id(), Content.fromParts(Part.fromText(text)))
+              .toList()
+              .blockingGet();
+    }
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient, times(2))
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    Message last = messageCaptor.getAllValues().get(1);
+    assertThat(
+            last.getParts().stream()
+                .map(part -> ((TextPart) part).getText())
+                .collect(ImmutableList.toImmutableList()))
+        .containsExactly("next question");
   }
 
   @Test
