@@ -369,18 +369,25 @@ public class InvocationContext {
    */
   private ImmutableSet<String> branchFunctionCallIds(
       ImmutableList<Event> events, String scopeBranch) {
-    String descendantPrefix = scopeBranch + ".";
     return events.stream()
-        .filter(
-            event -> {
-              @Nullable String eventBranch = event.branch().orElse(null);
-              return !isNullOrEmpty(eventBranch)
-                  && (eventBranch.equals(scopeBranch) || eventBranch.startsWith(descendantPrefix));
-            })
+        .filter(event -> isOnBranchOrDescendant(event.branch().orElse(null), scopeBranch))
         .flatMap(event -> event.functionCalls().stream())
         .map(FunctionCall::id)
         .flatMap(Optional::stream)
         .collect(toImmutableSet());
+  }
+
+  /**
+   * Returns whether {@code eventBranch} is on {@code scopeBranch} or a dot-separated descendant.
+   * When {@code scopeBranch} is null or empty, every branch counts.
+   */
+  private static boolean isOnBranchOrDescendant(
+      @Nullable String eventBranch, @Nullable String scopeBranch) {
+    if (isNullOrEmpty(scopeBranch)) {
+      return true;
+    }
+    return !isNullOrEmpty(eventBranch)
+        && (eventBranch.equals(scopeBranch) || eventBranch.startsWith(scopeBranch + "."));
   }
 
   /** Returns the user content that triggered this invocation, if any. */
@@ -645,27 +652,36 @@ public class InvocationContext {
   }
 
   /**
-   * Returns whether either of the last two events on this branch pauses the invocation, the
-   * condition Python uses to decide whether to withhold an agent's end-of-agent checkpoint.
+   * Returns whether a paused call on this branch or a descendant sub-branch in this invocation is
+   * still unanswered. Inside a workflow node, limits matches to this node's path or descendants so
+   * a paused sibling branch does not block a joined node.
    */
-  boolean lastEventsPauseInvocation() {
-    ImmutableList<Event> events = events(/* currentInvocation= */ true, /* currentBranch= */ true);
-    return events.subList(Math.max(0, events.size() - 2), events.size()).stream()
-        .anyMatch(this::shouldPauseInvocation);
+  boolean hasUnansweredLongRunningCallOnBranch() {
+    return hasUnansweredLongRunningCall(/* authors= */ null);
   }
 
   /**
-   * Returns whether a long-running call made anywhere inside {@code agent}'s subtree is still
-   * unanswered. A workflow agent needs this because a sub-agent can pause without emitting an
-   * event, and because Java gives every sub-agent of a {@link ParallelAgent} that agent's own
-   * branch, which no branch filter can tell apart. Scoping by subtree keeps a paused parallel
-   * sibling from stalling an unrelated branch, as Python does.
+   * Returns whether {@code eventPath} belongs to {@code scopeNodePath} or a descendant workflow
+   * node. Outside a workflow node ({@code scopeNodePath} null or empty), every path counts.
+   */
+  private static boolean isOnNodePathOrDescendant(
+      @Nullable String eventPath, @Nullable String scopeNodePath) {
+    if (isNullOrEmpty(scopeNodePath)) {
+      return true;
+    }
+    return !isNullOrEmpty(eventPath)
+        && (eventPath.equals(scopeNodePath) || eventPath.startsWith(scopeNodePath + "/"));
+  }
+
+  /**
+   * Returns whether a paused call made anywhere inside {@code agent}'s subtree on this branch and
+   * node path is still unanswered. Workflow agents use this to detect a sub-agent that paused
+   * without emitting an event, including across nested {@link ParallelAgent} branches.
    */
   boolean hasUnansweredLongRunningCallIn(BaseAgent agent) {
     Set<String> scope = new HashSet<>();
     collectAgentNames(agent, scope);
-    return hasUnansweredLongRunningCall(
-        events(/* currentInvocation= */ true, /* currentBranch= */ false), scope);
+    return hasUnansweredLongRunningCall(scope);
   }
 
   private static void collectAgentNames(BaseAgent agent, Set<String> names) {
@@ -677,40 +693,64 @@ public class InvocationContext {
     }
   }
 
+  private record AwaitedCall(String id, String branch, String nodePath) {}
+
   /**
-   * Whether {@code events} hold a long-running call with no response. {@code scope} restricts which
-   * authors' calls count; responses always count whoever authored them, since a resumed answer is
-   * authored by the user.
+   * Whether any pausing call event in this invocation within this branch, node path, and optional
+   * {@code authors} set still has an unanswered call. An agent response must sit on the call's
+   * branch and node path; a user response must sit on the call's branch or a descendant.
    */
-  private static boolean hasUnansweredLongRunningCall(
-      ImmutableList<Event> events, Set<String> scope) {
+  private boolean hasUnansweredLongRunningCall(@Nullable Set<String> authors) {
+    if (!isResumable()) {
+      return false;
+    }
+    ImmutableList<Event> events = events(/* currentInvocation= */ true, /* currentBranch= */ false);
     if (events.isEmpty()) {
       return false;
     }
-    Set<String> awaited = new HashSet<>();
+    @Nullable String scopeBranch = branch;
+    Set<AwaitedCall> unanswered = new HashSet<>();
     for (Event event : events) {
-      if (!carriesLongRunningCall(event)) {
+      if (!unanswered.isEmpty()) {
+        Set<String> pendingConfirmations = event.actions().requestedToolConfirmations().keySet();
+        for (FunctionResponse response : event.functionResponses()) {
+          response
+              .id()
+              .filter(id -> !pendingConfirmations.contains(id))
+              .ifPresent(id -> removeAnsweredCalls(unanswered, event, id));
+        }
+      }
+      if (!carriesLongRunningCall(event)
+          || (authors != null && !authors.contains(event.author()))
+          || !isOnBranchOrDescendant(event.branch().orElse(null), scopeBranch)
+          || !isOnNodePathOrDescendant(
+              event.nodeInfo().map(NodeInfo::path).orElse(null), nodePath)) {
         continue;
       }
-      if (!scope.contains(event.author())) {
-        continue;
-      }
-      // Only long-running calls count, as in Python: an ordinary call in the event runs inline.
-      Set<String> longRunningIds = event.longRunningToolIds().orElse(ImmutableSet.of());
+      String callBranch = event.branch().orElse("");
+      String callNodePath = event.nodeInfo().map(NodeInfo::path).orElse("");
+      // Match StepResume.pauseLeftCallsUnanswered: union calls and long-running ids.
       for (FunctionCall call : event.functionCalls()) {
-        call.id().filter(longRunningIds::contains).ifPresent(awaited::add);
+        call.id().ifPresent(id -> unanswered.add(new AwaitedCall(id, callBranch, callNodePath)));
+      }
+      for (String id : event.longRunningToolIds().orElse(ImmutableSet.of())) {
+        unanswered.add(new AwaitedCall(id, callBranch, callNodePath));
       }
     }
-    if (awaited.isEmpty()) {
-      return false;
-    }
-    Set<String> answered = new HashSet<>();
-    for (Event event : events) {
-      for (FunctionResponse response : event.functionResponses()) {
-        response.id().ifPresent(answered::add);
-      }
-    }
-    return !answered.containsAll(awaited);
+    return !unanswered.isEmpty();
+  }
+
+  private static void removeAnsweredCalls(
+      Set<AwaitedCall> unanswered, Event responseEvent, String responseId) {
+    String eventBranch = responseEvent.branch().orElse("");
+    String eventPath = responseEvent.nodeInfo().map(NodeInfo::path).orElse("");
+    boolean isUser = Objects.equals(responseEvent.author(), Role.USER);
+    unanswered.removeIf(call ->
+        call.id().equals(responseId)
+            && (isUser
+                ? (eventBranch.isEmpty() || isOnBranchOrDescendant(eventBranch, call.branch()))
+                    && (eventPath.isEmpty() || isOnNodePathOrDescendant(eventPath, call.nodePath()))
+                : eventBranch.equals(call.branch()) && eventPath.equals(call.nodePath())));
   }
 
   /**
