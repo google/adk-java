@@ -20,7 +20,9 @@ public enum A2ADataPartMetadataType {
   FUNCTION_RESPONSE("function_response"),
   FUNCTION_CALL("function_call"),
   CODE_EXECUTION_RESULT("code_execution_result"),
-  EXECUTABLE_CODE("executable_code");
+  EXECUTABLE_CODE("executable_code"),
+  TOOL_CALL("tool_call"),
+  TOOL_RESPONSE("tool_response");
 
   private final String type;
 
