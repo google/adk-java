@@ -37,10 +37,13 @@ import com.google.adk.plugins.Plugin;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.State;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.CharMatcher;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.types.CodeExecutionResult;
 import com.google.genai.types.Content;
+import com.google.genai.types.ExecutableCode;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -228,7 +231,7 @@ public class AgentTool extends BaseTool {
         })
         .reduce(RunOutcome.EMPTY, RunOutcome::with)
         .map(outcome -> {
-          Optional<String> outputText = outcome.lastContent().map(Content::text);
+          Optional<String> outputText = outcome.lastContent().flatMap(AgentTool::visibleText);
 
           // A run that ends without text reports its last error, as in ADK Python, so the model
           // sees the failure instead of an empty result.
@@ -253,6 +256,53 @@ public class AgentTool extends BaseTool {
             return ImmutableMap.of("result", output);
           }
         });
+  }
+
+  /**
+   * Returns the text a user sees in {@code content}: each non-thought part's text, code execution
+   * output or code, as ADK Python and Kotlin read it. Text parts are concatenated as {@link
+   * Content#text()} does, so a text answer is unchanged; a code or output part is set on its own
+   * line, as ADK Python and Kotlin join every part with a newline. Returns empty if the content has
+   * no parts.
+   */
+  private static Optional<String> visibleText(Content content) {
+    List<Part> parts = content.parts().orElse(ImmutableList.of());
+    if (parts.isEmpty()) {
+      return Optional.empty();
+    }
+    StringBuilder text = new StringBuilder();
+    boolean lastWasCode = false;
+    for (Part part : parts) {
+      if (part.thought().orElse(false)) {
+        continue;
+      }
+      String partText = part.text().orElse("");
+      boolean isCode = partText.isEmpty();
+      if (isCode) {
+        partText = codeText(part);
+      }
+      if (partText.isEmpty()) {
+        continue;
+      }
+      if (text.length() > 0 && (isCode || lastWasCode)) {
+        text.append('\n');
+      }
+      text.append(partText);
+      lastWasCode = isCode;
+    }
+    return Optional.of(text.toString());
+  }
+
+  /** Returns a part's code execution output without trailing newlines, or else its code. */
+  private static String codeText(Part part) {
+    String output =
+        CharMatcher.is('\n')
+            .trimTrailingFrom(
+                part.codeExecutionResult().flatMap(CodeExecutionResult::output).orElse(""));
+    if (!output.isEmpty()) {
+      return output;
+    }
+    return part.executableCode().flatMap(ExecutableCode::code).orElse("");
   }
 
   /**
