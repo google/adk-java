@@ -731,9 +731,6 @@ public final class ChatCompletionsResponseTest {
 
   @Test
   public void testChunkCollection_accumulatesMultipleToolCalls() throws Exception {
-    ChatCompletionsResponse.ChatCompletionChunkCollection collection =
-        new ChatCompletionsResponse.ChatCompletionChunkCollection();
-
     String chunk1Json =
         """
         {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_id_1","type":"function","function":{"name":"roll_die","arguments":""}}]}}]}
@@ -755,27 +752,14 @@ public final class ChatCompletionsResponseTest {
         {"choices":[{"finish_reason":"tool_calls"}]}
         """;
 
-    ImmutableList<LlmResponse> unused1 =
-        collection.processChunk(
-            objectMapper.readValue(chunk1Json, ChatCompletionsResponse.ChatCompletionChunk.class));
-    ImmutableList<LlmResponse> unused2 =
-        collection.processChunk(
-            objectMapper.readValue(chunk2Json, ChatCompletionsResponse.ChatCompletionChunk.class));
-    ImmutableList<LlmResponse> unused3 =
-        collection.processChunk(
-            objectMapper.readValue(chunk3Json, ChatCompletionsResponse.ChatCompletionChunk.class));
-    ImmutableList<LlmResponse> unused4 =
-        collection.processChunk(
-            objectMapper.readValue(chunk4Json, ChatCompletionsResponse.ChatCompletionChunk.class));
     ImmutableList<LlmResponse> responses =
-        collection.processChunk(
-            objectMapper.readValue(chunk5Json, ChatCompletionsResponse.ChatCompletionChunk.class));
+        runStream(chunk1Json, chunk2Json, chunk3Json, chunk4Json, chunk5Json);
 
     LlmResponse expectedFinalResponse =
         LlmResponse.builder()
             .content(
                 Content.builder()
-                    .role("")
+                    .role("model")
                     .parts(
                         Arrays.asList(
                             Part.builder()
@@ -800,20 +784,12 @@ public final class ChatCompletionsResponseTest {
             .modelVersion("")
             .build();
 
-    // Tool call deltas are accumulated across chunks 1-4 without emitting partial responses.
-    // Chunk 5 (finish_reason=tool_calls) emits a single metadata-final response carrying the fully
-    // accumulated tool calls and the FinishReason. Size 1.
-    assertThat(responses).hasSize(1);
-    LlmResponse finalResponse = responses.get(0);
-
-    assertThat(finalResponse).isEqualTo(expectedFinalResponse);
+    // No partials for tool call deltas; finish() gives the one final response.
+    assertThat(responses).containsExactly(expectedFinalResponse);
   }
 
   @Test
   public void testChunkCollection_simpleText() throws Exception {
-    ChatCompletionsResponse.ChatCompletionChunkCollection collection =
-        new ChatCompletionsResponse.ChatCompletionChunkCollection();
-
     String chunk1Json =
         """
         {"choices":[{"delta":{"content":"Hello "}}]}
@@ -827,48 +803,27 @@ public final class ChatCompletionsResponseTest {
         {"choices":[{"finish_reason":"stop"}]}
         """;
 
-    ImmutableList<LlmResponse> unused1 =
-        collection.processChunk(
-            objectMapper.readValue(chunk1Json, ChatCompletionsResponse.ChatCompletionChunk.class));
-    ImmutableList<LlmResponse> unused2 =
-        collection.processChunk(
-            objectMapper.readValue(chunk2Json, ChatCompletionsResponse.ChatCompletionChunk.class));
-    ImmutableList<LlmResponse> responses =
-        collection.processChunk(
-            objectMapper.readValue(chunk3Json, ChatCompletionsResponse.ChatCompletionChunk.class));
+    ImmutableList<LlmResponse> responses = runStream(chunk1Json, chunk2Json, chunk3Json);
 
-    // For a text-only turn, the finish_reason chunk emits TWO non-partial responses:
-    // (A) an aggregated-text response with the full text but NO finishReason.
-    // (B) a metadata-final response with FinishReason=STOP and no text parts.
-    // See ChatCompletionsResponse.processChunk for rationale. Size 2.
-    LlmResponse expectedAggregatedTextResponse =
+    // Two partial responses, then one final response with the whole text and the finish reason.
+    LlmResponse expectedFinalResponse =
         LlmResponse.builder()
             .content(
                 Content.builder()
-                    .role("")
+                    .role("model")
                     .parts(ImmutableList.of(Part.fromText("Hello World!")))
                     .build())
-            .customMetadata(ImmutableList.of())
-            .modelVersion("")
-            .build();
-    LlmResponse expectedFinalResponse =
-        LlmResponse.builder()
-            .content(Content.builder().role("").parts(ImmutableList.of()).build())
             .finishReason(new FinishReason(Known.STOP.toString()))
             .customMetadata(ImmutableList.of())
             .modelVersion("")
             .build();
 
-    assertThat(responses)
-        .containsExactly(expectedAggregatedTextResponse, expectedFinalResponse)
-        .inOrder();
+    assertThat(responses).hasSize(3);
+    assertThat(responses.get(2)).isEqualTo(expectedFinalResponse);
   }
 
   @Test
   public void testChunkCollection_withRefusal() throws Exception {
-    ChatCompletionsResponse.ChatCompletionChunkCollection collection =
-        new ChatCompletionsResponse.ChatCompletionChunkCollection();
-
     String chunk1Json =
         """
         {"choices":[{"delta":{"refusal":"I cannot do that."}}]}
@@ -878,37 +833,50 @@ public final class ChatCompletionsResponseTest {
         {"choices":[{"finish_reason":"stop"}]}
         """;
 
-    ImmutableList<LlmResponse> unused1 =
-        collection.processChunk(
-            objectMapper.readValue(chunk1Json, ChatCompletionsResponse.ChatCompletionChunk.class));
-    ImmutableList<LlmResponse> responses =
-        collection.processChunk(
-            objectMapper.readValue(chunk2Json, ChatCompletionsResponse.ChatCompletionChunk.class));
+    ImmutableList<LlmResponse> responses = runStream(chunk1Json, chunk2Json);
 
-    // Similar to testChunkCollection_simpleText: chunk 1 streams the refusal, then chunk 2
-    // (finish_reason) emits an aggregated-text response with the full refusal text, followed
-    // by a metadata-final response with FinishReason and no text parts. Size 2.
-    LlmResponse expectedAggregatedTextResponse =
+    // The refusal streams as a partial, then the final response carries it.
+    LlmResponse expectedFinalResponse =
         LlmResponse.builder()
             .content(
                 Content.builder()
-                    .role("")
+                    .role("model")
                     .parts(ImmutableList.of(Part.fromText("I cannot do that.")))
                     .build())
-            .customMetadata(ImmutableList.of())
-            .modelVersion("")
-            .build();
-    LlmResponse expectedFinalResponse =
-        LlmResponse.builder()
-            .content(Content.builder().role("").parts(ImmutableList.of()).build())
             .finishReason(new FinishReason(Known.STOP.toString()))
             .customMetadata(ImmutableList.of())
             .modelVersion("")
             .build();
 
-    assertThat(responses)
-        .containsExactly(expectedAggregatedTextResponse, expectedFinalResponse)
-        .inOrder();
+    assertThat(responses).hasSize(2);
+    assertThat(responses.get(1)).isEqualTo(expectedFinalResponse);
+  }
+
+  @Test
+  public void testChunkCollection_textThenRefusal_finalJoinsThemWithANewline() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        runStream(
+            "{\"choices\":[{\"delta\":{\"content\":\"Sure.\"}}]}",
+            "{\"choices\":[{\"delta\":{\"refusal\":\"I cannot do that.\"}}]}",
+            "{\"choices\":[{\"finish_reason\":\"stop\"}]}");
+
+    assertThat(responses.get(responses.size() - 1).content().get().parts().get())
+        .containsExactly(Part.fromText("Sure.\nI cannot do that."));
+  }
+
+  @Test
+  public void testChunkCollection_secondFinishReason_doesNotRepeatAToolCallWithoutId()
+      throws Exception {
+    ImmutableList<LlmResponse> responses =
+        runStream(
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"{}\"}}]}}]}",
+            "{\"choices\":[{\"finish_reason\":\"tool_calls\"}]}",
+            "{\"choices\":[{\"finish_reason\":\"tool_calls\"}]}");
+
+    assertThat(
+            responses.get(responses.size() - 1).content().get().parts().get().stream()
+                .filter(part -> part.functionCall().isPresent()))
+        .hasSize(1);
   }
 
   @Test
@@ -946,7 +914,7 @@ public final class ChatCompletionsResponseTest {
   //                            (already covered by testToLlmResponse_thoughtSignature).
   //   3. Streaming text:       Per-chunk delta.extra_content captured into
   //                            ChatCompletionChunkCollection.accumulatedTextThoughtSignature,
-  //                            attached to the aggregated text Part on the finish chunk.
+  //                            attached to the text Part of the final response.
   //   4. Streaming tool:       Per-chunk delta.tool_calls[i].extra_content applied to the
   //                            accumulated tool-call Part; message-level signature backfills
   //                            tool-call Parts that lack their own.
@@ -964,7 +932,7 @@ public final class ChatCompletionsResponseTest {
     // Characterizes a known asymmetry between the streaming and non-streaming paths:
     //   - Streaming:     ChatCompletionChunkCollection.captureMessageThoughtSignature decodes
     //                    extra_content.google.thought_signature from any delta and attaches
-    //                    it to the aggregated text Part (see buildAggregatedTextResponse).
+    //                    it to the final text Part (see finish).
     //   - Non-streaming: mapMessageToParts does NOT decode Message.extraContent at all; the
     //                    signature parses onto the Message DTO but never lands on any Part.
     //
@@ -979,7 +947,7 @@ public final class ChatCompletionsResponseTest {
     // output text Part to match the streaming-path contract. If/when that fix lands, this
     // test should be updated to assert that textPart.thoughtSignature() has the decoded
     // bytes (compare with
-    // testChunkCollection_streamingText_messageLevelSignatureAttachesToAggregatedTextPart).
+    // testChunkCollection_streamingText_messageLevelSignatureAttachesToFinalTextPart).
     String json =
         String.format(
             """
@@ -1084,9 +1052,8 @@ public final class ChatCompletionsResponseTest {
 
   /**
    * Pushes the given JSON chunks (one per varargs entry) through a fresh {@link
-   * ChatCompletionsResponse.ChatCompletionChunkCollection} and returns the concatenated list of all
-   * {@link LlmResponse} values emitted. Centralizes the four-line decode-and-process boiler so
-   * streaming tests stay focused on assertions.
+   * ChatCompletionsResponse.ChatCompletionChunkCollection} and returns every {@link LlmResponse} it
+   * emits: the partial responses, then the final response from {@code finish()}.
    */
   private ImmutableList<LlmResponse> runStream(String... chunkJson) throws Exception {
     ChatCompletionsResponse.ChatCompletionChunkCollection collection =
@@ -1097,15 +1064,14 @@ public final class ChatCompletionsResponseTest {
           collection.processChunk(
               objectMapper.readValue(json, ChatCompletionsResponse.ChatCompletionChunk.class)));
     }
+    collection.finish().ifPresent(all::add);
     return all.build();
   }
 
   @Test
-  public void testChunkCollection_streamingText_messageLevelSignatureAttachesToAggregatedTextPart()
+  public void testChunkCollection_streamingText_messageLevelSignatureAttachesToFinalTextPart()
       throws Exception {
-    // The canonical Gemini streaming-text pattern: text chunks first, then a finish chunk that
-    // carries the message-level thought_signature in delta.extra_content. The aggregated-text
-    // response emitted on the finish chunk MUST carry the signature on its single Part.
+    // Gemini sends the message-level signature in a final chunk without text.
     String chunk1 = "{\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}";
     String chunk2 = "{\"choices\":[{\"delta\":{\"content\":\"world!\"}}]}";
     String chunk3 =
@@ -1115,13 +1081,11 @@ public final class ChatCompletionsResponseTest {
 
     ImmutableList<LlmResponse> all = runStream(chunk1, chunk2, chunk3);
 
-    // chunk1 and chunk2 each emit a partial text response (no signature); chunk3 emits
-    // (A) aggregated-text with signature, then (B) the metadata-final response.
-    assertThat(all).hasSize(4);
-    LlmResponse aggregated = all.get(2);
-    Part aggregatedTextPart = aggregated.content().get().parts().get().get(0);
-    assertThat(aggregatedTextPart.text()).hasValue("Hello world!");
-    assertThat(aggregatedTextPart.thoughtSignature()).hasValue(streamingTextSignature);
+    // chunk1 and chunk2 each emit a partial text response (no signature); then the final.
+    assertThat(all).hasSize(3);
+    Part finalTextPart = all.get(2).content().get().parts().get().get(0);
+    assertThat(finalTextPart.text()).hasValue("Hello world!");
+    assertThat(finalTextPart.thoughtSignature()).hasValue(streamingTextSignature);
   }
 
   @Test
@@ -1133,11 +1097,10 @@ public final class ChatCompletionsResponseTest {
 
     ImmutableList<LlmResponse> all = runStream(chunk1, chunk2);
 
-    assertThat(all).hasSize(3);
-    LlmResponse aggregated = all.get(1);
-    Part aggregatedTextPart = aggregated.content().get().parts().get().get(0);
-    assertThat(aggregatedTextPart.text()).hasValue("hi");
-    assertThat(aggregatedTextPart.thoughtSignature()).isEmpty();
+    assertThat(all).hasSize(2);
+    Part finalTextPart = all.get(1).content().get().parts().get().get(0);
+    assertThat(finalTextPart.text()).hasValue("hi");
+    assertThat(finalTextPart.thoughtSignature()).isEmpty();
   }
 
   @Test
@@ -1148,11 +1111,10 @@ public final class ChatCompletionsResponseTest {
 
     ImmutableList<LlmResponse> all = runStream(chunk1, chunk2);
 
-    assertThat(all).hasSize(3);
-    LlmResponse aggregated = all.get(1);
-    Part aggregatedTextPart = aggregated.content().get().parts().get().get(0);
-    assertThat(aggregatedTextPart.text()).hasValue("hi");
-    assertThat(aggregatedTextPart.thoughtSignature()).isEmpty();
+    assertThat(all).hasSize(2);
+    Part finalTextPart = all.get(1).content().get().parts().get().get(0);
+    assertThat(finalTextPart.text()).hasValue("hi");
+    assertThat(finalTextPart.thoughtSignature()).isEmpty();
   }
 
   @Test
@@ -1168,11 +1130,7 @@ public final class ChatCompletionsResponseTest {
 
     ImmutableList<LlmResponse> all = runStream(chunk1, chunk2);
 
-    // Tool-call chunks are accumulated silently: per the doc-comment on accumulateToolCalls
-    // ("To prevent downstream flows from dispatching the same tool multiple times, partial
-    // tool calls are NOT emitted."), chunk1 emits zero events. chunk2's finish chunk emits
-    // a single metadata-final response carrying the fully-accumulated tool-call Part with the
-    // per-tool-call signature applied by updateAccumulatedToolCall.
+    // No partial for the tool call; the one final response carries its own signature.
     assertThat(all).hasSize(1);
 
     LlmResponse finalResponse = all.get(0);
@@ -1198,8 +1156,7 @@ public final class ChatCompletionsResponseTest {
 
     ImmutableList<LlmResponse> all = runStream(chunk1, chunk2);
 
-    // chunk1: silently accumulated (no partial emitted for tool calls). chunk2: single
-    // metadata-final response (no aggregated-text event because contentParts is empty).
+    // No partial for the tool call, then the one final response.
     assertThat(all).hasSize(1);
 
     LlmResponse finalResponse = all.get(0);

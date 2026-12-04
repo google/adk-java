@@ -22,6 +22,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.models.StreamingResponseAggregator;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
@@ -30,11 +31,13 @@ import com.google.genai.types.FinishReason.Known;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.TreeMap;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -533,9 +536,11 @@ public final class ChatCompletionsResponse {
     private static final Logger logger =
         LoggerFactory.getLogger(ChatCompletionChunkCollection.class);
 
+    private final StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
     private final StringBuilder contentParts = new StringBuilder();
     private final Map<Integer, Part> toolCallParts = new TreeMap<>();
     private final Map<Integer, StringBuilder> toolCallArgsAccumulator = new HashMap<>();
+    private boolean toolCallsFlushed;
     private String role = "";
     private String model = "";
     private Usage usage;
@@ -563,7 +568,7 @@ public final class ChatCompletionsResponse {
      * Processes a single chunk of a chat completion response.
      *
      * @param chunk the chunk to process, or {@code null}.
-     * @return a list of {@link LlmResponse} objects generated from this chunk.
+     * @return the partial responses for this chunk; the final response comes from {@link #finish}.
      */
     public ImmutableList<LlmResponse> processChunk(ChatCompletionChunk chunk) {
       if (chunk == null) {
@@ -575,6 +580,7 @@ public final class ChatCompletionsResponse {
       ImmutableList.Builder<LlmResponse> responses = ImmutableList.builder();
       if (chunk.choices == null || chunk.choices.isEmpty()) {
         addGenericResponseIfSet(responses);
+        accumulate(ImmutableList.of(), null);
         return responses.build();
       }
 
@@ -586,52 +592,93 @@ public final class ChatCompletionsResponse {
       }
       ChunkChoice choice = chunk.choices.get(0);
 
+      int textLength = contentParts.length();
       ImmutableList<Part> chunkParts = mapDeltaToParts(choice);
-
-      // Emit a partial response only when this chunk's delta carried actual content. On the
-      // finish chunk, emit TWO non-partial events to mirror Gemini.processStreamingResponses
-      // so consumers (Runner, Web UI, evals, plugins) see the same event sequence regardless of
-      // which model driver produced it:
-      //   (A) An aggregated-text event (only when text was streamed) carrying the full
-      //       accumulated text in a single Part, with NO finishReason. Consumers that present
-      //       streaming output incrementally use this as the "commit" signal for the
-      //       accumulated text bubble.
-      //   (B) A metadata-final event carrying the FinishReason and the accumulated tool_call
-      //       Parts (with args parsed) but NO text. The accumulated text is intentionally
-      //       excluded from the metadata-final so consumers that append on every event do not
-      //       double-render the just-committed text.
       if (!chunkParts.isEmpty()) {
         responses.add(buildPartialResponse(chunkParts));
       }
+      // The aggregator gets the appended text, which joins a refusal to earlier text with "\n".
+      String appendedText = contentParts.substring(textLength);
+      accumulate(
+          appendedText.isEmpty()
+              ? ImmutableList.of()
+              : ImmutableList.of(Part.fromText(appendedText)),
+          null);
 
       if (choice.finishReason != null && !choice.finishReason.isEmpty()) {
-        if (contentParts.length() > 0) {
-          responses.add(buildAggregatedTextResponse());
-        }
-        responses.add(buildFinalResponse(choice));
+        flushToolCalls(ChatCompletionsResponse.mapFinishReason(choice.finishReason));
       }
 
       return responses.build();
     }
 
     /**
-     * Builds the aggregated-text event for the finish chunk: a non-partial response whose content
-     * is a single text Part containing the fully-accumulated streamed text, with NO finishReason.
-     * Mirrors {@code Gemini.processStreamingResponses}'s aggregated-text emit at close-of-stream.
-     * See {@link #processChunk} for rationale.
+     * Returns the final response of the stream: the accumulated text and tool calls with the latest
+     * usage and finish reason, or empty if no chunk was processed. Tool calls still open when the
+     * stream ends without a finish reason are included.
      */
-    private LlmResponse buildAggregatedTextResponse() {
-      Part textPart = Part.fromText(contentParts.toString());
-      if (accumulatedTextThoughtSignature != null) {
-        textPart = textPart.toBuilder().thoughtSignature(accumulatedTextThoughtSignature).build();
+    Optional<LlmResponse> finish() {
+      if (!toolCallsFlushed && !toolCallParts.isEmpty()) {
+        flushToolCalls(null);
       }
-      ImmutableList<Part> parts = ImmutableList.of(textPart);
-      return LlmResponse.builder()
-          .content(Content.builder().role(this.role).parts(parts).build())
-          .modelVersion(this.model)
-          .usageMetadata(mapUsage(this.usage))
-          .customMetadata(getCustomMetadataList())
+      return aggregator.aggregate().map(this::toFinalResponse);
+    }
+
+    /** Passes the chunk's state, with {@code parts} as its content, to the aggregator. */
+    private void accumulate(List<Part> parts, @Nullable FinishReason finishReason) {
+      LlmResponse.Builder response =
+          LlmResponse.builder()
+              .modelVersion(this.model)
+              .usageMetadata(mapUsage(this.usage))
+              .customMetadata(getCustomMetadataList());
+      if (!parts.isEmpty()) {
+        response.content(Content.builder().role("model").parts(parts).build());
+      }
+      if (finishReason != null) {
+        response.finishReason(finishReason);
+      }
+      var unused = aggregator.processResponse(response.build());
+    }
+
+    /** Passes the tool calls, once, and {@code finishReason} to the aggregator. */
+    private void flushToolCalls(@Nullable FinishReason finishReason) {
+      List<Part> parts = toolCallsFlushed ? ImmutableList.of() : getFinalToolCallParts();
+      toolCallsFlushed = true;
+      accumulate(parts, finishReason);
+    }
+
+    private LlmResponse toFinalResponse(LlmResponse aggregated) {
+      // Mutable, like the aggregator's own parts: callbacks may edit them.
+      List<Part> parts = new ArrayList<>();
+      aggregated
+          .content()
+          .flatMap(Content::parts)
+          .orElse(ImmutableList.of())
+          .forEach(part -> parts.add(withMessageSignature(withoutThoughtFalse(part))));
+      // Kept even without parts: BaseLlmFlow drops a final without content, and its usage too.
+      return aggregated.toBuilder()
+          .content(Content.builder().role("model").parts(parts).build())
+          // The aggregator makes a finish reason other than STOP an error code; as in ADK Python's
+          // ApigeeLlm, Chat Completions keeps it a finish reason only.
+          .errorCode(null)
           .build();
+    }
+
+    // As in ADK Python, plain text carries no thought flag; the aggregator sets it to false.
+    private static Part withoutThoughtFalse(Part part) {
+      return part.thought().equals(Optional.of(false))
+          ? part.toBuilder().clearThought().build()
+          : part;
+    }
+
+    /** Puts the message-level signature on text, which Gemini may send in a text-less chunk. */
+    private Part withMessageSignature(Part part) {
+      if (accumulatedTextThoughtSignature == null
+          || part.text().isEmpty()
+          || part.thoughtSignature().isPresent()) {
+        return part;
+      }
+      return part.toBuilder().thoughtSignature(accumulatedTextThoughtSignature).build();
     }
 
     /**
@@ -766,7 +813,7 @@ public final class ChatCompletionsResponse {
     /**
      * Accumulates streaming tool calls across multiple chunks. To prevent downstream flows from
      * dispatching the same tool multiple times, partial tool calls are NOT emitted. The
-     * fully-accumulated tool call is emitted exactly once via {@link #buildFinalResponse}.
+     * fully-accumulated tool call reaches only the final response, from {@link #finish}.
      *
      * @param toolCalls the list of tool calls, or {@code null}.
      */
@@ -795,28 +842,8 @@ public final class ChatCompletionsResponse {
     }
 
     /**
-     * Builds the final non-partial {@link LlmResponse} for a streaming turn. Carries the
-     * FinishReason and the accumulated tool calls, but excludes the accumulated text (which is
-     * delivered exclusively via per-chunk partial responses). See {@link #processChunk} for the
-     * rationale.
-     *
-     * @param choice the choice containing the finish reason.
-     * @return the final response.
-     */
-    private LlmResponse buildFinalResponse(ChunkChoice choice) {
-      ImmutableList<Part> finalParts = getFinalToolCallParts();
-      return LlmResponse.builder()
-          .content(Content.builder().role(this.role).parts(finalParts).build())
-          .finishReason(ChatCompletionsResponse.mapFinishReason(choice.finishReason))
-          .modelVersion(this.model)
-          .usageMetadata(mapUsage(this.usage))
-          .customMetadata(getCustomMetadataList())
-          .build();
-    }
-
-    /**
-     * Returns ONLY the accumulated tool_call Parts. Used by {@link #buildFinalResponse}; the
-     * accumulated text is emitted via per-chunk partial responses.
+     * Returns the accumulated tool_call Parts, which {@link #flushToolCalls} passes to the
+     * aggregator after the text.
      *
      * <p>If a server emits non-contiguous tool_call indices (e.g. keys 0 and 2 but not 1), the
      * present keys are iterated in sorted order and squashed into dense list positions (0 and 1) in
@@ -842,8 +869,10 @@ public final class ChatCompletionsResponse {
               fc = fc.toBuilder().args(args).build();
               part = part.toBuilder().functionCall(fc).build();
             } catch (JsonProcessingException e) {
+              // Names the tool only: the arguments are model output.
               throw new IllegalArgumentException(
-                  "Failed to parse final tool call arguments: " + argsSb, e);
+                  "Failed to parse the streamed arguments of tool call "
+                      + fc.name().orElse("<unnamed>"));
             }
           }
         }
@@ -860,7 +889,7 @@ public final class ChatCompletionsResponse {
     /**
      * Upserts a tool call from a chunk into the accumulated state. Partial tool calls are NOT
      * emitted per chunk (see {@link #accumulateToolCalls} for the rationale -- the
-     * fully-accumulated tool call is emitted exactly once via {@link #buildFinalResponse}).
+     * fully-accumulated tool call reaches only the final response, from {@link #finish}).
      *
      * @param toolCall the tool call from the chunk.
      */

@@ -33,7 +33,10 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * <p><b>Thread Safety:</b> This class is thread-safe. All public methods are synchronized to ensure
  * safe concurrent access. The internal state is protected using a combination of thread-safe data
  * structures and synchronization locks.
+ *
+ * @deprecated {@link SpringAI} no longer uses this class; it aggregates its streams itself.
  */
+@Deprecated
 public class StreamingResponseAggregator {
 
   private final StringBuffer textAccumulator = new StringBuffer();
