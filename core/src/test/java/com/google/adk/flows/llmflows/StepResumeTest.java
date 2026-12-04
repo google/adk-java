@@ -24,6 +24,8 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
+import com.google.adk.events.ToolConfirmation;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
@@ -315,6 +317,141 @@ public final class StepResumeTest {
                 "x", new BaseTool("x", "x") {}, "approve", new BaseTool("approve", "approve") {}));
 
     assertThat(decision.action).isEqualTo(StepResume.Action.PAUSE);
+  }
+
+  @Test
+  public void decide_reusedLongRunningCallIdInLaterStep_pausesUntilNewCallAnswered() {
+    Event firstPause =
+        event(AGENT, callPart("x", "c1")).toBuilder()
+            .longRunningToolIds(ImmutableSet.of("c1"))
+            .build();
+    Event secondPause =
+        event(AGENT, callPart("x", "c1"), callPart("y", "c2")).toBuilder()
+            .longRunningToolIds(ImmutableSet.of("c1", "c2"))
+            .build();
+
+    StepResume.Decision decision =
+        decideOver(
+            ImmutableList.of(
+                event(USER, Part.fromText("go")),
+                firstPause,
+                event(USER, responsePart("x", "c1")),
+                secondPause,
+                event(USER, responsePart("y", "c2"))));
+
+    assertThat(decision.action).isEqualTo(StepResume.Action.PAUSE);
+  }
+
+  @Test
+  public void decide_confirmingLongRunningCallAfterApprovalWithoutResult_pauses() {
+    StepResume.Decision decision =
+        decideOver(
+            ImmutableList.of(
+                event(USER, Part.fromText("go")),
+                longRunningCallEvent("x", "c1"),
+                confirmationCallEvent("conf_1"),
+                withConfirmationRequest(event(AGENT, responsePart("x", "c1")), "c1"),
+                event(
+                    USER,
+                    responsePart(Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME, "conf_1"))));
+
+    assertThat(decision.action).isEqualTo(StepResume.Action.PAUSE);
+  }
+
+  @Test
+  public void decide_confirmingLongRunningCallAfterApprovalAndResult_continues() {
+    StepResume.Decision decision =
+        decideOver(
+            ImmutableList.of(
+                event(USER, Part.fromText("go")),
+                longRunningCallEvent("x", "c1"),
+                confirmationCallEvent("conf_1"),
+                withConfirmationRequest(event(AGENT, responsePart("x", "c1")), "c1"),
+                event(
+                    USER,
+                    responsePart(Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME, "conf_1")),
+                event(USER, responsePart("x", "c1"))));
+
+    assertThat(decision.action).isEqualTo(StepResume.Action.CONTINUE);
+  }
+
+  @Test
+  public void
+      decide_mergedConfirmationPlaceholderAndRealSibling_continuesOnceConfirmedCallAnswered() {
+    Event mixedCalls =
+        event(AGENT, callPart("x", "c1"), callPart("y", "c2")).toBuilder()
+            .longRunningToolIds(ImmutableSet.of("c1"))
+            .build();
+    Event mergedResponses =
+        withConfirmationRequest(
+            event(AGENT, responsePart("x", "c1"), responsePart("y", "c2")), "c1");
+
+    StepResume.Decision beforeLroResult =
+        decideOver(
+            ImmutableList.of(
+                event(USER, Part.fromText("go")),
+                mixedCalls,
+                confirmationCallEvent("conf_1"),
+                mergedResponses,
+                event(
+                    USER,
+                    responsePart(Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME, "conf_1"))));
+    StepResume.Decision afterLroResult =
+        decideOver(
+            ImmutableList.of(
+                event(USER, Part.fromText("go")),
+                mixedCalls,
+                confirmationCallEvent("conf_1"),
+                mergedResponses,
+                event(
+                    USER,
+                    responsePart(Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME, "conf_1")),
+                event(USER, responsePart("x", "c1"))));
+
+    assertThat(beforeLroResult.action).isEqualTo(StepResume.Action.PAUSE);
+    assertThat(afterLroResult.action).isEqualTo(StepResume.Action.CONTINUE);
+  }
+
+  @Test
+  public void decide_trailingConfirmationWithPlaceholderAndUnexecutedSibling_pauses() {
+    Event mixedCalls =
+        event(AGENT, callPart("x", "c1"), callPart("y", "c2")).toBuilder()
+            .longRunningToolIds(ImmutableSet.of("c1"))
+            .build();
+
+    StepResume.Decision decision =
+        decideOver(
+            ImmutableList.of(
+                event(USER, Part.fromText("go")),
+                mixedCalls,
+                withConfirmationRequest(
+                    event(AGENT, responsePart("x", "c1"), responsePart("other", "o1")), "c1"),
+                confirmationCallEvent("conf_1")));
+
+    assertThat(decision.action).isEqualTo(StepResume.Action.PAUSE);
+  }
+
+  private static Event longRunningCallEvent(String toolName, String callId) {
+    return event(AGENT, callPart(toolName, callId)).toBuilder()
+        .longRunningToolIds(ImmutableSet.of(callId))
+        .build();
+  }
+
+  private static Event confirmationCallEvent(String confirmationId) {
+    return event(AGENT, callPart(Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME, confirmationId))
+        .toBuilder()
+        .longRunningToolIds(ImmutableSet.of(confirmationId))
+        .build();
+  }
+
+  private static Event withConfirmationRequest(Event responseEvent, String callId) {
+    return responseEvent.toBuilder()
+        .actions(
+            EventActions.builder()
+                .requestedToolConfirmations(
+                    ImmutableMap.of(callId, ToolConfirmation.builder().hint("allow?").build()))
+                .build())
+        .build();
   }
 
   private static LlmAgent coordinatorWithSingleTurnWorker() {

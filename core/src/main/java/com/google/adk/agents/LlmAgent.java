@@ -841,7 +841,9 @@ public class LlmAgent extends BaseAgent {
               })
               .concatWith(
                   Flowable.defer(() -> {
-                    if (resumePaused.get() || !invocationContext.isResumable()) {
+                    if (resumePaused.get()
+                        || !invocationContext.isResumable()
+                        || invocationContext.hasUnansweredLongRunningCallOnBranch()) {
                       return Flowable.<Event>empty();
                     }
                     return endOfAgentAndRecord(invocationContext);
@@ -853,12 +855,11 @@ public class LlmAgent extends BaseAgent {
       }
       // Normal path: emit an end-of-agent checkpoint so a later run can skip this agent.
       AtomicBoolean paused = new AtomicBoolean(false);
-      return flow.doOnNext(
-              event -> {
-                if (invocationContext.shouldPauseInvocation(event)) {
-                  paused.set(true);
-                }
-              })
+      return flow.doOnNext(event -> {
+            if (invocationContext.shouldPauseInvocation(event)) {
+              paused.set(true);
+            }
+          })
           .concatWith(
               Flowable.defer(() -> {
                 // Only the checkpoint is withheld, as in Python; the flow still runs. A
@@ -866,7 +867,7 @@ public class LlmAgent extends BaseAgent {
                 // sub-agent it handed off to.
                 // An open delegation leaves the agent unfinished too, so a resume re-enters it.
                 if (paused.get()
-                    || invocationContext.lastEventsPauseInvocation()
+                    || invocationContext.hasUnansweredLongRunningCallOnBranch()
                     || Functions.leftADelegationUnanswered(invocationContext, delegationTools())) {
                   return Flowable.empty();
                 }

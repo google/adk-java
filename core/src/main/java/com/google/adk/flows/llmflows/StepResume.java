@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -48,8 +49,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Ports Python ADK's resume decision, except that inside a workflow node a step waits for an
  * unanswered call (other than a delegation) only if that call is on an event that paused the
- * invocation, as in ADK Kotlin. Of the sub-branch cases Python recognizes, only a user's answer on
- * the branch a single-turn agent tool opened is handled, as in ADK Kotlin.
+ * invocation (as in ADK Kotlin), and a response that only requests tool confirmation does not
+ * answer its call. Of the sub-branch cases Python recognizes, only a user's answer on the branch a
+ * single-turn agent tool opened is handled, as in ADK Kotlin.
  */
 final class StepResume {
 
@@ -209,9 +211,7 @@ final class StepResume {
 
     Set<String> answeredIds = new HashSet<>();
     for (int i = callIdx + 1; i < events.size(); i++) {
-      for (FunctionResponse response : events.get(i).functionResponses()) {
-        response.id().ifPresent(answeredIds::add);
-      }
+      forEachSettledResponseId(events.get(i), answeredIds::add);
     }
     ImmutableList<FunctionResponse> answers = answerEvent(events, callIdx, callIds, callNames);
 
@@ -306,30 +306,34 @@ final class StepResume {
    * two-event window can see.
    */
   private static boolean pauseLeftCallsUnanswered(InvocationContext context, List<Event> events) {
-    Set<String> awaited = new HashSet<>();
-    for (int i = 0; i < events.size() - 1; i++) {
+    Set<String> unanswered = new HashSet<>();
+    for (int i = 0; i < events.size(); i++) {
       Event event = events.get(i);
-      if (!context.shouldPauseInvocation(event)) {
-        continue;
+      if (!unanswered.isEmpty()) {
+        forEachSettledResponseId(event, unanswered::remove);
       }
-      // Union, as in Python: every call on a pausing event plus its long-running ids. A different
-      // rule from shouldPauseInvocation's, which intersects the two.
-      for (FunctionCall call : event.functionCalls()) {
-        call.id().ifPresent(awaited::add);
-      }
-      awaited.addAll(event.longRunningToolIds().orElse(ImmutableSet.of()));
-    }
-    if (awaited.isEmpty()) {
-      return false;
-    }
-    Set<String> answered = new HashSet<>();
-    for (Event event : events) {
-      for (FunctionResponse response : event.functionResponses()) {
-        response.id().ifPresent(answered::add);
+      if (i < events.size() - 1 && context.shouldPauseInvocation(event)) {
+        // Union, as in Python: every call on a pausing event plus its long-running ids. A different
+        // rule from shouldPauseInvocation's, which intersects the two.
+        for (FunctionCall call : event.functionCalls()) {
+          call.id().ifPresent(unanswered::add);
+        }
+        unanswered.addAll(event.longRunningToolIds().orElse(ImmutableSet.of()));
       }
     }
     // A partially answered pause keeps waiting.
-    return !answered.containsAll(awaited);
+    return !unanswered.isEmpty();
+  }
+
+  /**
+   * Passes each response ID in {@code event} that is not a confirmation-request placeholder to
+   * {@code consumer}.
+   */
+  private static void forEachSettledResponseId(Event event, Consumer<String> consumer) {
+    Set<String> pendingConfirmations = event.actions().requestedToolConfirmations().keySet();
+    for (FunctionResponse response : event.functionResponses()) {
+      response.id().filter(id -> !pendingConfirmations.contains(id)).ifPresent(consumer);
+    }
   }
 
   /**

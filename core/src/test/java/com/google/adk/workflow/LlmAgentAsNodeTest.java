@@ -1750,15 +1750,21 @@ public final class LlmAgentAsNodeTest {
             .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
             .collect(onlyElement());
 
-    ImmutableList<Event> events =
+    ImmutableList<Event> afterApproval =
         session.turn(
             answer(
                 request.id().orElseThrow(),
                 ImmutableMap.of("confirmed", true),
                 Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
 
+    assertThat(model.getRequests()).hasSize(1);
+    assertThat(afterApproval.stream().map(Event::stringifyContent)).doesNotContain("waiting");
+
+    ImmutableList<Event> afterResult =
+        session.turn(answer("call_1", ImmutableMap.of("status", "ok"), "pendingTool"));
+
     assertThat(model.getRequests()).hasSize(2);
-    assertThat(events.stream().map(Event::stringifyContent)).contains("waiting");
+    assertThat(afterResult.stream().map(Event::stringifyContent)).contains("waiting");
   }
 
   /** Returns a node that runs both agents on its own branch at once, each on its own input. */

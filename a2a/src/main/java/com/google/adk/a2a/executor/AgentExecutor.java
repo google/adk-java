@@ -464,6 +464,10 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
       }
       ImmutableList<Part<?>> parts =
           EventConverter.contentToParts(event.content(), event.partial().orElse(false));
+      // A2A Artifact rejects empty parts, so skip content-less events (e.g. state-only deltas).
+      if (parts.isEmpty()) {
+        return Maybe.empty();
+      }
       Map<String, Object> metadata = new HashMap<>();
       if (event.customMetadata().isPresent()) {
         for (CustomMetadata cm : event.customMetadata().get()) {

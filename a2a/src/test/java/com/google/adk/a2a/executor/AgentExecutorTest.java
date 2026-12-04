@@ -31,18 +31,28 @@ import com.google.adk.a2a.converters.FileUriPolicy;
 import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.apps.App;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.BaseLlmConnection;
+import com.google.adk.models.LlmRequest;
+import com.google.adk.models.LlmResponse;
 import com.google.adk.sessions.BaseSessionService;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
 import com.google.adk.sessions.SessionException;
+import com.google.adk.tools.BaseTool;
+import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.genai.types.Content;
+import com.google.genai.types.FunctionCall;
+import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import io.a2a.server.agentexecution.RequestContext;
 import io.a2a.server.events.EventQueue;
@@ -1094,6 +1104,117 @@ public final class AgentExecutorTest {
     assertThat(statusEvent).isPresent();
     Message finalMessage = statusEvent.get().getStatus().message();
     assertThat(finalMessage).isNull();
+  }
+
+  @Test
+  public void execute_withEmptyLongRunningToolStateDelta_skipsEmptyArtifactAndCompletes() {
+    BaseTool pendingTool =
+        new BaseTool("pending_tool", "Long-running tool.", /* isLongRunning= */ true) {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name(name()).build());
+          }
+
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext toolContext) {
+            toolContext.state().put("lro_started", true);
+            return Single.just(ImmutableMap.of());
+          }
+        };
+    BaseLlm singleCallLlm =
+        new BaseLlm("test-model") {
+          @Override
+          public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
+            return Flowable.just(
+                LlmResponse.builder()
+                    .content(
+                        Content.builder()
+                            .role("model")
+                            .parts(
+                                Part.builder()
+                                    .functionCall(
+                                        FunctionCall.builder()
+                                            .id("lro-1")
+                                            .name("pending_tool")
+                                            .args(ImmutableMap.of())
+                                            .build())
+                                    .build())
+                            .build())
+                    .build());
+          }
+
+          @Override
+          public BaseLlmConnection connect(LlmRequest llmRequest) {
+            throw new UnsupportedOperationException();
+          }
+        };
+    LlmAgent lroAgent =
+        LlmAgent.builder()
+            .name("lro_agent")
+            .model(singleCallLlm)
+            .tools(ImmutableList.of(pendingTool))
+            .build();
+    InMemorySessionService sessionService = new InMemorySessionService();
+    AgentExecutor executor =
+        new AgentExecutor.Builder()
+            .app(App.builder().name(APP_NAME).rootAgent(lroAgent).build())
+            .sessionService(sessionService)
+            .artifactService(new InMemoryArtifactService())
+            .agentExecutorConfig(AgentExecutorConfig.builder().build())
+            .build();
+
+    RequestContext ctx = createRequestContext();
+    executor.execute(ctx, eventQueue);
+
+    ImmutableList<TaskArtifactUpdateEvent> artifactEvents =
+        enqueuedEvents.stream()
+            .filter(e -> e instanceof TaskArtifactUpdateEvent)
+            .map(e -> (TaskArtifactUpdateEvent) e)
+            .collect(toImmutableList());
+    assertThat(artifactEvents).hasSize(1);
+    assertThat(lastFinalState()).isEqualTo(TaskState.COMPLETED);
+    String contextId = ctx.getContextId();
+    Session stored =
+        sessionService
+            .getSession(APP_NAME, "A2A_USER_" + contextId, contextId, Optional.empty())
+            .blockingGet();
+    assertThat(stored.state()).containsEntry("lro_started", true);
+    ImmutableList<Event> deltaEvents =
+        stored.immutableEvents().stream()
+            .filter(e -> e.content().isEmpty())
+            .collect(toImmutableList());
+    assertThat(deltaEvents).hasSize(1);
+    assertThat(deltaEvents.get(0).actions().stateDelta()).containsEntry("lro_started", true);
+  }
+
+  @Test
+  public void execute_withLeadingContentlessEvent_preservesFirstArtifactAppendFalse() {
+    Event deltaOnlyEvent =
+        Event.builder()
+            .id("delta-1")
+            .author("agent")
+            .actions(EventActions.builder().stateDelta(ImmutableMap.of("k", "v")).build())
+            .build();
+    Event textEvent =
+        Event.builder()
+            .id("text-1")
+            .author("agent")
+            .content(Content.fromParts(Part.fromText("hello")))
+            .build();
+    testAgent.setEventsToEmit(Flowable.just(deltaOnlyEvent, textEvent));
+    AgentExecutor executor = executorWith(new InMemorySessionService());
+
+    executor.execute(createRequestContext(), eventQueue);
+
+    ImmutableList<TaskArtifactUpdateEvent> artifactEvents =
+        enqueuedEvents.stream()
+            .filter(e -> e instanceof TaskArtifactUpdateEvent)
+            .map(e -> (TaskArtifactUpdateEvent) e)
+            .collect(toImmutableList());
+    assertThat(artifactEvents).hasSize(1);
+    assertThat(artifactEvents.get(0).isAppend()).isFalse();
+    assertThat(lastFinalState()).isEqualTo(TaskState.COMPLETED);
   }
 
   private static final class TestAgent extends BaseAgent {

@@ -221,7 +221,7 @@ public final class Functions {
           }
           var mergedEvent = maybeMergedEvent.get();
 
-          if (events.size() > 1) {
+          if (events.size() > 1 && !mergedEvent.functionResponses().isEmpty()) {
             return Maybe.just(mergedEvent)
                 .compose(
                     Tracing.<Event>trace("execute_tool (merged)")
@@ -587,7 +587,11 @@ public final class Functions {
                   isLive,
                   toolOtelContext)
               .compose(Tracing.withContext(toolOtelContext))
-              .doOnSuccess(event -> toolExecution.context().setFunctionResponseEvent(event))
+              .doOnSuccess(event -> {
+                if (!event.functionResponses().isEmpty()) {
+                  toolExecution.context().setFunctionResponseEvent(event);
+                }
+              })
               .doOnError(toolExecution::setError);
         },
         ToolExecution::close);
@@ -642,12 +646,9 @@ public final class Functions {
               .flatMapMaybe(finalOptionalResult -> {
                 Map<String, Object> finalFunctionResult = finalOptionalResult.orElse(null);
                 boolean hasNoResult = finalFunctionResult == null || finalFunctionResult.isEmpty();
-                // A long-running tool with no result yet defers its response, so skip the
-                // function-response event to avoid re-invoking the model with a
-                // placeholder. The empty-map case is included because FunctionTool
-                // coerces an absent return into an empty map.
+                // A pending call answers later, so keep only data deltas; no return maps to {}.
                 if (tool.longRunning() && hasNoResult) {
-                  return Maybe.empty();
+                  return Maybe.fromOptional(buildDataDeltaEvent(toolContext, invocationContext));
                 }
                 Event event =
                     buildResponseEvent(tool, finalFunctionResult, toolContext, invocationContext);
@@ -724,6 +725,7 @@ public final class Functions {
         event.actions().toBuilder()
             .stateDelta(new ConcurrentHashMap<>())
             .artifactDelta(new ConcurrentHashMap<>())
+            .deletedArtifactIds(new HashSet<>())
             .skipSummarization(null)
             .build();
     return actions.equals(new EventActions())
@@ -754,16 +756,18 @@ public final class Functions {
       mergedActionsBuilder.merge(event.actions());
     }
 
-    return Optional.of(
+    Event.Builder mergedEventBuilder =
         Event.builder()
             .id(invocationContext.newUuid())
             .invocationId(baseEvent.invocationId())
             .author(baseEvent.author())
             .branch(baseEvent.branch().orElse(null))
-            .content(Content.builder().role(Role.USER).parts(mergedParts).build())
             .actions(mergedActionsBuilder.build())
-            .timestamp(baseEvent.timestamp())
-            .build());
+            .timestamp(baseEvent.timestamp());
+    if (!mergedParts.isEmpty()) {
+      mergedEventBuilder.content(Content.builder().role(Role.USER).parts(mergedParts).build());
+    }
+    return Optional.of(mergedEventBuilder.build());
   }
 
   private static Maybe<Map<String, Object>> maybeInvokeBeforeToolCall(
@@ -876,6 +880,35 @@ public final class Functions {
                 e instanceof RuntimeException || NodeRunner.isWaitSignal(e)
                     ? e
                     : new RuntimeException("Failed to call tool: " + tool.name(), e)));
+  }
+
+  /**
+   * Builds a content-less event carrying data deltas from {@code toolContext} for a deferred
+   * long-running tool, or empty if none were recorded.
+   */
+  private static Optional<Event> buildDataDeltaEvent(
+      ToolContext toolContext, InvocationContext invocationContext) {
+    EventActions actions = toolContext.eventActions();
+    if (actions.stateDelta().isEmpty()
+        && actions.artifactDelta().isEmpty()
+        && actions.deletedArtifactIds().isEmpty()) {
+      return Optional.empty();
+    }
+    EventActions dataDeltas =
+        EventActions.builder()
+            .stateDelta(actions.stateDelta())
+            .artifactDelta(actions.artifactDelta())
+            .deletedArtifactIds(new HashSet<>(actions.deletedArtifactIds()))
+            .build();
+    return Optional.of(
+        Event.builder()
+            .id(invocationContext.newUuid())
+            .timestamp(invocationContext.now().toEpochMilli())
+            .invocationId(invocationContext.invocationId())
+            .author(invocationContext.agent().name())
+            .branch(invocationContext.branch().orElse(null))
+            .actions(dataDeltas)
+            .build());
   }
 
   private static Event buildResponseEvent(
