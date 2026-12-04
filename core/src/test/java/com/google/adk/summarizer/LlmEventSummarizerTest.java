@@ -222,6 +222,36 @@ public class LlmEventSummarizerTest {
     assertThat(llmRequest.contents().get(0).parts().get().get(0).text()).hasValue(expectedPrompt);
   }
 
+  @Test
+  public void summarizeEvents_truncatesLargeToolContentInPrompt() {
+    String large = "x".repeat(3000);
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            createFunctionCallEvent(1L, "id1", "search", ImmutableMap.of("q", large)),
+            createFunctionResponseEvent(2L, "id2", "search", ImmutableMap.of("r", large)));
+    LlmResponse mockLlmResponse =
+        LlmResponse.builder()
+            .content(Content.builder().parts(ImmutableList.of(Part.fromText("Summary"))).build())
+            .build();
+    when(mockLlm.generateContent(any(LlmRequest.class), eq(false)))
+        .thenReturn(Flowable.just(mockLlmResponse));
+
+    var unused = summarizer.summarizeEvents(events).blockingGet();
+
+    // Each JSON value is 3,008 characters long: its first 2,000 are kept.
+    String kept = "x".repeat(2000 - "{\"q\":\"".length());
+    String expectedHistory =
+        "model: [FUNCTION_CALL: search({\"q\":\""
+            + kept
+            + "... [truncated 1008 chars])]\n"
+            + "model: [FUNCTION_RESPONSE: search -> {\"r\":\""
+            + kept
+            + "... [truncated 1008 chars]]";
+    verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
+    assertThat(llmRequestCaptor.getValue().contents().get(0).parts().get().get(0).text())
+        .hasValue(DEFAULT_PROMPT_TEMPLATE.replace("{conversation_history}", expectedHistory));
+  }
+
   private Event createEvent(long timestamp, String text, String author) {
     return Event.builder()
         .timestamp(timestamp)
