@@ -77,6 +77,10 @@ import com.google.adk.testing.TestLlm;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
 import com.google.adk.tools.FunctionTool;
+import com.google.adk.workflow.Edge;
+import com.google.adk.workflow.JoinNode;
+import com.google.adk.workflow.Start;
+import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -90,6 +94,7 @@ import io.opentelemetry.sdk.testing.junit4.OpenTelemetryRule;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
+import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -510,6 +515,126 @@ public final class RunnerResumabilityTest {
     // Both answered: the model is re-invoked and summarizes.
     assertThat(testLlm.getRequests()).hasSize(2);
     assertThat(simplifyEvents(afterSecondAnswer)).contains("root_agent: both approved");
+  }
+
+  // Three parallel long-running calls stay paused until all three are answered, even after the
+  // call event moves past the last two events.
+  @Test
+  public void runAsync_withThreeLongRunningCalls_pausesUntilAllThreeAnswered() {
+    TestLlm testLlm =
+        createTestLlm(
+            pendingCalls("call_a", "call_b", "call_c"),
+            createTextLlmResponse("all three completed"));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).name("root_agent").tools(pendingFunctionTool()).build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    runTurn(runner, session, "start");
+    assertThat(testLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterFirstAnswer =
+        answerCall(runner, session, "call_a", "pendingTool", ImmutableMap.of("message", "a"));
+    assertThat(afterFirstAnswer).isEmpty();
+    assertThat(testLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterSecondAnswer =
+        answerCall(runner, session, "call_b", "pendingTool", ImmutableMap.of("message", "b"));
+    assertThat(afterSecondAnswer).isEmpty();
+    assertThat(testLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterThirdAnswer =
+        answerCall(runner, session, "call_c", "pendingTool", ImmutableMap.of("message", "c"));
+    assertThat(testLlm.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(afterThirdAnswer)).contains("root_agent: all three completed");
+    assertEndOfAgent(afterThirdAnswer, "root_agent");
+  }
+
+  // A parent that transferred to a sub-agent stays open while the sub-agent's parallel calls pause
+  // silently across partial answers.
+  @Test
+  public void runAsync_transferredSubAgentWithThreeLongRunningCalls_pausesUntilAllThreeAnswered() {
+    TestLlm subLlm =
+        createTestLlm(
+            pendingCalls("call_a", "call_b", "call_c"),
+            createTextLlmResponse("sub completed all three"));
+    LlmAgent subAgent =
+        createTestAgentBuilder(subLlm).name("sub_agent").tools(pendingFunctionTool()).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(createTestLlm(transferTo("sub_agent")))
+            .name("root_agent")
+            .subAgents(subAgent)
+            .build();
+    Runner runner = resumableRunner(rootAgent);
+    Session session = newSession(runner);
+
+    runTurn(runner, session, "start");
+    assertThat(subLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterFirstAnswer =
+        answerCall(runner, session, "call_a", "pendingTool", ImmutableMap.of("message", "a"));
+    assertThat(afterFirstAnswer).isEmpty();
+    assertThat(subLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterSecondAnswer =
+        answerCall(runner, session, "call_b", "pendingTool", ImmutableMap.of("message", "b"));
+    assertThat(afterSecondAnswer).isEmpty();
+    assertThat(subLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterThirdAnswer =
+        answerCall(runner, session, "call_c", "pendingTool", ImmutableMap.of("message", "c"));
+    assertThat(subLlm.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(afterThirdAnswer)).contains("sub_agent: sub completed all three");
+    assertEndOfAgent(afterThirdAnswer, "sub_agent");
+    assertEndOfAgent(afterThirdAnswer, "root_agent");
+  }
+
+  // Under a ParallelAgent, a peer transfer target runs on a descendant sub-branch; its ancestors
+  // stay open across partial answers while the sibling branch still finishes.
+  @Test
+  public void runAsync_peerTransferUnderParallelAgent_pausesUntilAllCallsAnswered() {
+    TestLlm subBLlm =
+        createTestLlm(
+            pendingCalls("call_a", "call_b", "call_c"),
+            createTextLlmResponse("peer completed all three"));
+    LlmAgent subA =
+        createTestAgentBuilder(createTestLlm(transferTo("sub_b"))).name("sub_a").build();
+    LlmAgent subB =
+        createTestAgentBuilder(subBLlm).name("sub_b").tools(pendingFunctionTool()).build();
+    LlmAgent coordinator =
+        createTestAgentBuilder(createTestLlm(transferTo("sub_a")))
+            .name("coordinator")
+            .subAgents(subA, subB)
+            .build();
+    LlmAgent sibling = textAgent("sibling", "sibling done");
+    ParallelAgent parallel =
+        ParallelAgent.builder().name("parallel").subAgents(coordinator, sibling).build();
+    Runner runner = resumableRunner(parallel);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+    assertThat(subBLlm.getRequests()).hasSize(1);
+    assertEndOfAgent(turn1, "sibling");
+    assertNoEndOfAgent(turn1, "coordinator");
+    assertNoEndOfAgent(turn1, "parallel");
+
+    ImmutableList<Event> afterFirstAnswer =
+        answerCall(runner, session, "call_a", "pendingTool", ImmutableMap.of("message", "a"));
+    assertThat(afterFirstAnswer).isEmpty();
+    assertThat(subBLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterSecondAnswer =
+        answerCall(runner, session, "call_b", "pendingTool", ImmutableMap.of("message", "b"));
+    assertThat(afterSecondAnswer).isEmpty();
+    assertThat(subBLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterThirdAnswer =
+        answerCall(runner, session, "call_c", "pendingTool", ImmutableMap.of("message", "c"));
+    assertThat(subBLlm.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(afterThirdAnswer)).contains("sub_b: peer completed all three");
+    assertEndOfAgent(afterThirdAnswer, "sub_b");
+    assertEndOfAgent(afterThirdAnswer, "coordinator");
+    assertEndOfAgent(afterThirdAnswer, "parallel");
   }
 
   // A long-running tool that returns a value resolves in-turn, so the flow summarizes, not pauses.
@@ -2349,6 +2474,195 @@ public final class RunnerResumabilityTest {
     assertThat(simplifyResumableEvents(eventsAfterConfirmation))
         .containsExactly("agent: Tool was disabled before resume.", "agent: end_of_agent")
         .inOrder();
+  }
+
+  // A JoinNode merges its branches back to the root branch; an LlmAgent after the join still emits
+  // endOfAgent=true even while an unrelated sibling workflow branch is paused on an LRO.
+  @Test
+  public void runAsync_workflowJoinWithPausedSiblingBranch_emitsEndOfAgentForJoinedAgent() {
+    LlmAgent asker = pausingAgent("asker", pauseThenSay("lro_1", "asker done"));
+    LlmAgent fastA = textAgent("fast_a", "a");
+    LlmAgent fastB = textAgent("fast_b", "b");
+    JoinNode join = JoinNode.create("join");
+    LlmAgent summarizer = textAgent("summarizer", "summary");
+    Workflow workflow =
+        Workflow.builder()
+            .name("wf")
+            .edges(
+                new Edge(Start.INSTANCE, asker),
+                new Edge(Start.INSTANCE, fastA),
+                new Edge(Start.INSTANCE, fastB),
+                new Edge(fastA, join),
+                new Edge(fastB, join),
+                new Edge(join, summarizer))
+            .build();
+    Runner runner =
+        Runner.builder()
+            .scheduler(Schedulers.trampoline())
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootNode(workflow)
+                    .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+                    .build())
+            .build();
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+
+    assertEndOfAgent(turn1, "summarizer");
+    assertNoEndOfAgent(turn1, "asker");
+  }
+
+  // A parallel sibling whose tool response shares a call ID must not mark another branch's
+  // unanswered long-running call as answered, either on the branch or in an enclosing workflow.
+  @Test
+  public void runAsync_parallelSiblingSharingCallId_withholdsEndOfAgentUntilOwnCallsAnswered() {
+    TestLlm llmA =
+        createTestLlm(pendingCalls("call_1", "call_2"), createTextLlmResponse("agent_a done"));
+    TestLlm llmB =
+        createTestLlm(
+            createFunctionCallLlmResponse("call_1", "echoTool", ImmutableMap.of("message", "b")),
+            createTextLlmResponse("agent_b done"));
+    TestLlm llmNext = createTestLlm(createTextLlmResponse("next done"));
+    LlmAgent agentA =
+        createTestAgentBuilder(llmA).name("agent_a").tools(pendingFunctionTool()).build();
+    LlmAgent agentB =
+        createTestAgentBuilder(llmB)
+            .name("agent_b")
+            .tools(FunctionTool.create(Tools.class, "echoTool"))
+            .build();
+    ParallelAgent parallel =
+        ParallelAgent.builder()
+            .name("parallel")
+            .scheduler(Schedulers.trampoline())
+            .subAgents(agentA, agentB)
+            .build();
+    SequentialAgent seq =
+        SequentialAgent.builder()
+            .name("seq")
+            .subAgents(parallel, createTestAgentBuilder(llmNext).name("next").build())
+            .build();
+    Runner runner = resumableRunner(seq);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+    assertEndOfAgent(turn1, "agent_b");
+    assertNoEndOfAgent(turn1, "agent_a");
+    assertNoEndOfAgent(turn1, "seq");
+    assertThat(llmNext.getRequests()).isEmpty();
+
+    ImmutableList<Event> afterCall2 =
+        answerCall(runner, session, "call_2", "pendingTool", ImmutableMap.of("message", "2"));
+    assertThat(afterCall2).isEmpty();
+    assertThat(llmA.getRequests()).hasSize(1);
+    assertThat(llmNext.getRequests()).isEmpty();
+  }
+
+  // A later step reusing a call ID already answered in an earlier step must still withhold
+  // endOfAgent until the re-issued call receives its own response.
+  @Test
+  public void
+      runAsync_reusedLongRunningCallIdAcrossSteps_withholdsEndOfAgentUntilNewCallAnswered() {
+    TestLlm llm =
+        createTestLlm(
+            pendingCalls("call_1"),
+            pendingCalls("call_1", "call_2"),
+            createTextLlmResponse("all steps done"));
+    Runner runner = resumableRunner(pausingAgent("agent", llm));
+    Session session = newSession(runner);
+
+    runTurn(runner, session, "start");
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> step2 =
+        answerCall(runner, session, "call_1", "pendingTool", ImmutableMap.of("message", "step1"));
+    assertThat(llm.getRequests()).hasSize(2);
+    assertNoEndOfAgent(step2, "agent");
+
+    ImmutableList<Event> afterCall2 =
+        answerCall(runner, session, "call_2", "pendingTool", ImmutableMap.of("message", "step2-2"));
+    assertThat(afterCall2).isEmpty();
+    assertThat(llm.getRequests()).hasSize(2);
+
+    ImmutableList<Event> afterReusedCall1 =
+        answerCall(runner, session, "call_1", "pendingTool", ImmutableMap.of("message", "step2-1"));
+    assertThat(llm.getRequests()).hasSize(3);
+    assertThat(simplifyResumableEvents(afterReusedCall1))
+        .containsExactly("agent: all steps done", "agent: end_of_agent")
+        .inOrder();
+  }
+
+  // A mixed model turn calling both a long-running tool and a regular tool clears the regular call
+  // via its agent-authored response so an enclosing SequentialAgent advances once the LRO finishes.
+  @Test
+  public void runAsync_mixedLongRunningAndRegularCallInSequentialAgent_advancesAfterLroAnswered() {
+    LlmResponse mixedTurn =
+        createLlmResponse(
+            Content.builder()
+                .role("model")
+                .parts(
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("lro_1")
+                                .name("pendingTool")
+                                .args(ImmutableMap.of("message", "wait")))
+                        .build(),
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("reg_1")
+                                .name("echoTool")
+                                .args(ImmutableMap.of("message", "now")))
+                        .build())
+                .build());
+    TestLlm llmFirst = createTestLlm(mixedTurn, createTextLlmResponse("first done"));
+    TestLlm llmSecond = createTestLlm(createTextLlmResponse("second done"));
+    LlmAgent first =
+        createTestAgentBuilder(llmFirst)
+            .name("first")
+            .tools(pendingFunctionTool(), FunctionTool.create(Tools.class, "echoTool"))
+            .build();
+    SequentialAgent seq =
+        SequentialAgent.builder()
+            .name("seq")
+            .subAgents(first, createTestAgentBuilder(llmSecond).name("second").build())
+            .build();
+    Runner runner = resumableRunner(seq);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+    assertNoEndOfAgent(turn1, "first");
+    assertNoEndOfAgent(turn1, "seq");
+    assertThat(llmSecond.getRequests()).isEmpty();
+
+    ImmutableList<Event> turn2 =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("message", "ready"));
+    assertThat(simplifyResumableEvents(turn2))
+        .containsExactly(
+            "first: first done",
+            "first: end_of_agent",
+            "seq: agent_state={current_sub_agent=second}",
+            "second: second done",
+            "second: end_of_agent",
+            "seq: end_of_agent")
+        .inOrder();
+  }
+
+  private static LlmResponse pendingCalls(String... ids) {
+    ImmutableList.Builder<Part> parts = ImmutableList.builder();
+    for (String id : ids) {
+      parts.add(
+          Part.builder()
+              .functionCall(
+                  FunctionCall.builder()
+                      .id(id)
+                      .name("pendingTool")
+                      .args(ImmutableMap.of("message", id)))
+              .build());
+    }
+    return createLlmResponse(Content.builder().role("model").parts(parts.build()).build());
   }
 
   private static BaseToolset contextFilteredConfirmingEchoToolset(

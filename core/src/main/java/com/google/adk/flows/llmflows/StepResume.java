@@ -306,30 +306,25 @@ final class StepResume {
    * two-event window can see.
    */
   private static boolean pauseLeftCallsUnanswered(InvocationContext context, List<Event> events) {
-    Set<String> awaited = new HashSet<>();
-    for (int i = 0; i < events.size() - 1; i++) {
+    Set<String> unanswered = new HashSet<>();
+    for (int i = 0; i < events.size(); i++) {
       Event event = events.get(i);
-      if (!context.shouldPauseInvocation(event)) {
-        continue;
+      if (!unanswered.isEmpty()) {
+        for (FunctionResponse response : event.functionResponses()) {
+          response.id().ifPresent(unanswered::remove);
+        }
       }
-      // Union, as in Python: every call on a pausing event plus its long-running ids. A different
-      // rule from shouldPauseInvocation's, which intersects the two.
-      for (FunctionCall call : event.functionCalls()) {
-        call.id().ifPresent(awaited::add);
-      }
-      awaited.addAll(event.longRunningToolIds().orElse(ImmutableSet.of()));
-    }
-    if (awaited.isEmpty()) {
-      return false;
-    }
-    Set<String> answered = new HashSet<>();
-    for (Event event : events) {
-      for (FunctionResponse response : event.functionResponses()) {
-        response.id().ifPresent(answered::add);
+      if (i < events.size() - 1 && context.shouldPauseInvocation(event)) {
+        // Union, as in Python: every call on a pausing event plus its long-running ids. A different
+        // rule from shouldPauseInvocation's, which intersects the two.
+        for (FunctionCall call : event.functionCalls()) {
+          call.id().ifPresent(unanswered::add);
+        }
+        unanswered.addAll(event.longRunningToolIds().orElse(ImmutableSet.of()));
       }
     }
     // A partially answered pause keeps waiting.
-    return !answered.containsAll(awaited);
+    return !unanswered.isEmpty();
   }
 
   /**

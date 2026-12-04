@@ -1346,6 +1346,23 @@ public final class InvocationContextTest {
         .build();
   }
 
+  private static Event mixedLongRunningAndRegularCallEvent() {
+    return Event.builder()
+        .id("m-mixed")
+        .invocationId("inv")
+        .author("root")
+        .content(
+            Content.fromParts(
+                Part.builder()
+                    .functionCall(FunctionCall.builder().id("lro_1").name("pending").build())
+                    .build(),
+                Part.builder()
+                    .functionCall(FunctionCall.builder().id("reg_1").name("echo").build())
+                    .build()))
+        .longRunningToolIds(ImmutableSet.of("lro_1"))
+        .build();
+  }
+
   private static Event functionResponseEvent(String id, String name) {
     return Event.builder()
         .id("r-" + id)
@@ -1365,41 +1382,28 @@ public final class InvocationContextTest {
   }
 
   @Test
-  public void lastEventsPauseInvocation_callInsideWindow_returnsTrue() {
+  public void hasUnansweredLongRunningCallOnBranch_partiallyAnswered_returnsTrue() {
     Session eventSession = Session.builder("s").build();
     eventSession.addEvent(twoLongRunningCallsEvent());
     eventSession.addEvent(functionResponseEvent("a", "approve_a"));
     InvocationContext context = resumableContext(eventSession, "inv");
 
-    assertThat(context.lastEventsPauseInvocation()).isTrue();
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
   }
 
   @Test
-  public void lastEventsPauseInvocation_callPushedOutOfWindow_returnsFalse() {
+  public void hasUnansweredLongRunningCallOnBranch_allAnswered_returnsFalse() {
     Session eventSession = Session.builder("s").build();
     eventSession.addEvent(twoLongRunningCallsEvent());
     eventSession.addEvent(functionResponseEvent("a", "approve_a"));
     eventSession.addEvent(functionResponseEvent("b", "approve_b"));
     InvocationContext context = resumableContext(eventSession, "inv");
 
-    assertThat(context.lastEventsPauseInvocation()).isFalse();
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isFalse();
   }
 
-  // Python looks only at whether the event carries a long-running call, never at whether it was
-  // answered, so a fully answered call still inside the window pauses.
   @Test
-  public void lastEventsPauseInvocation_answeredCallInsideWindow_returnsTrue() {
-    Session eventSession = Session.builder("s").build();
-    eventSession.addEvent(longRunningCallEvent("c1", "approve_c1"));
-    eventSession.addEvent(functionResponseEvent("c1", "approve_c1"));
-    InvocationContext context = resumableContext(eventSession, "inv");
-
-    assertThat(context.lastEventsPauseInvocation()).isTrue();
-  }
-
-  // The converse: an unanswered call older than the two-event window does not pause, as in Python.
-  @Test
-  public void lastEventsPauseInvocation_unansweredCallOlderThanWindow_returnsFalse() {
+  public void hasUnansweredLongRunningCallOnBranch_olderThanTwoEvents_returnsTrue() {
     Session eventSession = Session.builder("s").build();
     eventSession.addEvent(twoLongRunningCallsEvent());
     eventSession.addEvent(
@@ -1408,18 +1412,229 @@ public final class InvocationContextTest {
         agentEvent("inv", "root", null, Content.fromParts(Part.fromText("still here"))));
     InvocationContext context = resumableContext(eventSession, "inv");
 
-    assertThat(context.lastEventsPauseInvocation()).isFalse();
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
   }
 
   @Test
-  public void lastEventsPauseInvocation_noCall_returnsFalse() {
+  public void hasUnansweredLongRunningCallOnBranch_descendantSubBranchCall_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(
+        longRunningCallEvent("c1", "approve_c1").toBuilder().branch("parallel.mine.child").build());
+    InvocationContext context =
+        resumableContext(eventSession, "inv").toBuilder().branch("parallel.mine").build();
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
+  }
+
+  @Test
+  public void
+      hasUnansweredLongRunningCallOnBranch_unansweredRegularCallOnPausingEvent_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(mixedLongRunningAndRegularCallEvent());
+    eventSession.addEvent(functionResponseEvent("lro_1", "pending"));
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_mixedCallsAnsweredByAgentAndUser_returnsFalse() {
+    Session eventSession = Session.builder("s").build();
+    NodeInfo nodeInfo = NodeInfo.builder().path("wf@1/step@1").build();
+    eventSession.addEvent(
+        mixedLongRunningAndRegularCallEvent().toBuilder()
+            .branch("parallel.step")
+            .nodeInfo(nodeInfo)
+            .build());
+    eventSession.addEvent(
+        functionResponseEvent("reg_1", "echo").toBuilder()
+            .author("root")
+            .branch("parallel.step")
+            .nodeInfo(nodeInfo)
+            .build());
+    eventSession.addEvent(
+        functionResponseEvent("lro_1", "pending").toBuilder().branch("parallel.step").build());
+    InvocationContext context =
+        resumableContext(eventSession, "inv").toBuilder()
+            .branch("parallel.step")
+            .nodePath("wf@1/step@1")
+            .build();
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isFalse();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_extraLongRunningIdOnly_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    Event event =
+        longRunningCallEvent("c1", "approve_c1").toBuilder()
+            .longRunningToolIds(ImmutableSet.of("c1", "extra_lro"))
+            .build();
+    eventSession.addEvent(event);
+    eventSession.addEvent(functionResponseEvent("c1", "approve_c1"));
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_otherBranchCall_returnsFalse() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(
+        longRunningCallEvent("c1", "approve_c1").toBuilder().branch("parallel.mine_2").build());
+    InvocationContext context =
+        resumableContext(eventSession, "inv").toBuilder().branch("parallel.mine").build();
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isFalse();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_siblingWorkflowNodeCall_returnsFalse() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(
+        longRunningCallEvent("c1", "approve_c1").toBuilder()
+            .branch("asker@1")
+            .nodeInfo(NodeInfo.builder().path("wf@1/asker@1").build())
+            .build());
+    InvocationContext context =
+        resumableContext(eventSession, "inv").toBuilder().nodePath("wf@1/summarizer@1").build();
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isFalse();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_descendantWorkflowNodeCall_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(
+        longRunningCallEvent("c1", "approve_c1").toBuilder()
+            .branch("helper@c1")
+            .nodeInfo(NodeInfo.builder().path("wf@1/parent@1/helper@c1").build())
+            .build());
+    InvocationContext context =
+        resumableContext(eventSession, "inv").toBuilder().nodePath("wf@1/parent@1").build();
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_reusedCallIdAfterEarlierAnswer_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(longRunningCallEvent("c1", "approve_c1"));
+    eventSession.addEvent(functionResponseEvent("c1", "approve_c1"));
+    eventSession.addEvent(
+        longRunningCallEvent("c1", "approve_c1").toBuilder().id("m-c1-2").build());
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_siblingResponseOnParentScope_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(
+        longRunningCallEvent("c1", "approve_c1").toBuilder()
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .build());
+    eventSession.addEvent(
+        functionResponseEvent("c1", "echo").toBuilder()
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .build());
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_notResumable_returnsFalse() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(longRunningCallEvent("c1", "approve_c1"));
+    InvocationContext context =
+        InvocationContext.builder()
+            .sessionService(mockSessionService)
+            .artifactService(mockArtifactService)
+            .agent(mockAgent)
+            .session(eventSession)
+            .invocationId("inv")
+            .build();
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isFalse();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_noCall_returnsFalse() {
     Session eventSession = Session.builder("s").build();
     eventSession.addEvent(agentEvent("inv", "user", null, Content.fromParts(Part.fromText("hi"))));
     eventSession.addEvent(
         agentEvent("inv", "root", null, Content.fromParts(Part.fromText("answer"))));
     InvocationContext context = resumableContext(eventSession, "inv");
 
-    assertThat(context.lastEventsPauseInvocation()).isFalse();
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isFalse();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallIn_unansweredRegularCallOnPausingEvent_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(mixedLongRunningAndRegularCallEvent());
+    eventSession.addEvent(functionResponseEvent("lro_1", "pending"));
+    BaseAgent root = LlmAgent.builder().name("root").build();
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallIn(root)).isTrue();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallIn_siblingBranchUserResponse_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(
+        longRunningCallEvent("c1", "approve_c1").toBuilder()
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .build());
+    eventSession.addEvent(
+        functionResponseEvent("c1", "approve_c1").toBuilder().branch("parallel.agent_b").build());
+    BaseAgent agentA = LlmAgent.builder().name("agent_a").build();
+    InvocationContext context =
+        resumableContext(eventSession, "inv").toBuilder().branch("parallel.agent_a").build();
+
+    assertThat(context.hasUnansweredLongRunningCallIn(agentA)).isTrue();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallIn_otherParallelWorkerInstance_returnsFalse() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(
+        longRunningCallEvent("c1", "approve_c1").toBuilder()
+            .author("step")
+            .branch("seq@1")
+            .nodeInfo(NodeInfo.builder().path("wf@1/seq@1").build())
+            .build());
+    BaseAgent step = LlmAgent.builder().name("step").build();
+    InvocationContext context =
+        resumableContext(eventSession, "inv").toBuilder()
+            .branch("seq@2")
+            .nodePath("wf@1/seq@2")
+            .build();
+
+    assertThat(context.hasUnansweredLongRunningCallIn(step)).isFalse();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallIn_notResumable_returnsFalse() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(longRunningCallEvent("c1", "approve_c1"));
+    BaseAgent root = LlmAgent.builder().name("root").build();
+    InvocationContext context =
+        InvocationContext.builder()
+            .sessionService(mockSessionService)
+            .artifactService(mockArtifactService)
+            .agent(mockAgent)
+            .session(eventSession)
+            .invocationId("inv")
+            .build();
+
+    assertThat(context.hasUnansweredLongRunningCallIn(root)).isFalse();
   }
 
   @Test
