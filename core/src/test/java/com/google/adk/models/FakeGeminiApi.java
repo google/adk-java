@@ -28,6 +28,7 @@ import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
+import com.google.genai.types.HttpOptions;
 import com.google.genai.types.Part;
 import java.io.IOException;
 import java.time.Duration;
@@ -62,7 +63,8 @@ final class FakeGeminiApi implements Interceptor {
   enum Kind {
     GENERATE,
     CREATE_CACHE,
-    DELETE_CACHE
+    DELETE_CACHE,
+    LIVE_CONNECT
   }
 
   private static final ObjectMapper objectMapper = new ObjectMapper();
@@ -84,13 +86,21 @@ final class FakeGeminiApi implements Interceptor {
     return client(/* vertexAi= */ false);
   }
 
+  /** Returns a Gemini API client served by this fake, with {@code httpOptions}. */
+  Client client(HttpOptions httpOptions) {
+    return clientBuilder(/* vertexAi= */ false).httpOptions(httpOptions).build();
+  }
+
   private Client client(boolean vertexAi) {
+    return clientBuilder(vertexAi).build();
+  }
+
+  private Client.Builder clientBuilder(boolean vertexAi) {
     OkHttpClient httpClient = new OkHttpClient.Builder().addInterceptor(this).build();
     return Client.builder()
         .apiKey("test-api-key")
         .vertexAI(vertexAi)
-        .clientOptions(ClientOptions.builder().customHttpClient(httpClient).build())
-        .build();
+        .clientOptions(ClientOptions.builder().customHttpClient(httpClient).build());
   }
 
   /** Returns a Vertex AI client served by this fake. */
@@ -184,6 +194,9 @@ final class FakeGeminiApi implements Interceptor {
       call = callCreateCache(path, body, request.headers());
     } else if (request.method().equals("DELETE") && path.contains("/cachedContents/")) {
       call = callDeleteCache(path, body, request.headers());
+    } else if (path.startsWith("/ws/")) {
+      // Refusing the upgrade records the connection and fails it without a server.
+      call = new Call(Kind.LIVE_CONNECT, path, body, request.headers(), 404, error(404));
     } else {
       throw new IOException("Unexpected request: " + request.method() + " " + path);
     }

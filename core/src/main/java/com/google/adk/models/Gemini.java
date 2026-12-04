@@ -52,7 +52,8 @@ import org.slf4j.LoggerFactory;
  * Represents the Gemini Generative AI model.
  *
  * <p>This class provides methods for interacting with the Gemini model, including standard
- * request-response generation and establishing persistent bidirectional connections.
+ * request-response generation and establishing persistent bidirectional connections. On the Gemini
+ * API, requests use {@code v1beta} unless the client or the request sets an API version.
  */
 public class Gemini extends BaseLlm {
 
@@ -77,6 +78,12 @@ public class Gemini extends BaseLlm {
               "gemini-4-hydrogen");
 
   private static final Pattern PINNED_VERSION_SUFFIX = Pattern.compile("-\\d+$");
+
+  /**
+   * The Gemini API version ADK requests when a client has none configured. The SDK's default,
+   * {@code v1}, has no Live API, context caching, speech output or {@code -latest} model aliases.
+   */
+  private static final String GEMINI_API_VERSION = "v1beta";
 
   private static OkHttpClient prepareHttpClient(@Nullable ExecutorService executorService) {
     OkHttpClient client =
@@ -125,6 +132,8 @@ public class Gemini extends BaseLlm {
   private final Client apiClient;
   // True when apiClient already sends ADK's tracking tag.
   private final boolean clientSendsTrackingHeaders;
+  // The API version requested on calls that set none, or null to keep apiClient's own.
+  private final @Nullable String requestApiVersion;
 
   /**
    * Constructs a new Gemini instance. Each generate request sent through {@code apiClient} carries
@@ -145,6 +154,8 @@ public class Gemini extends BaseLlm {
     super(modelName);
     this.apiClient = Objects.requireNonNull(apiClient, "apiClient cannot be null");
     this.clientSendsTrackingHeaders = clientSendsTrackingHeaders;
+    this.requestApiVersion =
+        !apiClient.vertexAI() && apiClient.isDefaultApiVersion() ? GEMINI_API_VERSION : null;
   }
 
   /**
@@ -296,7 +307,7 @@ public class Gemini extends BaseLlm {
     if (preparedRequest.cacheConfig().isEmpty()) {
       return sendRequest(effectiveModelName, preparedRequest, stream, /* cacheMetadata= */ null);
     }
-    return new GeminiContextCacheManager(apiClient, effectiveModelName)
+    return new GeminiContextCacheManager(apiClient, effectiveModelName, requestApiVersion)
         .handleContextCaching(preparedRequest)
         .flatMapPublisher(
             cached -> sendRequest(effectiveModelName, cached.request(), stream, cached.metadata()));
@@ -321,6 +332,7 @@ public class Gemini extends BaseLlm {
     if (!clientSendsTrackingHeaders) {
       config = withTrackingHeaders(config, apiClient.vertexAI());
     }
+    config = withRequestApiVersion(config);
     if (stream) {
       logger.debug("Sending streaming generateContent request to model {}", effectiveModelName);
       CompletableFuture<ResponseStream<GenerateContentResponse>> streamFuture =
@@ -358,6 +370,28 @@ public class Gemini extends BaseLlm {
                             httpOptions.baseUrl().orElse(null), vertexAi, System::getenv)))
                 .build())
         .build();
+  }
+
+  /** Returns {@code config} with {@link #requestApiVersion} in its HTTP options, if one applies. */
+  private @Nullable GenerateContentConfig withRequestApiVersion(
+      @Nullable GenerateContentConfig config) {
+    if (requestApiVersion == null) {
+      return config;
+    }
+    GenerateContentConfig base = config != null ? config : GenerateContentConfig.builder().build();
+    return base.toBuilder()
+        .httpOptions(withApiVersion(base.httpOptions().orElse(null), requestApiVersion))
+        .build();
+  }
+
+  /** Returns {@code httpOptions} with {@code apiVersion} set, unless they already set one. */
+  static HttpOptions withApiVersion(@Nullable HttpOptions httpOptions, String apiVersion) {
+    if (httpOptions == null) {
+      return HttpOptions.builder().apiVersion(apiVersion).build();
+    }
+    return httpOptions.apiVersion().isPresent()
+        ? httpOptions
+        : httpOptions.toBuilder().apiVersion(apiVersion).build();
   }
 
   /**
@@ -515,16 +549,21 @@ public class Gemini extends BaseLlm {
 
   /**
    * Returns the request's live config with tools and safety settings from its generate content
-   * config, as in ADK Python's connect. Built-in tools such as Google Search are added only to the
-   * generate content config and would otherwise be lost.
+   * config, as in ADK Python's connect, and with {@link #requestApiVersion}, if one applies.
+   * Built-in tools such as Google Search are added only to the generate content config and would
+   * otherwise be lost.
    */
-  private static LiveConnectConfig liveConnectConfigFor(LlmRequest llmRequest) {
+  private LiveConnectConfig liveConnectConfigFor(LlmRequest llmRequest) {
     LiveConnectConfig liveConnectConfig = llmRequest.liveConnectConfig();
+    LiveConnectConfig.Builder builder = liveConnectConfig.toBuilder();
+    if (requestApiVersion != null) {
+      builder.httpOptions(
+          withApiVersion(liveConnectConfig.httpOptions().orElse(null), requestApiVersion));
+    }
     if (llmRequest.config().isEmpty()) {
-      return liveConnectConfig;
+      return builder.build();
     }
     GenerateContentConfig config = llmRequest.config().get();
-    LiveConnectConfig.Builder builder = liveConnectConfig.toBuilder();
     config.tools().ifPresent(builder::tools);
     // A safety setting on the live config takes precedence.
     if (liveConnectConfig.safetySettings().isEmpty()) {

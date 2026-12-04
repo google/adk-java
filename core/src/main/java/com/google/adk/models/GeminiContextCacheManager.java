@@ -33,6 +33,7 @@ import com.google.genai.errors.ApiException;
 import com.google.genai.types.CachedContent;
 import com.google.genai.types.Content;
 import com.google.genai.types.CreateCachedContentConfig;
+import com.google.genai.types.DeleteCachedContentConfig;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.HttpOptions;
 import com.google.genai.types.Tool;
@@ -50,6 +51,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ExecutionException;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -72,18 +74,25 @@ final class GeminiContextCacheManager {
 
   private final Client apiClient;
   private final String model;
+  private final @Nullable String requestApiVersion;
   private final InstantSource clock;
 
-  /** Creates a manager for caches of {@code model}, the model the requests are sent to. */
-  GeminiContextCacheManager(Client apiClient, String model) {
-    this(apiClient, model, InstantSource.system());
+  /**
+   * Creates a manager for caches of {@code model}, the model the requests are sent to. Cache calls
+   * that set no API version request {@code requestApiVersion}, or keep the client's version if it
+   * is null.
+   */
+  GeminiContextCacheManager(Client apiClient, String model, @Nullable String requestApiVersion) {
+    this(apiClient, model, requestApiVersion, InstantSource.system());
   }
 
   /** Creates a manager that reads the current time from {@code clock}, for tests. */
   @VisibleForTesting
-  GeminiContextCacheManager(Client apiClient, String model, InstantSource clock) {
+  GeminiContextCacheManager(
+      Client apiClient, String model, @Nullable String requestApiVersion, InstantSource clock) {
     this.apiClient = apiClient;
     this.model = model;
+    this.requestApiVersion = requestApiVersion;
     this.clock = clock;
   }
 
@@ -325,6 +334,9 @@ final class GeminiContextCacheManager {
             .displayName(
                 "adk-cache-" + clock.instant().getEpochSecond() + "-" + contentsCount + "contents");
     HttpOptions createHttpOptions = config.createHttpOptions();
+    if (requestApiVersion != null) {
+      createHttpOptions = Gemini.withApiVersion(createHttpOptions, requestApiVersion);
+    }
     if (createHttpOptions != null) {
       cacheConfig.httpOptions(createHttpOptions);
     }
@@ -428,20 +440,23 @@ final class GeminiContextCacheManager {
   }
 
   private Completable deleteCache(String cacheName) {
+    DeleteCachedContentConfig deleteConfig =
+        requestApiVersion == null
+            ? null
+            : DeleteCachedContentConfig.builder()
+                .httpOptions(Gemini.withApiVersion(null, requestApiVersion))
+                .build();
     return Completable.defer(
-            () ->
-                Completable.fromFuture(
-                    apiClient.async.caches.delete(cacheName, /* config= */ null)))
+            () -> Completable.fromFuture(apiClient.async.caches.delete(cacheName, deleteConfig)))
         .doOnComplete(() -> logger.info("Deleted cache {}.", cacheName))
-        .onErrorComplete(
-            error -> {
-              if (error instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-                return false;
-              }
-              logger.warn("Failed to delete cache {}: {}", cacheName, describe(error));
-              return true;
-            });
+        .onErrorComplete(error -> {
+          if (error instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+            return false;
+          }
+          logger.warn("Failed to delete cache {}: {}", cacheName, describe(error));
+          return true;
+        });
   }
 
   /**

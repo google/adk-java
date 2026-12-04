@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
-/** A local HTTP server that captures the headers a model sends with its client as built. */
+/** A local HTTP server that captures what a model sends with its client as built. */
 final class LocalModelServer {
 
   static final String GENERATE_CONTENT_JSON =
@@ -66,13 +66,33 @@ final class LocalModelServer {
       Function<String, @Nullable GenerateContentConfig> configFor,
       String responseJson)
       throws IOException {
-    AtomicReference<Headers> received = new AtomicReference<>();
+    return sendToLocalServer(modelFor, configFor, responseJson).headers();
+  }
+
+  /**
+   * Like {@link #headersSentToLocalServer(Function, String)}, but returns the path the server
+   * received.
+   */
+  static String pathSentToLocalServer(Function<String, BaseLlm> modelFor, String responseJson)
+      throws IOException {
+    return sendToLocalServer(modelFor, url -> null, responseJson).path();
+  }
+
+  private record Received(String path, Headers headers) {}
+
+  private static Received sendToLocalServer(
+      Function<String, BaseLlm> modelFor,
+      Function<String, @Nullable GenerateContentConfig> configFor,
+      String responseJson)
+      throws IOException {
+    AtomicReference<Received> received = new AtomicReference<>();
     HttpServer server =
         HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
     server.createContext(
         "/",
         exchange -> {
-          received.set(exchange.getRequestHeaders());
+          received.set(
+              new Received(exchange.getRequestURI().getPath(), exchange.getRequestHeaders()));
           byte[] body = responseJson.getBytes(UTF_8);
           exchange.getResponseHeaders().set("Content-Type", "application/json");
           exchange.sendResponseHeaders(200, body.length);

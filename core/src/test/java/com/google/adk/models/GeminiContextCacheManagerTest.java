@@ -78,7 +78,8 @@ public final class GeminiContextCacheManagerTest {
 
   private final FakeGeminiApi api = new FakeGeminiApi();
   private final GeminiContextCacheManager manager =
-      new GeminiContextCacheManager(api.client(), MODEL, InstantSource.fixed(NOW));
+      new GeminiContextCacheManager(
+          api.client(), MODEL, /* requestApiVersion= */ null, InstantSource.fixed(NOW));
 
   @After
   public void clearInterruptFlag() {
@@ -313,7 +314,8 @@ public final class GeminiContextCacheManagerTest {
   @Test
   public void handleContextCaching_smallPrefixOfLargePrompt_doesNotCreateCache() {
     String model = "gemini-2.5-flash";
-    GeminiContextCacheManager manager = new GeminiContextCacheManager(api.client(), model);
+    GeminiContextCacheManager manager =
+        new GeminiContextCacheManager(api.client(), model, /* requestApiVersion= */ null);
     Content largeQuestion = text("user", "x".repeat(400_000));
     CacheMetadata firstTurn =
         manager.handleContextCaching(request(USER_1).model(model).build()).blockingGet().metadata();
@@ -333,7 +335,8 @@ public final class GeminiContextCacheManagerTest {
   @Test
   public void handleContextCaching_onlyBinaryParts_trustsPreviousTokenCount() {
     String model = "gemini-2.5-flash";
-    GeminiContextCacheManager manager = new GeminiContextCacheManager(api.client(), model);
+    GeminiContextCacheManager manager =
+        new GeminiContextCacheManager(api.client(), model, /* requestApiVersion= */ null);
     Content image =
         Content.builder()
             .role("user")
@@ -662,7 +665,8 @@ public final class GeminiContextCacheManagerTest {
   public void fingerprint_differentModel_differs() {
     LlmRequest request = request(USER_1).build();
     GeminiContextCacheManager otherModel =
-        new GeminiContextCacheManager(api.client(), "gemini-other-model");
+        new GeminiContextCacheManager(
+            api.client(), "gemini-other-model", /* requestApiVersion= */ null);
 
     assertThat(otherModel.handleContextCaching(request).blockingGet().metadata().fingerprint())
         .isNotEqualTo(fingerprint(request));
@@ -683,7 +687,8 @@ public final class GeminiContextCacheManagerTest {
   public void fingerprint_differentBackend_differs() {
     LlmRequest request = request(USER_1).build();
     Client vertexClient = Client.builder().vertexAI(true).apiKey("test-api-key").build();
-    GeminiContextCacheManager vertex = new GeminiContextCacheManager(vertexClient, MODEL);
+    GeminiContextCacheManager vertex =
+        new GeminiContextCacheManager(vertexClient, MODEL, /* requestApiVersion= */ null);
 
     assertThat(vertex.handleContextCaching(request).blockingGet().metadata().fingerprint())
         .isNotEqualTo(fingerprint(request));
@@ -697,7 +702,7 @@ public final class GeminiContextCacheManagerTest {
             .location(location)
             .credentials(GoogleCredentials.create(new AccessToken("test-token", null)))
             .build();
-    return new GeminiContextCacheManager(client, MODEL)
+    return new GeminiContextCacheManager(client, MODEL, /* requestApiVersion= */ null)
         .handleContextCaching(request)
         .blockingGet()
         .metadata()
@@ -725,7 +730,8 @@ public final class GeminiContextCacheManagerTest {
 
   /** Returns whether the second turn of a conversation with {@code model} creates a cache. */
   private boolean createsCache(String model, int previousTokenCount) {
-    GeminiContextCacheManager manager = new GeminiContextCacheManager(api.client(), model);
+    GeminiContextCacheManager manager =
+        new GeminiContextCacheManager(api.client(), model, /* requestApiVersion= */ null);
     CacheMetadata firstTurn =
         manager.handleContextCaching(request(USER_1).model(model).build()).blockingGet().metadata();
     CacheResult result =

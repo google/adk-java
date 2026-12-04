@@ -250,7 +250,8 @@ public class ApigeeLlm extends BaseLlm {
      *       GOOGLE_GENAI_USE_VERTEXAI} is {@code true} or {@code 1}; otherwise the genai client
      *       picks the backend from the environment, as for {@link Gemini}.
      *   <li><b>{@code version}</b> (optional): The API version (e.g., {@code v1}, {@code v1beta}).
-     *       If omitted, the default version for the provider is used.
+     *       If omitted, {@code GOOGLE_GENAI_API_VERSION} is used when set; otherwise {@code gemini}
+     *       requests use {@code v1beta} and {@code vertex_ai} the SDK's {@code v1beta1}.
      *   <li><b>{@code model_id}</b> (required): The model identifier (e.g., {@code
      *       gemini-2.5-flash}).
      * </ul>

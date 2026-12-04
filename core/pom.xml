@@ -252,9 +252,10 @@
       <plugin>
         <artifactId>maven-surefire-plugin</artifactId>
         <configuration>
-          <!-- a hosting runtime variable adds a suffix to the tracking headers tests assert; an
-               execution that sets its own list replaces this one, so it must repeat these -->
-          <excludedEnvironmentVariables>GOOGLE_CLOUD_AGENT_ENGINE_ID,K_SERVICE,CLOUD_RUN_JOB,KUBERNETES_SERVICE_HOST</excludedEnvironmentVariables>
+          <!-- a hosting runtime variable adds a suffix to the tracking headers tests assert, and an
+               API version would skip the API version tests; an execution that sets its own list
+               replaces this one, so it must repeat those its tests depend on -->
+          <excludedEnvironmentVariables>GOOGLE_CLOUD_AGENT_ENGINE_ID,K_SERVICE,CLOUD_RUN_JOB,KUBERNETES_SERVICE_HOST,GOOGLE_GENAI_API_VERSION</excludedEnvironmentVariables>
         </configuration>
         <executions>
           <execution>
@@ -388,6 +389,33 @@
                 <GOOGLE_GENAI_USE_VERTEXAI>false</GOOGLE_GENAI_USE_VERTEXAI>
               </environmentVariables>
               <excludedEnvironmentVariables>GOOGLE_CLOUD_AGENT_ENGINE_ID,CLOUD_RUN_JOB,KUBERNETES_SERVICE_HOST,GOOGLE_VERTEX_BASE_URL</excludedEnvironmentVariables>
+            </configuration>
+          </execution>
+          <execution>
+            <id>gemini-api-version</id>
+            <goals>
+              <goal>test</goal>
+            </goals>
+            <configuration>
+              <test>GeminiApiVersionTest</test>
+              <!-- ApigeeLlm reads the Gemini API key from the environment -->
+              <environmentVariables>
+                <GOOGLE_API_KEY>api-key</GOOGLE_API_KEY>
+                <GOOGLE_GENAI_USE_VERTEXAI>false</GOOGLE_GENAI_USE_VERTEXAI>
+              </environmentVariables>
+            </configuration>
+          </execution>
+          <execution>
+            <id>gemini-api-version-from-environment</id>
+            <goals>
+              <goal>test</goal>
+            </goals>
+            <configuration>
+              <test>GeminiApiVersionTest#generateContent_apiVersionFromEnvironment_isKept</test>
+              <environmentVariables>
+                <GOOGLE_GENAI_API_VERSION>v1alpha</GOOGLE_GENAI_API_VERSION>
+                <GOOGLE_GENAI_USE_VERTEXAI>false</GOOGLE_GENAI_USE_VERTEXAI>
+              </environmentVariables>
             </configuration>
           </execution>
         </executions>
