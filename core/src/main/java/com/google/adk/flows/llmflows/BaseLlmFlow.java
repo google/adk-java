@@ -134,8 +134,18 @@ public abstract class BaseLlmFlow implements BaseFlow {
             Single.defer(() -> processor.processRequest(context, llmRequestRef.get()))
                 .compose(Tracing.withContext(currentContext))
                 .doOnSuccess(result -> llmRequestRef.set(result.updatedRequest()))
-                .flattenAsFlowable(
-                    result -> result.events() != null ? result.events() : ImmutableList.of()))
+                .flatMapPublisher(result -> {
+                  ImmutableList<Event> events =
+                      result.events() != null
+                          ? ImmutableList.copyOf(result.events())
+                          : ImmutableList.of();
+                  if (events.isEmpty()) {
+                    return Flowable.empty();
+                  }
+                  // Wait for preprocess events to persist before later processors and StepResume.
+                  return Flowable.fromIterable(events)
+                      .concatWith(PersistBarrier.awaitPersisted(context, events).toFlowable());
+                }))
         .onErrorResumeNext(error ->
             error instanceof Functions.WaitWithFinishedResponses wait
                 // A confirmed call that waits: the finished calls' responses are saved first.
@@ -486,7 +496,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
    * @throws LlmCallsLimitExceededException if the agent exceeds allowed LLM invocations.
    * @throws IllegalStateException if a transfer agent is specified but not found.
    */
-  private Flowable<Event> runOneStep(Context spanContext, InvocationContext context) {
+  private Flowable<Event> runOneStep(
+      Context spanContext, InvocationContext context, AtomicBoolean pausedInStep) {
     AtomicReference<LlmRequest> llmRequestRef = new AtomicReference<>(LlmRequest.builder().build());
 
     return Flowable.defer(() -> {
@@ -515,6 +526,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
                     StepResume.decide(context, llmRequestAfterPreprocess.tools());
                 if (resume.action == StepResume.Action.PAUSE) {
                   logger.debug("Pausing the flow: a call is still unanswered.");
+                  pausedInStep.set(true);
                   return Flowable.empty();
                 }
                 if (resume.action == StepResume.Action.REPLAY_CALLS) {
@@ -584,8 +596,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
       InvocationContext invocationContext,
       int stepsCompleted,
       AtomicBoolean continueFlow) {
+    AtomicBoolean pausedInStep = new AtomicBoolean(false);
     Flowable<Event> currentStepEvents =
-        cancellableCache(runOneStep(spanContext, invocationContext));
+        cancellableCache(runOneStep(spanContext, invocationContext, pausedInStep));
     // In a node run, only steps that called the model count, so a resume that replays calls
     // leaves the budget alone.
     boolean nodeRun = invocationContext.agentMode(invocationContext.agent()).isPresent();
@@ -600,7 +613,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
         currentStepEvents
             .toList()
             .flatMapPublisher(eventList -> {
-              if (eventList.isEmpty()
+              if (pausedInStep.get()
+                  || eventList.isEmpty()
                   || Iterables.getLast(eventList).finalResponse()
                   || Iterables.getLast(eventList).actions().endOfAgent()
                   // The workflow runs the target, so the node's flow stops at its handoff.

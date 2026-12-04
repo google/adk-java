@@ -5071,6 +5071,83 @@ public final class RunnerTest {
     assertIdenticalRuns(first, second);
   }
 
+  @Test
+  public void runAsync_emptyLongRunningToolWithStateDelta_keepsEmptyToolResponseSpan() {
+    BaseTool pendingTool = longRunningStateTool("pending_tool", "tracked", true);
+    TestLlm llm =
+        createTestLlm(createFunctionCallLlmResponse("lro_1", "pending_tool", ImmutableMap.of()));
+    LlmAgent lroAgent =
+        createTestAgentBuilder(llm).name("root_agent").tools(ImmutableList.of(pendingTool)).build();
+    Runner lroRunner =
+        Runner.builder().app(App.builder().name("test").rootAgent(lroAgent).build()).build();
+    Session lroSession = lroRunner.sessionService().createSession("test", "user").blockingGet();
+
+    List<Event> events =
+        lroRunner.runAsync("user", lroSession.id(), createContent("start")).toList().blockingGet();
+
+    assertThat(events).hasSize(2);
+    assertThat(events.get(1).content()).isEmpty();
+    assertThat(events.get(1).actions().stateDelta()).containsEntry("tracked", true);
+    SpanData toolSpan =
+        openTelemetryRule.getSpans().stream()
+            .filter(span -> span.getName().equals("execute_tool pending_tool"))
+            .findFirst()
+            .orElseThrow();
+    assertThat(
+            toolSpan.getAttributes().get(AttributeKey.stringKey("gcp.vertex.agent.tool_response")))
+        .isEqualTo("{}");
+    assertThat(toolSpan.getAttributes().get(AttributeKey.stringKey("gcp.vertex.agent.event_id")))
+        .isNull();
+  }
+
+  @Test
+  public void runAsync_parallelEmptyLongRunningToolsWithStateDeltas_omitsMergedToolSpan() {
+    BaseTool lro1 = longRunningStateTool("lro_1", "k1", "v1");
+    BaseTool lro2 = longRunningStateTool("lro_2", "k2", "v2");
+    LlmResponse twoCalls =
+        createLlmResponse(
+            Content.builder()
+                .role("model")
+                .parts(
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("c1")
+                                .name("lro_1")
+                                .args(ImmutableMap.of())
+                                .build())
+                        .build(),
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("c2")
+                                .name("lro_2")
+                                .args(ImmutableMap.of())
+                                .build())
+                        .build())
+                .build());
+    LlmAgent lroAgent =
+        createTestAgentBuilder(createTestLlm(twoCalls))
+            .name("root_agent")
+            .tools(ImmutableList.of(lro1, lro2))
+            .build();
+    Runner lroRunner =
+        Runner.builder().app(App.builder().name("test").rootAgent(lroAgent).build()).build();
+    Session lroSession = lroRunner.sessionService().createSession("test", "user").blockingGet();
+
+    List<Event> events =
+        lroRunner.runAsync("user", lroSession.id(), createContent("start")).toList().blockingGet();
+
+    assertThat(events).hasSize(2);
+    assertThat(events.get(1).content()).isEmpty();
+    assertThat(events.get(1).actions().stateDelta()).containsExactly("k1", "v1", "k2", "v2");
+    assertThat(
+            openTelemetryRule.getSpans().stream()
+                .filter(span -> span.getName().equals("execute_tool (merged)"))
+                .collect(toImmutableList()))
+        .isEmpty();
+  }
+
   /** The events one run emitted and the events it left in the session. */
   private record DeterministicRun(ImmutableList<Event> emitted, ImmutableList<Event> persisted) {}
 
@@ -5244,5 +5321,21 @@ public final class RunnerTest {
         .runAsync("user", deterministicSession.id(), createContent("hi"))
         .toList()
         .blockingGet();
+  }
+
+  private static BaseTool longRunningStateTool(String name, String stateKey, Object stateValue) {
+    return new BaseTool(name, "Long-running tool.", /* isLongRunning= */ true) {
+      @Override
+      public Optional<FunctionDeclaration> declaration() {
+        return Optional.of(FunctionDeclaration.builder().name(name()).build());
+      }
+
+      @Override
+      public Single<Map<String, Object>> runAsync(
+          Map<String, Object> args, ToolContext toolContext) {
+        toolContext.state().put(stateKey, stateValue);
+        return Single.just(ImmutableMap.of());
+      }
+    };
   }
 }
