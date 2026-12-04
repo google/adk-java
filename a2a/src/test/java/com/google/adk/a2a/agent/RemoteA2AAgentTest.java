@@ -16,9 +16,11 @@
 
 package com.google.adk.a2a.agent;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static java.util.stream.Collectors.joining;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -49,6 +51,7 @@ import com.google.adk.sessions.Session;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.MoreCollectors;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
 import com.google.genai.types.FinishReason;
@@ -82,6 +85,7 @@ import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import java.time.Instant;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
@@ -238,6 +242,175 @@ public final class RemoteA2AAgentTest {
     assertText(finalEvent, "Final artifact content");
     assertRequestMetadata(finalEvent);
     assertResponseMetadata(finalEvent);
+  }
+
+  @Test
+  public void runAsync_flushedChunks_keepTheirLatestMetadata() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          chunkWithMetadata(
+              "Hello ",
+              ImmutableMap.of(
+                  "adk_error_code", "OLD", "adk_usage_metadata", "{\"totalTokenCount\":3}")),
+          agentCard);
+      consumer.accept(
+          chunkWithMetadata(
+              "World!",
+              ImmutableMap.of(
+                  "adk_error_code", "MAX_TOKENS", "adk_usage_metadata", "{\"totalTokenCount\":7}")),
+          agentCard);
+      consumer.accept(createFinalEvent("Final artifact content"), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Event aggregated = events.get(2);
+    assertText(aggregated, "Hello World!");
+    assertThat(aggregated.errorCode()).hasValue(new FinishReason("MAX_TOKENS"));
+    assertThat(aggregated.usageMetadata().flatMap(u -> u.totalTokenCount())).hasValue(7);
+  }
+
+  @Test
+  public void runAsync_chunksMergedIntoEmptyFinalEvent_keepTheirMetadata() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          chunkWithMetadata(
+              "Hello",
+              ImmutableMap.of(
+                  "adk_error_code", "MAX_TOKENS", "adk_usage_metadata", "{\"totalTokenCount\":7}")),
+          agentCard);
+      consumer.accept(completedStatusUpdate(), agentCard);
+    });
+
+    Event merged = Iterables.getLast(agent.runAsync(invocationContext).toList().blockingGet());
+    assertText(merged, "Hello");
+    assertThat(merged.errorCode()).hasValue(new FinishReason("MAX_TOKENS"));
+    assertThat(merged.usageMetadata().flatMap(u -> u.totalTokenCount())).hasValue(7);
+  }
+
+  @Test
+  public void runAsync_flushedChunks_mergeCustomMetadataWithoutRemoteIds() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          chunkWithMetadata(
+              "A",
+              ImmutableMap.of(
+                  "adk_custom_metadata",
+                  customJson(customMetadata("a", "1"), customMetadata("b", "1")))),
+          agentCard);
+      consumer.accept(
+          chunkWithMetadata(
+              "B", ImmutableMap.of("adk_custom_metadata", customJson(customMetadata("a", "2")))),
+          agentCard);
+      consumer.accept(createFinalEvent("Final"), agentCard);
+    });
+
+    Event aggregated = agent.runAsync(invocationContext).toList().blockingGet().get(2);
+
+    assertThat(customValue(aggregated, "a")).hasValue("2");
+    assertThat(customValue(aggregated, "b")).hasValue("1");
+    assertThat(customValue(aggregated, "a2a:task_id")).isEmpty();
+    assertThat(customValue(aggregated, "a2a:response")).isEmpty();
+  }
+
+  @Test
+  public void runAsync_chunksMergedIntoEmptyFinalEvent_keepFinalEventsOwnMetadata() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          chunkWithMetadata(
+              "A",
+              ImmutableMap.of(
+                  "adk_usage_metadata",
+                  "{\"totalTokenCount\":7}",
+                  "adk_custom_metadata",
+                  customJson(customMetadata("a", "chunk"), customMetadata("c", "chunk")))),
+          agentCard);
+      consumer.accept(
+          completedStatus(
+              ImmutableMap.of(
+                  "adk_usage_metadata",
+                  "{\"totalTokenCount\":9}",
+                  "adk_custom_metadata",
+                  customJson(
+                      customMetadata("a", "final"),
+                      customMetadata("k", "x"),
+                      customMetadata("k", "y")))),
+          agentCard);
+    });
+
+    Event merged = Iterables.getLast(agent.runAsync(invocationContext).toList().blockingGet());
+
+    assertThat(merged.usageMetadata().flatMap(u -> u.totalTokenCount())).hasValue(9);
+    assertThat(customValue(merged, "a")).hasValue("final");
+    assertThat(customValue(merged, "c")).hasValue("chunk");
+    assertThat(
+            merged.customMetadata().get().stream()
+                .filter(entry -> entry.key().orElse("").equals("k")))
+        .hasSize(2);
+  }
+
+  @Test
+  public void runAsync_lastChunkWithoutText_keepsItsMetadataOnMergedEvent() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          chunkWithMetadata(
+              "Hello", ImmutableMap.of("adk_usage_metadata", "{\"totalTokenCount\":3}")),
+          agentCard);
+      // An appended last chunk holding only a function call adds nothing to the buffered text.
+      consumer.accept(
+          chunk(
+              new DataPart(
+                  ImmutableMap.of("name", "tool", "id", "fc-1", "args", ImmutableMap.of()),
+                  ImmutableMap.of("adk_type", "function_call")),
+              ImmutableMap.of(
+                  "adk_usage_metadata", "{\"totalTokenCount\":9}", "adk_error_code", "MAX_TOKENS"),
+              /* lastChunk= */ true),
+          agentCard);
+      consumer.accept(completedStatusUpdate(), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Event aggregated =
+        events.stream()
+            .filter(event -> customValue(event, "a2a:aggregated").isPresent())
+            .findFirst()
+            .get();
+    assertText(aggregated, "Hello");
+    assertThat(aggregated.usageMetadata().flatMap(u -> u.totalTokenCount())).hasValue(9);
+    assertThat(aggregated.errorCode()).hasValue(new FinishReason("MAX_TOKENS"));
+  }
+
+  @Test
+  public void runAsync_resetChunk_dropsBufferedMetadata() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          chunkWithMetadata(
+              "Old",
+              ImmutableMap.of(
+                  "adk_error_code",
+                  "OLD",
+                  "adk_custom_metadata",
+                  customJson(customMetadata("stale", "1")))),
+          agentCard);
+      consumer.accept(
+          chunk(
+              new TextPart("New"), ImmutableMap.of(), /* lastChunk= */ false, /* append= */ false),
+          agentCard);
+      consumer.accept(createFinalEvent("Final"), agentCard);
+    });
+
+    Event aggregated = agent.runAsync(invocationContext).toList().blockingGet().get(2);
+
+    assertText(aggregated, "New");
+    assertThat(aggregated.errorCode()).isEmpty();
+    assertThat(customValue(aggregated, "stale")).isEmpty();
   }
 
   @Test
@@ -2280,6 +2453,191 @@ public final class RemoteA2AAgentTest {
     Task task = new Task.Builder().id("task-1").contextId("context-1").status(status).build();
     return new TaskUpdateEvent(
         task, new TaskStatusUpdateEvent("task-1", status, "context-1", true, null));
+  }
+
+  /** A partial appended chunk with {@code text} whose artifact carries {@code metadata}. */
+  @Test
+  public void runAsync_laterChunkWithoutMetadata_keepsEarlierChunksMetadata() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          chunkWithMetadata(
+              "Hello ",
+              ImmutableMap.of(
+                  "adk_error_code",
+                  "MAX_TOKENS",
+                  "adk_usage_metadata",
+                  "{\"totalTokenCount\":7}",
+                  "adk_grounding_metadata",
+                  "{\"webSearchQueries\":[\"weather\"]}")),
+          agentCard);
+      consumer.accept(chunkWithMetadata("World!", ImmutableMap.of()), agentCard);
+      consumer.accept(completedStatusUpdate(), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Event merged = aggregatedEvent(events);
+    assertText(merged, "Hello World!");
+    assertThat(merged.errorCode()).hasValue(new FinishReason("MAX_TOKENS"));
+    assertThat(merged.usageMetadata().flatMap(u -> u.totalTokenCount())).hasValue(7);
+    assertThat(merged.groundingMetadata().flatMap(g -> g.webSearchQueries()))
+        .hasValue(ImmutableList.of("weather"));
+  }
+
+  @Test
+  public void runAsync_lastChunkWithoutTextOnEmptyBuffer_doesNotLeakIntoLaterText() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      // A last chunk holding only a function call, with nothing buffered yet.
+      consumer.accept(
+          chunk(
+              new DataPart(
+                  ImmutableMap.of("name", "tool", "id", "fc-1", "args", ImmutableMap.of()),
+                  ImmutableMap.of("adk_type", "function_call")),
+              ImmutableMap.of("adk_error_code", "MAX_TOKENS"),
+              /* lastChunk= */ true),
+          agentCard);
+      consumer.accept(chunkWithMetadata("Clean reply", ImmutableMap.of()), agentCard);
+      consumer.accept(completedStatusUpdate(), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Event merged = aggregatedEvent(events);
+    assertText(merged, "Clean reply");
+    assertThat(merged.errorCode()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_chunkWithAggregatedKey_keepsOneAggregatedMarker() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      consumer.accept(
+          chunkWithMetadata(
+              "Hello",
+              ImmutableMap.of(
+                  "adk_custom_metadata", customJson(customMetadata("a2a:aggregated", "false")))),
+          agentCard);
+      consumer.accept(completedStatusUpdate(), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    Event merged = aggregatedEvent(events);
+    assertThat(
+            merged.customMetadata().orElse(ImmutableList.of()).stream()
+                .filter(entry -> entry.key().orElse("").equals("a2a:aggregated"))
+                .map(entry -> entry.stringValue().orElse("")))
+        .containsExactly("true");
+  }
+
+  @Test
+  public void runAsync_replacingLastChunk_storesAnswerAndUsageOnce() {
+    RemoteA2AAgent agent = createAgent();
+    mockStreamResponse(consumer -> {
+      // As ADK Python's executor streams: the first chunk opens the artifact, the next appends,
+      // and the last replaces it with the whole answer.
+      consumer.accept(
+          chunk(
+              new TextPart("Hel"),
+              ImmutableMap.of("adk_usage_metadata", "{\"totalTokenCount\":3}"),
+              /* lastChunk= */ false,
+              /* append= */ false),
+          agentCard);
+      consumer.accept(
+          chunk(
+              new TextPart("lo"),
+              ImmutableMap.of("adk_usage_metadata", "{\"totalTokenCount\":7}"),
+              /* lastChunk= */ false,
+              /* append= */ true),
+          agentCard);
+      consumer.accept(
+          chunk(
+              new TextPart("Hello"),
+              ImmutableMap.of("adk_usage_metadata", "{\"totalTokenCount\":7}"),
+              /* lastChunk= */ true,
+              /* append= */ false),
+          agentCard);
+      consumer.accept(completedStatusUpdate(), agentCard);
+    });
+
+    List<Event> events = agent.runAsync(invocationContext).toList().blockingGet();
+
+    List<Event> stored =
+        events.stream()
+            .filter(event -> !event.partial().orElse(false))
+            .filter(event -> event.content().isPresent())
+            .collect(toImmutableList());
+    assertThat(stored).hasSize(1);
+    assertText(stored.get(0), "Hello");
+    assertThat(stored.get(0).usageMetadata().flatMap(u -> u.totalTokenCount())).hasValue(7);
+  }
+
+  /** Returns the merged event among {@code events}. */
+  private static Event aggregatedEvent(List<Event> events) {
+    return events.stream()
+        .filter(event -> !event.partial().orElse(false))
+        .filter(event -> customValue(event, "a2a:aggregated").isPresent())
+        .collect(MoreCollectors.onlyElement());
+  }
+
+  private ClientEvent chunkWithMetadata(String text, Map<String, Object> metadata) {
+    return chunk(new TextPart(text), metadata, /* lastChunk= */ false);
+  }
+
+  private ClientEvent chunk(
+      io.a2a.spec.Part<?> part, Map<String, Object> metadata, boolean lastChunk) {
+    return chunk(part, metadata, lastChunk, /* append= */ true);
+  }
+
+  private ClientEvent chunk(
+      io.a2a.spec.Part<?> part, Map<String, Object> metadata, boolean lastChunk, boolean append) {
+    Artifact artifact =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(ImmutableList.of(part))
+            .metadata(metadata)
+            .build();
+    Task task =
+        new Task.Builder()
+            .id("task-1")
+            .contextId("context-1")
+            .status(new TaskStatus(TaskState.WORKING))
+            .artifacts(ImmutableList.of(artifact))
+            .build();
+    return new TaskUpdateEvent(
+        task,
+        new TaskArtifactUpdateEvent.Builder()
+            .lastChunk(lastChunk)
+            .append(append)
+            .contextId("context-1")
+            .artifact(artifact)
+            .taskId("task-1")
+            .build());
+  }
+
+  /** A final completed status update with {@code metadata} and no message. */
+  private static ClientEvent completedStatus(Map<String, Object> metadata) {
+    TaskStatus status = new TaskStatus(TaskState.COMPLETED);
+    Task task = new Task.Builder().id("task-1").contextId("context-1").status(status).build();
+    return new TaskUpdateEvent(
+        task, new TaskStatusUpdateEvent("task-1", status, "context-1", true, metadata));
+  }
+
+  private static CustomMetadata customMetadata(String key, String value) {
+    return CustomMetadata.builder().key(key).stringValue(value).build();
+  }
+
+  private static String customJson(CustomMetadata... entries) {
+    return Arrays.stream(entries).map(CustomMetadata::toJson).collect(joining(",", "[", "]"));
+  }
+
+  private static Optional<String> customValue(Event event, String key) {
+    return event.customMetadata().orElse(ImmutableList.of()).stream()
+        .filter(entry -> entry.key().orElse("").equals(key))
+        .findFirst()
+        .flatMap(CustomMetadata::stringValue);
   }
 
   private ClientEvent createPartialEvent(String text, boolean append, boolean lastChunk) {

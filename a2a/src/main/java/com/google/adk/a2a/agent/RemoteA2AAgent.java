@@ -19,6 +19,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Strings.emptyToNull;
 import static com.google.common.base.Strings.nullToEmpty;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -43,6 +44,9 @@ import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
+import com.google.genai.types.FinishReason;
+import com.google.genai.types.GenerateContentResponseUsageMetadata;
+import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Part;
 import io.a2a.client.Client;
 import io.a2a.client.ClientEvent;
@@ -60,7 +64,9 @@ import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.FlowableEmitter;
 import io.reactivex.rxjava3.exceptions.Exceptions;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BiConsumer;
@@ -94,6 +100,17 @@ public class RemoteA2AAgent extends BaseAgent {
   private static final ImmutableSet<String> PAUSED_TASK_STATES =
       ImmutableSet.of(TaskState.INPUT_REQUIRED.asString(), TaskState.AUTH_REQUIRED.asString());
 
+  // Custom metadata keys of a streamed chunk that its merged event does not keep.
+  private static final ImmutableSet<String> UNBUFFERED_KEYS =
+      ImmutableSet.of(
+          A2AMetadata.Key.REQUEST.getValue(),
+          A2AMetadata.Key.RESPONSE.getValue(),
+          A2AMetadata.Key.AGGREGATED.getValue(),
+          AdkMetadataKey.TASK_ID.getType(),
+          AdkMetadataKey.CONTEXT_ID.getType(),
+          // The keys older sessions recorded the IDs under, still read by EventConverter.
+          "adk_task_id",
+          "adk_context_id");
   private static final ObjectMapper objectMapper =
       new ObjectMapper().registerModule(new JavaTimeModule());
 
@@ -431,6 +448,11 @@ public class RemoteA2AAgent extends BaseAgent {
 
     private final StringBuilder textBuffer = new StringBuilder();
     private final StringBuilder thoughtsBuffer = new StringBuilder();
+    // Metadata of the buffered chunks: the latest of each field, custom metadata merged by key.
+    private @Nullable GroundingMetadata bufferedGrounding;
+    private @Nullable GenerateContentResponseUsageMetadata bufferedUsage;
+    private @Nullable FinishReason bufferedErrorCode;
+    private final Map<String, CustomMetadata> bufferedCustomMetadata = new LinkedHashMap<>();
 
     StreamHandler(
         FlowableEmitter<Event> emitter,
@@ -584,12 +606,19 @@ public class RemoteA2AAgent extends BaseAgent {
             if (shouldResetBuffer(clientEvent)) {
               clearBuffer();
             }
-            boolean addedToBuffer = bufferContent(event, clientEvent);
-            if (!addedToBuffer) {
-              // Partial event with no content to buffer (e.g. tool call).
-              // Flush buffer before emitting this event.
+            if (bufferContent(event, clientEvent)) {
+              bufferMetadata(event);
+            } else {
+              // Partial event with no content to buffer (e.g. tool call). Flush before emitting it.
+              // A last chunk is never stored, so its metadata goes on the merged event, if any.
+              if (isLastChunk(clientEvent) && hasBufferedText()) {
+                bufferMetadata(event);
+              }
               emitAggregatedEventAndClearBuffer(null);
             }
+          } else if (isReplacingLastChunk(clientEvent) && event.content().isPresent()) {
+            // The chunk holds the whole answer, so the buffered chunks are dropped, as in ADK Go.
+            clearBuffer();
           } else {
             // Intermediate non-partial.
             emitAggregatedEventAndClearBuffer(null);
@@ -700,9 +729,31 @@ public class RemoteA2AAgent extends BaseAgent {
       return false;
     }
 
+    private boolean hasBufferedText() {
+      return thoughtsBuffer.length() > 0 || textBuffer.length() > 0;
+    }
+
     private void clearBuffer() {
       thoughtsBuffer.setLength(0);
       textBuffer.setLength(0);
+      bufferedGrounding = null;
+      bufferedUsage = null;
+      bufferedErrorCode = null;
+      bufferedCustomMetadata.clear();
+    }
+
+    private void bufferMetadata(Event event) {
+      event.groundingMetadata().ifPresent(value -> bufferedGrounding = value);
+      // Usage is cumulative, so the latest chunk's is the total.
+      event.usageMetadata().ifPresent(value -> bufferedUsage = value);
+      event.errorCode().ifPresent(value -> bufferedErrorCode = value);
+      for (CustomMetadata entry : event.customMetadata().orElse(ImmutableList.of())) {
+        // A chunk's request, response and task and context IDs do not carry over.
+        entry
+            .key()
+            .filter(key -> !UNBUFFERED_KEYS.contains(key))
+            .ifPresent(key -> bufferedCustomMetadata.put(key, entry));
+      }
     }
 
     private void emitAggregatedEventAndClearBuffer(@Nullable ClientEvent triggerEvent) {
@@ -741,9 +792,27 @@ public class RemoteA2AAgent extends BaseAgent {
       Content aggregatedContent = Content.builder().role("model").parts(parts).build();
 
       event.setContent(aggregatedContent);
+      if (event.groundingMetadata().isEmpty()) {
+        event.setGroundingMetadata(bufferedGrounding);
+      }
+      if (event.usageMetadata().isEmpty()) {
+        event.setUsageMetadata(bufferedUsage);
+      }
+      if (event.errorCode().isEmpty()) {
+        event.setErrorCode(bufferedErrorCode);
+      }
 
+      // The completing event's own custom metadata is kept as is and wins over the buffered one.
+      List<CustomMetadata> own = event.customMetadata().orElse(ImmutableList.of());
+      ImmutableSet<String> ownKeys =
+          own.stream().flatMap(entry -> entry.key().stream()).collect(toImmutableSet());
       ImmutableList.Builder<CustomMetadata> newMetadata = ImmutableList.builder();
-      event.customMetadata().ifPresent(newMetadata::addAll);
+      newMetadata.addAll(own);
+      bufferedCustomMetadata.forEach((key, entry) -> {
+        if (!ownKeys.contains(key)) {
+          newMetadata.add(entry);
+        }
+      });
       newMetadata.add(
           CustomMetadata.builder()
               .key(A2AMetadata.Key.AGGREGATED.getValue())
@@ -757,6 +826,7 @@ public class RemoteA2AAgent extends BaseAgent {
 
     private Event createAggregatedEvent(Content content, @Nullable ClientEvent triggerEvent) {
       ImmutableList.Builder<CustomMetadata> aggMetadataBuilder = ImmutableList.builder();
+      aggMetadataBuilder.addAll(bufferedCustomMetadata.values());
       aggMetadataBuilder.add(
           CustomMetadata.builder()
               .key(A2AMetadata.Key.AGGREGATED.getValue())
@@ -789,6 +859,9 @@ public class RemoteA2AAgent extends BaseAgent {
           .author(agentName)
           .content(content)
           .timestamp(invocationContext.now().toEpochMilli())
+          .groundingMetadata(bufferedGrounding)
+          .usageMetadata(bufferedUsage)
+          .errorCode(bufferedErrorCode)
           .customMetadata(aggMetadataBuilder.build())
           .build();
     }
@@ -800,13 +873,23 @@ public class RemoteA2AAgent extends BaseAgent {
    * in the middle of a stream. It leaves the streamed text alone, as in ADK Kotlin.
    */
   private static boolean isMidStreamEmptyUpdate(ClientEvent clientEvent, Event event) {
-    if (!(clientEvent instanceof TaskUpdateEvent updateEvent)
-        || event.content().isPresent()
-        || event.turnComplete().orElse(false)) {
-      return false;
-    }
-    return !(updateEvent.getUpdateEvent() instanceof TaskArtifactUpdateEvent artifactEvent
-        && Objects.equals(artifactEvent.isLastChunk(), true));
+    return clientEvent instanceof TaskUpdateEvent
+        && event.content().isEmpty()
+        && !event.turnComplete().orElse(false)
+        && !isLastChunk(clientEvent);
+  }
+
+  private static boolean isReplacingLastChunk(ClientEvent event) {
+    return event instanceof TaskUpdateEvent taskUpdateEvent
+        && taskUpdateEvent.getUpdateEvent() instanceof TaskArtifactUpdateEvent artifactEvent
+        && Objects.equals(artifactEvent.isLastChunk(), true)
+        && Objects.equals(artifactEvent.isAppend(), false);
+  }
+
+  private static boolean isLastChunk(ClientEvent event) {
+    return event instanceof TaskUpdateEvent taskUpdateEvent
+        && taskUpdateEvent.getUpdateEvent() instanceof TaskArtifactUpdateEvent artifactEvent
+        && Objects.equals(artifactEvent.isLastChunk(), true);
   }
 
   private static boolean isCompleted(ClientEvent event) {
