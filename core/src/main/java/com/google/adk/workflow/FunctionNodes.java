@@ -17,9 +17,11 @@
 package com.google.adk.workflow;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JavaType;
+import com.google.adk.agents.Context;
 import com.google.adk.annotations.Experimental;
 import com.google.genai.types.Schema;
 import org.jspecify.annotations.Nullable;
@@ -134,7 +136,7 @@ public final class FunctionNodes {
    * if (!ctx.resumeInputs().containsKey("q")) {
    *   return FunctionNodes.requestInput("q", "How many?");
    * }
-   * Object answer = ctx.resumeInputs().get("q");
+   * Integer answer = FunctionNodes.resumeInput(ctx, "q", Integer.class);
    * }</pre>
    *
    * <p>Call it on the body's thread: it ends the body by throwing an internal {@link Error}, which
@@ -199,6 +201,42 @@ public final class FunctionNodes {
             : request.toBuilder()
                 .payload(FunctionNode.ANY.encode(payload, "payload of requestInput"))
                 .build());
+  }
+
+  /**
+   * Returns the answer to {@code interruptId} from a resumed {@code context}, read as {@code
+   * answerType}.
+   *
+   * <p>A body that {@link FunctionNode.Builder#rerunOnResume(boolean) reruns on resume} can call
+   * this after checking that {@link Context#resumeInputs()} contains the ID. A body that does not
+   * rerun receives the answer as its node output instead.
+   *
+   * @throws IllegalStateException if {@code context} has no answer for {@code interruptId}
+   * @throws WorkflowConfigurationException if {@code answerType} cannot describe a node port
+   * @throws NodeInputValidationException if the answer does not fit {@code answerType}
+   */
+  public static <T> @Nullable T resumeInput(
+      Context context, String interruptId, Class<T> answerType) {
+    return resumeInput(context, interruptId, PortCodec.javaType(answerType));
+  }
+
+  /** Like {@link #resumeInput(Context, String, Class)}, for a generic answer type. */
+  public static <T> @Nullable T resumeInput(
+      Context context, String interruptId, TypeReference<T> answerType) {
+    return resumeInput(context, interruptId, PortCodec.javaType(answerType));
+  }
+
+  private static <T> @Nullable T resumeInput(
+      Context context, String interruptId, JavaType answerType) {
+    checkNotNull(context);
+    checkNotNull(interruptId);
+    checkState(
+        context.resumeInputs().containsKey(interruptId),
+        "The context has no resumed input with interrupt ID '%s'.",
+        interruptId);
+    String description = "resumed input with interrupt ID '" + interruptId + "'";
+    return PortCodec.<T>input(answerType, description)
+        .decode(context.resumeInputs().get(interruptId), description);
   }
 
   private static <I, O> FunctionNode<I, O> node(

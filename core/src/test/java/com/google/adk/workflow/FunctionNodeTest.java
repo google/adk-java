@@ -7754,22 +7754,143 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  public void builder_rerunOnResumeBodyAsking_readsTheAnswerFromResumeInputs() {
-    FunctionNode<Content, String> asker =
-        FunctionNodes.builder(Content.class, String.class)
+  public void builder_rerunOnResumeBodyAsking_readsTypedAnswerFromResumeInputs() {
+    AtomicReference<Order> typedAnswer = new AtomicReference<>();
+    FunctionNode<Content, Order> asker =
+        FunctionNodes.builder(Content.class, Order.class)
             .name("asker")
             .rerunOnResume(true)
-            .body((ctx, message) ->
-                ctx.resumeInputs().containsKey("ok_1")
-                    ? "answered " + ctx.resumeInputs().get("ok_1")
-                    : FunctionNodes.requestInput("ok_1", "ok?"))
+            .body(
+                (ctx, message) -> {
+                  if (!ctx.resumeInputs().containsKey("o_1")) {
+                    return FunctionNodes.requestInput("o_1", "Which order?");
+                  }
+                  Order answer = FunctionNodes.resumeInput(ctx, "o_1", Order.class);
+                  typedAnswer.set(answer);
+                  return answer;
+                })
             .build();
     WorkflowSession session = new WorkflowSession(chain(asker, captureInput("reply")));
     session.advance(go());
 
-    ImmutableList<Event> events = session.turn(requestResult("ok_1", "yes"));
+    ImmutableList<Event> events =
+        session.turn(requestResult("o_1", ImmutableMap.of("id", "a1", "quantity", 3L)));
 
-    assertThat(replyInput(events)).isEqualTo("answered yes");
+    assertThat(typedAnswer.get()).isEqualTo(new Order("a1", 3));
+    assertThat(replyInput(events)).isEqualTo(ImmutableMap.of("id", "a1", "quantity", 3));
+  }
+
+  @Test
+  public void resumeInput_class_readsAnswerAsTheRequestedType() {
+    Context context =
+        nodeContext(
+            TestNode.of("asker"),
+            ImmutableMap.of("order_1", ImmutableMap.of("id", "a1", "quantity", 3L)));
+
+    Order answer = FunctionNodes.resumeInput(context, "order_1", Order.class);
+
+    assertThat(answer).isEqualTo(new Order("a1", 3));
+  }
+
+  @Test
+  public void resumeInput_typeReference_readsGenericAnswerAsTheRequestedType() {
+    Context context =
+        nodeContext(
+            TestNode.of("asker"),
+            ImmutableMap.of(
+                "orders_1",
+                ImmutableList.of(
+                    ImmutableMap.of("id", "a1", "quantity", 3L),
+                    ImmutableMap.of("id", "a2", "quantity", 5L))));
+
+    List<Order> answer =
+        FunctionNodes.resumeInput(context, "orders_1", new TypeReference<List<Order>>() {});
+
+    assertThat(answer).containsExactly(new Order("a1", 3), new Order("a2", 5)).inOrder();
+  }
+
+  @Test
+  public void resumeInput_missingAnswer_fails() {
+    Context context = nodeContext(TestNode.of("asker"), ImmutableMap.of());
+
+    IllegalStateException failure =
+        assertThrows(
+            IllegalStateException.class,
+            () -> FunctionNodes.resumeInput(context, "order_1", Order.class));
+
+    assertThat(failure)
+        .hasMessageThat()
+        .isEqualTo("The context has no resumed input with interrupt ID 'order_1'.");
+  }
+
+  @Test
+  public void resumeInput_nullAnswerOnResume_readsNullWithoutAskingAgain() {
+    FunctionNode<Content, String> asker =
+        FunctionNodes.builder(Content.class, String.class)
+            .name("asker")
+            .rerunOnResume(true)
+            .body((ctx, message) -> {
+              if (!ctx.resumeInputs().containsKey("order_1")) {
+                return FunctionNodes.requestInput("order_1", "Which order?");
+              }
+              Order answer = FunctionNodes.resumeInput(ctx, "order_1", Order.class);
+              return answer == null ? "no order" : answer.id();
+            })
+            .build();
+    WorkflowSession session = new WorkflowSession(chain(asker, captureInput("reply")));
+    ImmutableList<Event> paused = session.turn(go());
+
+    ImmutableList<Event> events =
+        session.turn(requestAnswer("order_1", Collections.singletonMap("result", null)));
+
+    assertThat(onlyRequest(paused).id()).hasValue("order_1");
+    assertThat(WorkflowResumeTesting.requests(events)).isEmpty();
+    assertThat(replyInput(events)).isEqualTo("no order");
+  }
+
+  @Test
+  public void resumeInput_nullAnswerForPrimitive_fails() {
+    Context context =
+        nodeContext(TestNode.of("asker"), Collections.singletonMap("quantity_1", null));
+
+    NodeInputValidationException failure =
+        assertThrows(
+            NodeInputValidationException.class,
+            () -> FunctionNodes.resumeInput(context, "quantity_1", int.class));
+
+    assertThat(failure)
+        .hasMessageThat()
+        .isEqualTo(
+            "validation error: resumed input with interrupt ID 'quantity_1' does not accept null"
+                + " (expected int).");
+  }
+
+  @Test
+  public void resumeInput_wrongAnswerTypeOnResume_failsTheWorkflow() {
+    FunctionNode<Content, Order> asker =
+        FunctionNodes.builder(Content.class, Order.class)
+            .name("asker")
+            .rerunOnResume(true)
+            .body((ctx, message) ->
+                ctx.resumeInputs().containsKey("order_1")
+                    ? FunctionNodes.resumeInput(ctx, "order_1", Order.class)
+                    : FunctionNodes.requestInput("order_1", "Which order?"))
+            .build();
+    WorkflowSession session = new WorkflowSession(chain(asker, captureInput("reply")));
+    ImmutableList<Event> paused = session.turn(go());
+
+    WorkflowResumeTesting.FailedTurn turn =
+        session.failingTurn(requestResult("order_1", "not an order"));
+
+    assertThat(onlyRequest(paused).id()).hasValue("order_1");
+    assertThat(turn.error()).isInstanceOf(NodeInputValidationException.class);
+    assertThat(turn.error())
+        .hasMessageThat()
+        .isEqualTo(
+            "validation error: resumed input with interrupt ID 'order_1' does not match "
+                + FunctionNodeTest.Order.class.getName()
+                + ".");
+    assertThat(WorkflowResumeTesting.pathsOf(turn.events())).doesNotContain("wf@1/reply@1");
   }
 
   @Test
