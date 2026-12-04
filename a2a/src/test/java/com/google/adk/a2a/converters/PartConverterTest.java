@@ -21,6 +21,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
 import com.google.adk.a2a.common.GenAiFieldMissingException;
+import com.google.adk.models.DisallowedFileUriException;
+import com.google.adk.models.FileUriPolicy;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;

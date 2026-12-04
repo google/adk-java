@@ -14,11 +14,11 @@
  * limitations under the License.
  */
 
-package com.google.adk.a2a.converters;
+package com.google.adk.models;
 
 import static com.google.common.truth.Truth.assertThat;
 
-import com.google.adk.a2a.converters.FileUriPolicy.FileUriContext;
+import com.google.adk.models.FileUriPolicy.FileUriContext;
 import com.google.common.collect.ImmutableList;
 import org.junit.Test;
 import org.junit.runner.RunWith;

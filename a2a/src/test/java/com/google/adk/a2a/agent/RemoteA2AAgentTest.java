@@ -35,7 +35,6 @@ import static org.mockito.Mockito.when;
 
 import com.google.adk.a2a.common.A2AMetadata;
 import com.google.adk.a2a.converters.EventConverter;
-import com.google.adk.a2a.converters.FileUriPolicy;
 import com.google.adk.a2a.converters.PartConverter;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
@@ -44,6 +43,7 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
+import com.google.adk.models.FileUriPolicy;
 import com.google.adk.plugins.PluginManager;
 import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.sessions.InMemorySessionService;

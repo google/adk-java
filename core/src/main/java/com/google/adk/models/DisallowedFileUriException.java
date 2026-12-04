@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package com.google.adk.a2a.converters;
+package com.google.adk.models;
 
 /**
  * Thrown when a {@link FileUriPolicy} with {@link FileUriPolicy.DisallowedAction#REJECT} meets a
