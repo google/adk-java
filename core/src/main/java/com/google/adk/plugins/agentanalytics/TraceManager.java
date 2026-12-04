@@ -103,6 +103,12 @@ public final class TraceManager {
     /** True when first model output opened this span, so its start time measures no latency. */
     abstract boolean hasSyntheticStartTime();
 
+    /**
+     * True while a bare {@code turn_complete} may still end the tool-call turn whose tool response
+     * opened or found this span. That one is ignored before ordered output.
+     */
+    abstract AtomicBoolean awaitingToolCallTurnComplete();
+
     static SpanRecord create(
         String spanId,
         String kind,
@@ -110,7 +116,7 @@ public final class TraceManager {
         @Nullable String callbackEventId,
         @Nullable String parentSpanId,
         Instant startTime,
-        boolean hasSyntheticStartTime) {
+        SpanOrigin origin) {
       return new AutoValue_TraceManager_SpanRecord(
           spanId,
           kind,
@@ -120,7 +126,8 @@ public final class TraceManager {
           startTime,
           new AtomicReference<>(),
           new AtomicBoolean(),
-          hasSyntheticStartTime);
+          origin == SpanOrigin.SYNTHETIC,
+          new AtomicBoolean(origin == SpanOrigin.REOPENED_AFTER_TOOL));
     }
   }
 
@@ -162,25 +169,43 @@ public final class TraceManager {
 
     abstract Optional<String> parentSpanId();
 
-    abstract Optional<Instant> startTime();
+    /** Time since the model request started, absent when no request start was recorded. */
+    abstract Optional<Duration> duration();
 
-    abstract Optional<Instant> firstTokenTime();
-
-    abstract Duration duration();
+    /** Time from the model request start to its first response, absent like the duration. */
+    abstract Optional<Duration> timeToFirstToken();
 
     static LlmResponseSpanSnapshot create(
         @Nullable String spanId,
         @Nullable String parentSpanId,
-        @Nullable Instant startTime,
-        @Nullable Instant firstTokenTime,
-        Duration duration) {
+        @Nullable Duration duration,
+        @Nullable Duration timeToFirstToken) {
       return new AutoValue_TraceManager_LlmResponseSpanSnapshot(
           Optional.ofNullable(spanId),
           Optional.ofNullable(parentSpanId),
-          Optional.ofNullable(startTime),
-          Optional.ofNullable(firstTokenTime),
-          duration);
+          Optional.ofNullable(duration),
+          Optional.ofNullable(timeToFirstToken));
     }
+  }
+
+  /** How a live event ends a model turn, which decides whether it closes an open span. */
+  enum LiveTurnBoundaryKind {
+    /** Interrupted alone, which a live server also sends to acknowledge new input. */
+    BARE_INTERRUPTED,
+    /** Turn complete alone, which may trail a tool-call turn after its tool response. */
+    BARE_TURN_COMPLETE,
+    /** A boundary with output, a terminal error, or both interrupted and turn complete. */
+    TERMINAL
+  }
+
+  /** What opened a span, which decides how its latency and trailing turn boundaries are read. */
+  enum SpanOrigin {
+    /** A callback at the start of the work that the span measures. */
+    NORMAL,
+    /** First model output with no open model request, so the start time measures no latency. */
+    SYNTHETIC,
+    /** A live tool response, after which the server may still end the tool-call turn. */
+    REOPENED_AFTER_TOOL
   }
 
   public synchronized String getRootAgentName() {
@@ -252,7 +277,7 @@ public final class TraceManager {
                 /* callbackEventId= */ null,
                 /* parentSpanId= */ null,
                 instantOrSystemNow(context),
-                /* hasSyntheticStartTime= */ false));
+                SpanOrigin.NORMAL));
     return spanId;
   }
 
@@ -359,7 +384,7 @@ public final class TraceManager {
         spanName,
         operationId,
         /* callbackEventId= */ null,
-        /* hasSyntheticStartTime= */ false,
+        SpanOrigin.NORMAL,
         instantOrSystemNow(context));
   }
 
@@ -400,7 +425,7 @@ public final class TraceManager {
       InvocationContext context, @Nullable String eventBranch) {
     return ensureLiveLlmRequestSpanOnBranch(
         resolveBranch(context, eventBranch),
-        /* hasSyntheticStartTime= */ false,
+        SpanOrigin.REOPENED_AFTER_TOOL,
         instantOrSystemNow(context));
   }
 
@@ -413,43 +438,39 @@ public final class TraceManager {
       InvocationContext context, boolean isLive, boolean isPartial) {
     String branch = branchKey(context);
     Instant now = instantOrSystemNow(context);
+    // Without a span of its own, a non-live response must not borrow an ancestor's llm_request.
     SpanRecord current =
         isLive
-            ? ensureLiveLlmRequestSpanOnBranch(branch, /* hasSyntheticStartTime= */ true, now)
-            : newestRecord(branch, (key, record) -> true).orElse(null);
+            ? ensureLiveLlmRequestSpanOnBranch(branch, SpanOrigin.SYNTHETIC, now)
+            : newestRecord(
+                    branch,
+                    (key, record) -> key.equals(branch) || !record.kind().equals("llm_request"))
+                .orElse(null);
 
     String spanId = null;
     String parentSpanId = null;
-    Instant startTime = null;
-    Instant firstTokenTime = null;
+    Duration duration = null;
+    Duration timeToFirstToken = null;
     if (current != null) {
       spanId = current.spanId();
       parentSpanId = current.parentSpanId();
       if (current.kind().equals("llm_request")) {
         current.firstTokenTime().compareAndSet(null, now);
         if (!current.hasSyntheticStartTime()) {
-          startTime = current.startTime();
-          firstTokenTime = current.firstTokenTime().get();
+          duration = Duration.between(current.startTime(), now);
+          timeToFirstToken = Duration.between(current.startTime(), current.firstTokenTime().get());
         }
       }
     }
 
-    Duration duration = Duration.ZERO;
-    if (isPartial) {
-      if (startTime != null) {
-        duration = Duration.between(startTime, now);
-      }
-    } else {
+    if (!isPartial) {
+      // The branch's open llm_request span, if any, is the record captured above.
       Deque<SpanRecord> stack = stacksByBranch.get(branch);
       if (stack != null && !stack.isEmpty() && stack.peekLast().kind().equals("llm_request")) {
-        RecordData popped = toRecordData(stack.removeLast(), now);
-        spanId = popped.spanId();
-        parentSpanId = popped.parentSpanId().orElse(null);
-        duration = popped.hasSyntheticStartTime() ? Duration.ZERO : popped.duration();
+        stack.removeLast();
       }
     }
-    return LlmResponseSpanSnapshot.create(
-        spanId, parentSpanId, startTime, firstTokenTime, duration);
+    return LlmResponseSpanSnapshot.create(spanId, parentSpanId, duration, timeToFirstToken);
   }
 
   /**
@@ -483,17 +504,29 @@ public final class TraceManager {
     }
   }
 
-  /** Pops the target branch's top {@code llm_request} span on a terminal live event. */
+  /**
+   * Pops the target branch's top {@code llm_request} span on a live turn boundary. A bare boundary
+   * keeps a span without ordered output open when it may belong to an earlier turn; first-token
+   * time is not consulted, since model callbacks run ahead of the ordered events.
+   */
   @CanIgnoreReturnValue
   synchronized Optional<RecordData> popLiveLlmRequestSpan(
-      InvocationContext context, @Nullable String eventBranch, boolean isBareInterrupted) {
+      InvocationContext context, @Nullable String eventBranch, LiveTurnBoundaryKind boundaryKind) {
     String branch = resolveBranch(context, eventBranch);
     Deque<SpanRecord> stack = stacksByBranch.get(branch);
     if (stack == null || stack.isEmpty() || !stack.peekLast().kind().equals("llm_request")) {
       return Optional.empty();
     }
-    if (isBareInterrupted && !stack.peekLast().orderedOutputObserved().get()) {
+    SpanRecord top = stack.peekLast();
+    boolean hasOrderedOutput = top.orderedOutputObserved().get();
+    if (boundaryKind == LiveTurnBoundaryKind.BARE_INTERRUPTED && !hasOrderedOutput) {
       // A live server may acknowledge new input with a bare interrupted before ordered output.
+      return Optional.empty();
+    }
+    if (boundaryKind == LiveTurnBoundaryKind.BARE_TURN_COMPLETE
+        && !hasOrderedOutput
+        && top.awaitingToolCallTurnComplete().compareAndSet(true, false)) {
+      // A live server may still end the tool-call turn after its tool response, but only once.
       return Optional.empty();
     }
     return Optional.of(toRecordData(stack.removeLast(), instantOrSystemNow(context)));
@@ -552,17 +585,22 @@ public final class TraceManager {
 
   @GuardedBy("this")
   private SpanRecord ensureLiveLlmRequestSpanOnBranch(
-      String branch, boolean hasSyntheticStartTime, Instant now) {
+      String branch, SpanOrigin origin, Instant now) {
     Deque<SpanRecord> stack = stackFor(branch);
     if (!stack.isEmpty() && stack.peekLast().kind().equals("llm_request")) {
-      return stack.peekLast();
+      SpanRecord top = stack.peekLast();
+      if (origin == SpanOrigin.REOPENED_AFTER_TOOL) {
+        // First output may open the span before the tool response event is processed.
+        top.awaitingToolCallTurnComplete().set(true);
+      }
+      return top;
     }
     return pushSpanRecordOnBranch(
         branch,
         /* spanName= */ "llm_request",
         /* operationId= */ null,
         /* callbackEventId= */ null,
-        hasSyntheticStartTime,
+        origin,
         now);
   }
 
@@ -584,7 +622,7 @@ public final class TraceManager {
         spanName,
         operationId,
         callbackEventId,
-        /* hasSyntheticStartTime= */ false,
+        SpanOrigin.NORMAL,
         instantOrSystemNow(context));
   }
 
@@ -599,7 +637,7 @@ public final class TraceManager {
       String spanName,
       @Nullable String operationId,
       @Nullable String callbackEventId,
-      boolean hasSyntheticStartTime,
+      SpanOrigin origin,
       Instant startTime) {
     boolean isLlmRequest = spanName.equals("llm_request");
     boolean isAgent = spanName.startsWith("agent:");
@@ -618,7 +656,7 @@ public final class TraceManager {
             callbackEventId,
             newestRecord(branch, isSkipped.negate()).map(SpanRecord::spanId).orElse(null),
             startTime,
-            hasSyntheticStartTime);
+            origin);
     stackFor(branch).addLast(record);
     return record;
   }
