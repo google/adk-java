@@ -572,29 +572,20 @@ public final class PartConverter {
       return filePartToA2A(part, metadata);
     }
 
-    if (part.functionCall().isPresent()
-        || part.functionResponse().isPresent()
-        || part.executableCode().isPresent()
-        || part.codeExecutionResult().isPresent()) {
-      return dataPartToA2A(part, metadata);
-    }
-
-    throw new IllegalArgumentException("Unsupported GenAI part type");
-  }
-
-  private static DataPart dataPartToA2A(Part part, ImmutableMap.Builder<String, Object> metadata) {
-
     if (part.functionCall().isPresent()) {
       return createDataPartFromFunctionCall(part.functionCall().get(), metadata);
-    } else if (part.functionResponse().isPresent()) {
+    }
+    if (part.functionResponse().isPresent()) {
       return createDataPartFromFunctionResponse(part.functionResponse().get(), metadata);
-    } else if (part.codeExecutionResult().isPresent()) {
+    }
+    if (part.codeExecutionResult().isPresent()) {
       return createDataPartFromCodeExecutionResult(part.codeExecutionResult().get(), metadata);
-    } else if (part.executableCode().isPresent()) {
+    }
+    if (part.executableCode().isPresent()) {
       return createDataPartFromExecutableCode(part.executableCode().get(), metadata);
     }
 
-    throw new IllegalArgumentException("Unsupported GenAI data part type");
+    throw new IllegalArgumentException("Unsupported GenAI part type");
   }
 
   private static FilePart filePartToA2A(Part part, ImmutableMap.Builder<String, Object> metadata) {
