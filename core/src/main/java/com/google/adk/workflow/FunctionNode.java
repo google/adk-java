@@ -93,10 +93,13 @@ import org.jspecify.annotations.Nullable;
  *   <li>Cancellation: a cancel of the node, or an interrupt of the waiting thread, ends the wait
  *       with a {@code CancellationException}, and the event may still be stored; after a cancel
  *       every call throws one and the output is dropped.
- *   <li>Resumes: a body rerun after a pause sends its events again. If the turn is canceled after
- *       an emitted event was stored, a later resume reruns the body only if the node sets {@code
- *       waitForOutput}, or runs through {@code ctx.runNode} or as the app's root node with {@code
- *       rerunOnResume} false.
+ *   <li>Resumes: a body rerun after a pause sends its events again. If its run is canceled after an
+ *       emitted event is stored, the node counts as finished. On a later resume, a node started
+ *       through {@code ctx.runNode} or as the app's root node reruns its body unless it sets {@code
+ *       rerunOnResume} without {@code waitForOutput}; otherwise, a node that sets {@code
+ *       rerunOnResume} reruns only for an answer to its calls or a user reply meant for it or one
+ *       of its tasks, a node that sets only {@code waitForOutput} reruns only for such a user
+ *       reply, and any other node does not rerun.
  * </ul>
  *
  * <p>Only the workflow runner runs a {@code FunctionNode}; from another node's body, run it with

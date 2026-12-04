@@ -534,32 +534,87 @@ public final class ResumeScanTest {
   }
 
   @Test
-  public void intercept_finishedRerunNodeThatWaitsForOutput_stillRuns() {
-    Node node = new WaitingNode("n", (ctx, input) -> Flowable.empty(), /* rerunOnResume= */ true);
-    RecoveredNode answered = new RecoveredNode();
-    answered.interruptIds.add("a");
-    answered.resolvedResponses.put("a", 1);
-    answered.finishedAfterResume = true;
-    RecoveredNode unasked = new RecoveredNode();
-    unasked.finishedAfterResume = true;
+  public void intercept_finishedGraphNodeThatWaitsForOutput_doesNotRunAgain() {
+    Node node = new WaitingNode("n", (ctx, input) -> Flowable.empty());
+    Node rerunNode =
+        new WaitingNode("n", (ctx, input) -> Flowable.empty(), /* rerunOnResume= */ true);
 
-    Interception answeredInterception =
+    Interception plain =
         ResumeScan.intercept(
             node,
-            answered,
+            finishedWaitingNode(),
             /* dynamic= */ false,
             /* canceledMidRun= */ false,
             /* failedThisTurn= */ false);
-    Interception unaskedInterception =
+    Interception rerun =
         ResumeScan.intercept(
-            node,
-            unasked,
+            rerunNode,
+            finishedAfterItsAnswer(),
             /* dynamic= */ false,
             /* canceledMidRun= */ false,
             /* failedThisTurn= */ false);
 
-    assertThat(answeredInterception.shouldRun()).isTrue();
-    assertThat(unaskedInterception.shouldRun()).isTrue();
+    // Unlike Python, a node that also sets rerunOnResume does not run again either.
+    assertThat(plain.shouldRun()).isFalse();
+    assertThat(rerun.shouldRun()).isFalse();
+  }
+
+  @Test
+  public void intercept_finishedDynamicNodeThatWaitsForOutput_runsAgain() {
+    Node node = new WaitingNode("n", (ctx, input) -> Flowable.empty());
+    Node rerunNode =
+        new WaitingNode("n", (ctx, input) -> Flowable.empty(), /* rerunOnResume= */ true);
+
+    Interception plain =
+        ResumeScan.intercept(
+            node,
+            finishedWaitingNode(),
+            /* dynamic= */ true,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+    Interception rerun =
+        ResumeScan.intercept(
+            rerunNode,
+            finishedAfterItsAnswer(),
+            /* dynamic= */ true,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // As in Python: a run canceled by its caller's pause looks finished.
+    assertThat(plain.shouldRun()).isTrue();
+    assertThat(rerun.shouldRun()).isTrue();
+  }
+
+  @Test
+  public void intercept_finishedNodeThatWaitsForOutput_runsAgainForAReplyMeantForIt() {
+    Node node = new WaitingNode("n", (ctx, input) -> Flowable.empty());
+    Event question =
+        nodeEvent("wf@1/n@1").isolationScope("s").content(modelText("which one?")).build();
+    Event taskQuestion =
+        nodeEvent("wf@1/n@1/task@t1").isolationScope("t1").content(modelText("when?")).build();
+    RecoveredNode replied =
+        ResumeScan.scan(ImmutableList.of(question, replyEvent("s")), "wf@1", "inv").get("n@1");
+    RecoveredNode taskReplied =
+        ResumeScan.scan(ImmutableList.of(question, taskQuestion, replyEvent("t1")), "wf@1", "inv")
+            .get("n@1");
+
+    Interception afterReply =
+        ResumeScan.intercept(
+            node,
+            replied,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+    Interception afterTaskReply =
+        ResumeScan.intercept(
+            node,
+            taskReplied,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    assertThat(afterReply.shouldRun()).isTrue();
+    assertThat(afterTaskReply.shouldRun()).isTrue();
   }
 
   @Test
@@ -1097,6 +1152,25 @@ public final class ResumeScanTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> ResumeScan.validateAnswer(countOrAge, ImmutableMap.of("count", "many"), "a"));
+  }
+
+  private static RecoveredNode finishedWaitingNode() {
+    return ResumeScan.scan(
+            ImmutableList.of(nodeEvent("wf@1/n@1").content(modelText("hello")).build()),
+            "wf@1",
+            "inv")
+        .get("n@1");
+  }
+
+  private static RecoveredNode finishedAfterItsAnswer() {
+    return ResumeScan.scan(
+            ImmutableList.of(
+                interruptEvent("wf@1/n@1", "ask_1"),
+                answerEvent("ask_1", ImmutableMap.of("v", 1)),
+                nodeEvent("wf@1/n@1").content(modelText("thanks")).build()),
+            "wf@1",
+            "inv")
+        .get("n@1");
   }
 
   /**

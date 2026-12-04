@@ -778,6 +778,116 @@ public final class WorkflowResumeTest {
   }
 
   @Test
+  public void resume_nodeThatWaitsForOutputAndFinishedWithoutOne_doesNotRunAgain() {
+    AtomicInteger talkerRuns = new AtomicInteger();
+    Node ask = longRunningAsk("ask", "ask_1");
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, talker(talkerRuns)), new Edge(START, ask)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    // The answer is for another node's call, so the talker does not resend its message.
+    assertThat(talkerRuns.get()).isEqualTo(1);
+    assertThat(pathsOf(events)).doesNotContain("wf@1/talker@1");
+    assertThat(outputEventAt(events, "wf@1/ask@1").output()).hasValue(ImmutableMap.of("v", 1));
+  }
+
+  @Test
+  public void resume_joinAfterNodeThatWaitsForOutputAndFinishedWithoutOne_keepsWaitingForIt() {
+    AtomicInteger talkerRuns = new AtomicInteger();
+    Node talker = talker(talkerRuns);
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, talker),
+                new Edge(START, ask),
+                new Edge(talker, join),
+                new Edge(ask, join)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    // The talker replays with no output, so the join keeps waiting for it.
+    assertThat(talkerRuns.get()).isEqualTo(1);
+    assertThat(outputEventAt(events, "wf@1/ask@1").output()).hasValue(ImmutableMap.of("v", 1));
+    assertThat(events.stream().filter(event -> pathOf(event).equals("wf@1/j@1"))).isEmpty();
+  }
+
+  @Test
+  public void nodeThatWaitsForOutputAndFinishedWithoutOne_nextUserMessage_runsItAgain() {
+    AtomicInteger talkerRuns = new AtomicInteger();
+    Node ask = longRunningAsk("ask", "ask_1");
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, talker(talkerRuns)), new Edge(START, ask)));
+    session.advance(go());
+    session.advance(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    ImmutableList<Event> events = session.turn(go());
+
+    // A plain message starts a new invocation, so the talker runs again.
+    assertThat(talkerRuns.get()).isEqualTo(2);
+    assertThat(pathsOf(events)).contains("wf@1/talker@1");
+    assertThat(session.invocationIds()).hasSize(2);
+  }
+
+  @Test
+  public void resume_nodeThatWaitsForOutputAndDelegatedATask_runsAgainForTheReplyToTheTask() {
+    AtomicInteger delegatorRuns = new AtomicInteger();
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(
+                TestLlm.create(
+                    TestUtils.createTextLlmResponse("Which one?"),
+                    TestUtils.createFunctionCallLlmResponse(
+                        "finish_1", "finish_task", ImmutableMap.of("result", "done"))))
+            .mode(AgentMode.TASK)
+            .build();
+    Node delegator =
+        new WaitingNode(
+            "delegator",
+            (ctx, input) -> {
+              delegatorRuns.incrementAndGet();
+              return Flowable.<Object>just(newEvent().content(modelText("asking")).build())
+                  .concatWith(
+                      Flowable.defer(() ->
+                          ctx.runNode(
+                                  worker,
+                                  "pick one",
+                                  RunNodeConfig.builder().raiseOnWait(true).build())
+                              .toFlowable()));
+            },
+            /* rerunOnResume= */ true);
+    Node ask = longRunningAsk("ask", "ask_1");
+    JoinNode join = JoinNode.builder().name("j").build();
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, delegator),
+                new Edge(START, ask),
+                new Edge(delegator, join),
+                new Edge(ask, join)));
+    session.advance(go());
+    session.advance(answer("ask_1", ImmutableMap.of("v", 1)));
+    int runsBeforeTheReply = delegatorRuns.get();
+
+    ImmutableList<Event> events =
+        session.turn(Content.builder().role("user").parts(Part.fromText("the second")).build());
+
+    // The answer to the sibling left the delegator done; the reply to its task runs it again.
+    assertThat(runsBeforeTheReply).isEqualTo(1);
+    assertThat(delegatorRuns.get()).isEqualTo(2);
+    assertThat(outputEventAt(events, "wf@1/j@1").output())
+        .hasValue(
+            ImmutableMap.of(
+                "delegator", ImmutableMap.of("result", "done"), "ask", ImmutableMap.of("v", 1)));
+    assertThat(session.invocationIds()).hasSize(1);
+  }
+
+  @Test
   public void resume_nodeAfterStartThatRunsAgain_getsTheOriginalUserMessage() {
     List<@Nullable Object> inputs = Collections.synchronizedList(new ArrayList<>());
     Node reader =
@@ -2142,6 +2252,19 @@ public final class WorkflowResumeTest {
     session.advance(go());
     ImmutableList<Event> events = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
     return ((Map<?, ?>) outputEventAt(events, "wf@1/j@1").output().orElseThrow()).get("chat");
+  }
+
+  /**
+   * Returns a node named talker that waits for output, sends a message with no output, and counts
+   * runs in {@code runs}.
+   */
+  private static Node talker(AtomicInteger runs) {
+    return new WaitingNode(
+        "talker",
+        (ctx, input) -> {
+          runs.incrementAndGet();
+          return Flowable.just(newEvent().content(modelText("hello")).build());
+        });
   }
 
   private static ImmutableList<Event> interruptEvents(List<Event> events) {

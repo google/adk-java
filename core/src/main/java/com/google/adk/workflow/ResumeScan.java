@@ -111,8 +111,10 @@ final class ResumeScan {
    * failed, in {@code recovered} or {@code failedThisTurn}, reruns; a recorded output, route or
    * transfer replays, though a reply to one of its tasks does not replay a transfer; a node {@code
    * canceledMidRun} in this turn reruns; an answered node that does not rerun on resume completes
-   * with its answers. Otherwise a node that reruns on resume reruns unless it finished since its
-   * last answer or reply, and a {@code dynamic} node reruns while a graph node does not.
+   * with its answers. Otherwise, in order: an {@link LlmAgent} that waits for output and finished
+   * since its last answer or reply replays; a {@code dynamic} node that waits for output reruns; a
+   * node that reruns on resume or waits for output reruns unless it finished since its last answer
+   * or reply; any other {@code dynamic} node reruns, while a graph node does not.
    */
   static Interception intercept(
       Node node,
@@ -196,9 +198,10 @@ final class ResumeScan {
       return Interception.replay(
           /* output= */ null, /* route= */ null, branch, /* transferToAgent= */ null);
     }
-    // A rerun node that finished without an output stays done, so its side effects don't repeat.
+    // A dynamic node waiting for output reruns (as in Python): a canceled run looks finished.
     boolean shouldRun =
-        node.waitForOutput() || (rerunOnResume ? !recovered.finishedAfterResume : dynamic);
+        (node.waitForOutput() && dynamic)
+            || ((node.waitForOutput() || rerunOnResume) ? !recovered.finishedAfterResume : dynamic);
     return shouldRun
         ? Interception.run(resolved)
         : Interception.replay(
@@ -529,6 +532,7 @@ final class ResumeScan {
       }
       String scope = event.isolationScope().orElse(null);
       if (scope == null) {
+        // Deliberately not tracked: unscoped replies only rarely reach a running invocation.
         return;
       }
       for (RecoveredNode node : recovered.values()) {

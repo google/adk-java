@@ -50,7 +50,10 @@ public interface Node {
 
   /**
    * Returns {@code true} if the node stays re-triggerable until it produces an output or a route,
-   * instead of completing when its run completes.
+   * instead of completing when its run completes. In a workflow graph, if a run ends with neither
+   * and its own last event has no function call or response, the node reruns on resume only for a
+   * user reply meant for it or one of its tasks, or (if it also reruns on resume) for an answer to
+   * its calls.
    */
   @Experimental
   default boolean waitForOutput() {

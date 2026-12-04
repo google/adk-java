@@ -3426,6 +3426,47 @@ public final class FunctionNodeTest {
   }
 
   @Test
+  public void pause_childThatWaitsForOutputLeftRunning_isCanceledAndRunsAgainOnResume() {
+    // As in Python, "talker" runs again on resume even though its canceled run looks finished.
+    CountDownLatch emitted = new CountDownLatch(1);
+    AtomicInteger talkerRuns = new AtomicInteger();
+    FunctionNode<Object, String> talker =
+        FunctionNodes.builder(Object.class, String.class)
+            .name("talker")
+            .waitForOutput(true)
+            .body((ctx, in) -> {
+              int run = talkerRuns.incrementAndGet();
+              ctx.emit(text("working"));
+              if (run == 1) {
+                emitted.countDown();
+                Thread.sleep(2_000);
+              }
+              return "t" + run;
+            })
+            .build();
+    FunctionNode<Content, Object> asker =
+        FunctionNodes.builder(Content.class, Object.class)
+            .name("asker")
+            .rerunOnResume(true)
+            .body((ctx, message) -> {
+              if (!ctx.resumeInputs().containsKey("q_1")) {
+                Disposable unused = ctx.runNode(talker).subscribe(output -> {}, error -> {});
+                emitted.await();
+                return FunctionNodes.requestInput("q_1");
+              }
+              return ctx.runNode(talker).blockingGet();
+            })
+            .build();
+    WorkflowSession session = new WorkflowSession(chain(asker, captureInput("reply")));
+
+    var unused = session.turn(go());
+    ImmutableList<Event> events = session.turn(requestResult("q_1", "yes"));
+
+    assertThat(talkerRuns.get()).isEqualTo(2);
+    assertThat(replyInput(events)).isEqualTo("t2");
+  }
+
+  @Test
   public void runDisposed_childABodyDidNotWaitFor_isCanceled() throws Exception {
     // "caller" starts "child" without waiting for it, then sleeps until the run is disposed.
     CountDownLatch childStarted = new CountDownLatch(1);
