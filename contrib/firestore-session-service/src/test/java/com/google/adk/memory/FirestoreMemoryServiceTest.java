@@ -21,8 +21,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.google.adk.sessions.Session;
 import com.google.api.core.ApiFutures;
 import com.google.cloud.firestore.CollectionGroup;
 import com.google.cloud.firestore.Firestore;
@@ -189,6 +191,27 @@ public class FirestoreMemoryServiceTest {
           assertThat(response.memories().get(0).content().parts().get().isEmpty());
           return true;
         });
+  }
+
+  /** Tests that addSessionToMemory completes without error (it is a deliberate no-op). */
+  @Test
+  void addSessionToMemory_completesSuccessfully() {
+    Session session = mock(Session.class);
+
+    memoryService.addSessionToMemory(session).test().assertComplete();
+  }
+
+  /** Tests that searchMemory returns empty when every query word is a stop word. */
+  @Test
+  void searchMemory_withAllStopWordsQuery_returnsEmptyWithoutHittingFirestore() {
+    // "a the is" are all stop words — extractKeywords returns empty set,
+    // so searchMemory short-circuits without touching Firestore.
+    TestObserver<SearchMemoryResponse> testObserver =
+        memoryService.searchMemory("test-app", "test-user", "a the is").test();
+
+    testObserver.awaitCount(1);
+    testObserver.assertComplete();
+    testObserver.assertValue(response -> response.memories().isEmpty());
   }
 
   /** Tests that searchMemory handles documents with non-text content parts gracefully. */
