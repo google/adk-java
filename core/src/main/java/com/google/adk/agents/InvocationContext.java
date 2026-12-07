@@ -267,8 +267,8 @@ public class InvocationContext {
   }
 
   /**
-   * Returns the isolation scope of the workflow node that the agent runs as, or empty when the node
-   * is unscoped or outside a workflow.
+   * Returns the isolation scope of the workflow node that the agent runs as, or the scope set on
+   * the builder, or empty when there is none.
    *
    * <p>This method is only for use by Agent Development Kit.
    */
@@ -1024,9 +1024,15 @@ public class InvocationContext {
       return this;
     }
 
-    /** Sets the isolation scope of the workflow node that the agent runs as. */
+    /**
+     * Sets the isolation scope the agent reads its history from; it does not put the scope on the
+     * events the agent writes. A workflow node run replaces it with the node's own.
+     *
+     * <p>This method is only for use by Agent Development Kit.
+     */
+    @Experimental
     @CanIgnoreReturnValue
-    Builder isolationScope(@Nullable String isolationScope) {
+    public Builder isolationScope(@Nullable String isolationScope) {
       this.isolationScope = isolationScope;
       return this;
     }
