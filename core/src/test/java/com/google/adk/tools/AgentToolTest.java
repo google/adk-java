@@ -17,10 +17,12 @@
 package com.google.adk.tools;
 
 import static com.google.adk.testing.TestUtils.createEvent;
+import static com.google.adk.testing.TestUtils.createFunctionCallLlmResponse;
 import static com.google.adk.testing.TestUtils.createInvocationContext;
 import static com.google.adk.testing.TestUtils.createSubAgent;
 import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
+import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
@@ -51,6 +53,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
+import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -401,6 +404,862 @@ public final class AgentToolTest {
         agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
 
     assertThat(result).containsExactly("result", "First text part. Second text part.");
+  }
+
+  @Test
+  public void call_treeWithATaskAgent_runsTheTaskAndReturnsTheReply() {
+    TestLlm workerModel =
+        TestLlm.create(
+            createFunctionCallLlmResponse(
+                "f1", "finish_task", ImmutableMap.of("result", "worked")));
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(workerModel)
+            .mode(AgentMode.TASK)
+            .build();
+    TestLlm coordinatorModel =
+        TestLlm.create(
+            createFunctionCallLlmResponse("t1", "worker", ImmutableMap.of("request", "do it")),
+            createTextLlmResponse("coordinator done"));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(coordinatorModel)
+            .subAgents(worker)
+            .build();
+    AgentTool agentTool = AgentTool.create(coordinator);
+
+    Map<String, Object> result =
+        agentTool
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", "coordinator done");
+    assertThat(workerModel.getRequests()).hasSize(1);
+    assertThat(coordinatorModel.getLastRequest().contents().toString()).contains("worked");
+  }
+
+  @Test
+  public void call_treeWhoseTaskAsksTheUser_returnsAnError() {
+    TestLlm workerModel = TestLlm.create(createTextLlmResponse("Which city?"));
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(workerModel)
+            .mode(AgentMode.TASK)
+            .build();
+    TestLlm coordinatorModel =
+        TestLlm.create(
+            createFunctionCallLlmResponse("t1", "worker", ImmutableMap.of("request", "do it")),
+            createTextLlmResponse("coordinator done"));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(coordinatorModel)
+            .subAgents(worker)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    // As in Python, the nested session is discarded, so the task can't resume.
+    assertThat(result.get("error").toString()).contains("[worker]");
+    assertThat(coordinatorModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void call_treeWithATaskInASequence_runsItAsAnAgentWithoutAMode() {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(TestLlm.create(createTextLlmResponse("Step 1 done.")))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .description("Finishes.")
+            .model(TestLlm.create(createTextLlmResponse("All done.")))
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "x1", "transfer_to_agent", ImmutableMap.of("agent_name", "steps"))))
+            .subAgents(SequentialAgent.builder().name("steps").subAgents(worker, helper).build())
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    // Without a delegation call the task gets no finish_task, so its reply is just a step.
+    assertThat(result).containsExactly("result", "All done.");
+  }
+
+  @Test
+  public void call_treeWhoseTaskHandsOffToItsHelper_returnsTheDelegatorsReply() {
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .description("Helps.")
+            .model(TestLlm.create(createTextLlmResponse("Helper here.")))
+            .build();
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "x1", "transfer_to_agent", ImmutableMap.of("agent_name", "helper"))))
+            .mode(AgentMode.TASK)
+            .subAgents(helper)
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse("t1", "worker", ImmutableMap.of("request", "go")),
+                    createTextLlmResponse("Root done.")))
+            .subAgents(worker)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", "Root done.");
+  }
+
+  @Test
+  public void call_treeWhoseTaskHandsBackToItsDelegator_returnsTheDelegatorsReply() {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "x1", "transfer_to_agent", ImmutableMap.of("agent_name", "coordinator"))))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "t1", "worker", ImmutableMap.of("request", "do it")),
+                    createTextLlmResponse("Taken over."),
+                    createTextLlmResponse("Root done.")))
+            .subAgents(worker)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    // The coordinator takes over as the handoff target, then answers as the delegator.
+    assertThat(result).containsExactly("result", "Root done.");
+  }
+
+  @Test
+  public void call_treeWhoseTaskFailsWithAnExecutionError_returnsTheError() {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(
+                TestLlm.create(
+                    LlmResponse.builder()
+                        .errorCode(new FinishReason("INTERNAL"))
+                        .errorMessage("backend broke")
+                        .build()))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "t1", "worker", ImmutableMap.of("request", "do it")),
+                    createTextLlmResponse("Coordinator saw failure.")))
+            .subAgents(worker)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    // The failed task does not wait on the user, so the run reports its error.
+    assertThat(result).containsExactly("result", "backend broke");
+  }
+
+  @Test
+  public void call_treeWhoseTaskFailsBesideAnotherDelegation_returnsTheFailedTasksError() {
+    LlmAgent first =
+        LlmAgent.builder()
+            .name("first")
+            .description("Does part one.")
+            .model(
+                TestLlm.create(
+                    LlmResponse.builder()
+                        .errorCode(new FinishReason("INTERNAL"))
+                        .errorMessage("first broke")
+                        .build()))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent second =
+        LlmAgent.builder()
+            .name("second")
+            .description("Does part two.")
+            .model(TestLlm.create(createTextLlmResponse("Which part?")))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    LlmResponse.builder()
+                        .content(
+                            Content.builder()
+                                .role("model")
+                                .parts(
+                                    Part.builder()
+                                        .functionCall(
+                                            FunctionCall.builder()
+                                                .id("t1")
+                                                .name("first")
+                                                .args(ImmutableMap.of("request", "a"))
+                                                .build())
+                                        .build(),
+                                    Part.builder()
+                                        .functionCall(
+                                            FunctionCall.builder()
+                                                .id("t2")
+                                                .name("second")
+                                                .args(ImmutableMap.of("request", "b"))
+                                                .build())
+                                        .build())
+                                .build())
+                        .build()))
+            .subAgents(first, second)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    // The failure stops the run, so the other delegation is not reported as waiting.
+    assertThat(result).containsExactly("result", "first broke");
+  }
+
+  @Test
+  public void call_treeWhoseNestedTaskFails_returnsItsError() {
+    LlmAgent subworker =
+        LlmAgent.builder()
+            .name("subworker")
+            .description("Does the detail.")
+            .model(
+                TestLlm.create(
+                    LlmResponse.builder()
+                        .errorCode(new FinishReason("INTERNAL"))
+                        .errorMessage("subworker broke")
+                        .build()))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent lead =
+        LlmAgent.builder()
+            .name("lead")
+            .description("Leads the work.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "s1", "subworker", ImmutableMap.of("request", "detail"))))
+            .mode(AgentMode.TASK)
+            .subAgents(subworker)
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse("t1", "lead", ImmutableMap.of("request", "go"))))
+            .subAgents(lead)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", "subworker broke");
+  }
+
+  @Test
+  public void call_treeWhoseTaskFailsAfterTheDelegatorsPreamble_returnsTheError() {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(
+                TestLlm.create(
+                    LlmResponse.builder()
+                        .errorCode(new FinishReason("INTERNAL"))
+                        .errorMessage("backend broke")
+                        .build()))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    LlmResponse.builder()
+                        .content(
+                            Content.builder()
+                                .role("model")
+                                .parts(
+                                    Part.fromText("Let me check with worker."),
+                                    Part.builder()
+                                        .functionCall(
+                                            FunctionCall.builder()
+                                                .id("t1")
+                                                .name("worker")
+                                                .args(ImmutableMap.of("request", "do it"))
+                                                .build())
+                                        .build())
+                                .build())
+                        .build()))
+            .subAgents(worker)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    // As a classic transfer does, the run reports the task's error, not the delegator's preamble.
+    assertThat(result).containsExactly("result", "backend broke");
+  }
+
+  @Test
+  public void call_treeWhoseTaskHelperFailsThenTheDelegatorAnswers_returnsTheDelegatorsReply() {
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .description("Helps.")
+            .model(
+                TestLlm.create(
+                    LlmResponse.builder()
+                        .errorCode(new FinishReason("INTERNAL"))
+                        .errorMessage("helper broke")
+                        .build()))
+            .build();
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "x1", "transfer_to_agent", ImmutableMap.of("agent_name", "helper"))))
+            .mode(AgentMode.TASK)
+            .subAgents(helper)
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse("t1", "worker", ImmutableMap.of("request", "go")),
+                    createTextLlmResponse("Root done.")))
+            .subAgents(worker)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    // The delegation call was answered, so the run went on past the failure.
+    assertThat(result).containsExactly("result", "Root done.");
+  }
+
+  @Test
+  public void call_treeWhoseAnsweredTaskFailedThenAnotherTaskAsks_returnsAnError() {
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does the work.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "x1", "transfer_to_agent", ImmutableMap.of("agent_name", "coordinator"))))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent asker =
+        LlmAgent.builder()
+            .name("asker")
+            .description("Asks.")
+            .model(TestLlm.create(createTextLlmResponse("Which city?")))
+            .mode(AgentMode.TASK)
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "t1", "worker", ImmutableMap.of("request", "do it")),
+                    LlmResponse.builder()
+                        .errorCode(new FinishReason("INTERNAL"))
+                        .errorMessage("coordinator broke after handback")
+                        .build(),
+                    createFunctionCallLlmResponse("t2", "asker", ImmutableMap.of("request", "ask")),
+                    createTextLlmResponse("Root done.")))
+            .subAgents(worker, asker)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    // The earlier failure's call was answered, so it doesn't hide the later task's wait.
+    assertThat(result).doesNotContainKey("result");
+    assertThat(result.get("error").toString()).contains("[asker]");
+  }
+
+  @Test
+  public void call_treeWithModesWithAnUnansweredLongRunningCall_returnsAnError() {
+    LongRunningFunctionTool tool =
+        LongRunningFunctionTool.create(TestTools.class, "waitForApproval");
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("approver")
+            .description("Approves.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse("lr1", tool.name(), ImmutableMap.of()),
+                    createTextLlmResponse("Waiting for approval.")))
+            .mode(AgentMode.CHAT)
+            .tools(tool)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(agent)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(agent))
+            .blockingGet();
+
+    assertThat(result.get("error").toString()).contains("[lr1]");
+  }
+
+  @Test
+  public void call_treeWithModesWithALongRunningCallItsToolAnswers_returnsTheReply() {
+    LongRunningFunctionTool tool = LongRunningFunctionTool.create(TestTools.class, "startJob");
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("starter")
+            .description("Starts jobs.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse("lr1", tool.name(), ImmutableMap.of()),
+                    createTextLlmResponse("Job started.")))
+            .mode(AgentMode.CHAT)
+            .tools(tool)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(agent)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(agent))
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", "Job started.");
+  }
+
+  @Test
+  public void call_treeWithModesWhoseToolAsksForConfirmation_returnsAnError() {
+    FunctionTool tool =
+        FunctionTool.create(TestTools.class, "deleteItem", /* requireConfirmation= */ true);
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("deleter")
+            .description("Deletes.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse("c1", tool.name(), ImmutableMap.of()),
+                    createTextLlmResponse("Deleted.")))
+            .mode(AgentMode.CHAT)
+            .tools(tool)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(agent)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(agent))
+            .blockingGet();
+
+    assertThat(result).containsKey("error");
+  }
+
+  @Test
+  public void call_agentWithoutModesWithAnUnansweredLongRunningCall_returnsItsOutput() {
+    LongRunningFunctionTool tool =
+        LongRunningFunctionTool.create(TestTools.class, "waitForApproval");
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("approver")
+            .description("Approves.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse("lr1", tool.name(), ImmutableMap.of()),
+                    createTextLlmResponse("Waiting for approval.")))
+            .tools(tool)
+            .build();
+    ToolContext toolContext = createToolContext(agent);
+
+    Map<String, Object> result =
+        AgentTool.create(agent)
+            .runAsync(ImmutableMap.of("request", "go"), toolContext)
+            .blockingGet();
+
+    // Outside a workflow the tool returns the output, as ADK Kotlin and adk-python 1.x do.
+    assertThat(result).containsExactly("result", "");
+    assertThat(toolContext.actions().skipSummarization()).isEmpty();
+  }
+
+  @Test
+  public void call_agentWithoutModesWhoseToolAsksForConfirmation_returnsItsOutput() {
+    FunctionTool tool =
+        FunctionTool.create(TestTools.class, "deleteItem", /* requireConfirmation= */ true);
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("deleter")
+            .description("Deletes.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse("c1", tool.name(), ImmutableMap.of()),
+                    createTextLlmResponse("Deleted.")))
+            .tools(tool)
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(agent)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(agent))
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", "Deleted.");
+  }
+
+  /** Tools for the long-running and confirmation tests. */
+  public static final class TestTools {
+    private TestTools() {}
+
+    public static Map<String, Object> waitForApproval() {
+      return null;
+    }
+
+    public static Map<String, Object> startJob() {
+      return ImmutableMap.of("status", "started");
+    }
+
+    public static Map<String, Object> deleteItem() {
+      return ImmutableMap.of("status", "deleted");
+    }
+  }
+
+  @Test
+  public void call_skippingSummarizationWithATaskThatAsks_letsTheCallerSeeTheError() {
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "t1", "worker", ImmutableMap.of("request", "do it"))))
+            .subAgents(
+                LlmAgent.builder()
+                    .name("worker")
+                    .description("Does the work.")
+                    .model(TestLlm.create(createTextLlmResponse("Which city?")))
+                    .mode(AgentMode.TASK)
+                    .build())
+            .build();
+    ToolContext toolContext = createToolContext(coordinator);
+
+    var unused =
+        AgentTool.create(coordinator, /* skipSummarization= */ true)
+            .runAsync(ImmutableMap.of("request", "go"), toolContext)
+            .blockingGet();
+
+    // As in Python, the calling model, not the user, gets the error.
+    assertThat(toolContext.actions().skipSummarization()).hasValue(false);
+  }
+
+  @Test
+  public void call_treeWithASingleTurnAgent_runsItAsATool() {
+    TestLlm helperModel = TestLlm.create(createTextLlmResponse("Paris"));
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .description("Answers.")
+            .model(helperModel)
+            .mode(AgentMode.SINGLE_TURN)
+            .build();
+    TestLlm coordinatorModel =
+        TestLlm.create(
+            createFunctionCallLlmResponse("h1", "helper", ImmutableMap.of("request", "capital?")),
+            createTextLlmResponse("coordinator done"));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(coordinatorModel)
+            .subAgents(helper)
+            .build();
+
+    // The caller's name need not be a valid app name.
+    LlmAgent caller = LlmAgent.builder().name("front-desk").build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(caller))
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", "coordinator done");
+    assertThat(helperModel.getRequests()).hasSize(1);
+    assertThat(coordinatorModel.getLastRequest().contents().toString()).contains("Paris");
+  }
+
+  @Test
+  public void call_treeWithModesAndIncludePlugins_runsTheCallersPlugins() {
+    AtomicBoolean callbackCalled = new AtomicBoolean(false);
+    Plugin plugin =
+        new Plugin() {
+          @Override
+          public String getName() {
+            return "plugin";
+          }
+
+          @Override
+          public Maybe<Content> beforeRunCallback(InvocationContext invocationContext) {
+            callbackCalled.set(true);
+            return Maybe.empty();
+          }
+        };
+    TestLlm helperModel = TestLlm.create(createTextLlmResponse("Paris"));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "h1", "helper", ImmutableMap.of("request", "capital?")),
+                    createTextLlmResponse("coordinator done")))
+            .subAgents(
+                LlmAgent.builder()
+                    .name("helper")
+                    .description("Answers.")
+                    .model(helperModel)
+                    .mode(AgentMode.SINGLE_TURN)
+                    .build())
+            .build();
+    Session session =
+        sessionService
+            .createSession("test-app", "test-user", (Map<String, Object>) null, "test-session")
+            .blockingGet();
+    ToolContext toolContext =
+        ToolContext.builder(
+                InvocationContext.builder()
+                    .invocationId(InvocationContext.newInvocationContextId())
+                    .agent(coordinator)
+                    .session(session)
+                    .sessionService(sessionService)
+                    .pluginManager(new PluginManager(ImmutableList.of(plugin)))
+                    .build())
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator, /* skipSummarization= */ false, /* includePlugins= */ true)
+            .runAsync(ImmutableMap.of("request", "go"), toolContext)
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", "coordinator done");
+    assertThat(callbackCalled.get()).isTrue();
+    // The helper runs only on the workflow path, so the plugins reached that path.
+    assertThat(helperModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void create_treeWithModesAndADottedName_throws() {
+    LlmAgent root =
+        LlmAgent.builder()
+            .name("root")
+            .mode(AgentMode.CHAT)
+            .subAgents(LlmAgent.builder().name("billing.desk").build())
+            .build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> AgentTool.create(root));
+
+    assertThat(error)
+        .hasMessageThat()
+        .isEqualTo(
+            "Agents [billing.desk] run as workflow nodes, so their names must not contain '.'.");
+  }
+
+  @Test
+  public void create_treeWithModesAndADottedRootName_throws() {
+    LlmAgent root =
+        LlmAgent.builder()
+            .name("billing.root")
+            .subAgents(modeAgent("worker", AgentMode.TASK))
+            .build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> AgentTool.create(root));
+
+    assertThat(error).hasMessageThat().contains("[billing.root]");
+  }
+
+  @Test
+  public void create_treeWithModesUnderADottedAncestor_throws() {
+    LlmAgent root =
+        LlmAgent.builder().name("root").subAgents(modeAgent("worker", AgentMode.TASK)).build();
+    LlmAgent unused = LlmAgent.builder().name("front.desk").subAgents(root).build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> AgentTool.create(root));
+
+    // The agent also runs under its ancestors' node paths, so their names count too.
+    assertThat(error).hasMessageThat().contains("[front.desk]");
+  }
+
+  @Test
+  public void call_treeWithModesWhoseRootSetsOutputKey_writesTheCallersState() {
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "h1", "helper", ImmutableMap.of("request", "capital?")),
+                    createTextLlmResponse("Paris it is")))
+            .outputKey("answer")
+            .subAgents(
+                LlmAgent.builder()
+                    .name("helper")
+                    .description("Answers.")
+                    .model(TestLlm.create(createTextLlmResponse("Paris")))
+                    .mode(AgentMode.SINGLE_TURN)
+                    .build())
+            .build();
+    ToolContext toolContext = createToolContext(coordinator);
+
+    var unused =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), toolContext)
+            .blockingGet();
+
+    assertThat(toolContext.state()).containsEntry("answer", "Paris it is");
+  }
+
+  @Test
+  public void call_treeWithModesWhoseRootHasAnOutputSchema_validatesTheReply() {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("city", Schema.builder().type("STRING").build()))
+            .required(ImmutableList.of("city"))
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .description("Coordinates.")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "h1", "helper", ImmutableMap.of("request", "capital?")),
+                    createTextLlmResponse("{\"city\": \"Paris\"}")))
+            .outputSchema(outputSchema)
+            .subAgents(
+                LlmAgent.builder()
+                    .name("helper")
+                    .description("Answers.")
+                    .model(TestLlm.create(createTextLlmResponse("Paris")))
+                    .mode(AgentMode.SINGLE_TURN)
+                    .build())
+            .build();
+
+    Map<String, Object> result =
+        AgentTool.create(coordinator)
+            .runAsync(ImmutableMap.of("request", "go"), createToolContext(coordinator))
+            .blockingGet();
+
+    assertThat(result).containsExactly("city", "Paris");
+  }
+
+  @Test
+  public void create_nonLlmAgentWithAModeBelow_throws() {
+    SequentialAgent steps =
+        SequentialAgent.builder()
+            .name("steps")
+            .subAgents(modeAgent("worker", AgentMode.TASK))
+            .build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> AgentTool.create(steps));
+
+    assertThat(error)
+        .hasMessageThat()
+        .isEqualTo("AgentTool runs agent modes only under an LlmAgent, but 'steps' is not one.");
+  }
+
+  @Test
+  public void create_singleTurnAgent_throws() {
+    LlmAgent agent = modeAgent("single", AgentMode.SINGLE_TURN);
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> AgentTool.create(agent));
+
+    assertThat(error)
+        .hasMessageThat()
+        .isEqualTo("AgentTool can't run the single-turn agent 'single' as a root.");
+  }
+
+  private static LlmAgent modeAgent(String name, AgentMode mode) {
+    return LlmAgent.builder().name(name).mode(mode).build();
   }
 
   @Test

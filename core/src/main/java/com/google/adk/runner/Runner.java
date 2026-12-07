@@ -64,6 +64,7 @@ import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.NodeRunner;
+import com.google.adk.workflow.NodeValidation;
 import com.google.adk.workflow.Workflow;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -444,7 +445,7 @@ public class Runner {
       checkArgument(
           !rootLlmAgent.hasMode(AgentMode.SINGLE_TURN),
           "LlmAgent as root agent must have mode='chat' or 'task', but got mode='single_turn'.");
-      validateNodeNames(rootLlmAgent);
+      NodeValidation.validateAgentNames(rootLlmAgent);
     }
     this.appName = appName;
     this.artifactService = artifactService;
@@ -1022,36 +1023,6 @@ public class Runner {
   /** Returns the agent whose tree routes each turn: the root LlmAgent node, else the root agent. */
   private BaseAgent routingRoot() {
     return rootLlmAgent != null ? rootLlmAgent : agent;
-  }
-
-  /**
-   * Checks that every name in {@code rootAgent}'s tree fits in a node path.
-   *
-   * @throws IllegalArgumentException if a name contains '.', which node paths and branches can't
-   *     hold
-   */
-  private static void validateNodeNames(BaseAgent rootAgent) {
-    ImmutableList<String> dottedNames =
-        agentTree(rootAgent).stream()
-            .map(BaseAgent::name)
-            .filter(name -> name.contains("."))
-            .sorted()
-            .distinct()
-            .collect(toImmutableList());
-    checkArgument(
-        dottedNames.isEmpty(),
-        "Agents %s run as workflow nodes, so their names must not contain '.'.",
-        dottedNames);
-  }
-
-  /** Returns {@code rootAgent} and every agent below it, depth first. */
-  private static ImmutableList<BaseAgent> agentTree(BaseAgent rootAgent) {
-    ImmutableList.Builder<BaseAgent> tree = ImmutableList.builder();
-    tree.add(rootAgent);
-    for (BaseAgent subAgent : rootAgent.subAgents()) {
-      tree.addAll(agentTree(subAgent));
-    }
-    return tree.build();
   }
 
   private Completable compactEvents(Session session) {

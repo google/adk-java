@@ -17,6 +17,7 @@
 package com.google.adk.tools;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -31,31 +32,53 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.StreamingMode;
+import com.google.adk.apps.App;
 import com.google.adk.events.Event;
 import com.google.adk.memory.InMemoryMemoryService;
 import com.google.adk.plugins.Plugin;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.State;
+import com.google.adk.workflow.NodeValidation;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
+import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Single;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
-/** AgentTool implements a tool that allows an agent to call another agent. */
+/**
+ * AgentTool implements a tool that allows an agent to call another agent.
+ *
+ * <p>An {@link LlmAgent} whose tree sets an agent mode runs as a workflow node, so its task and
+ * single-turn sub-agents work, though the agent itself can't be a single-turn or task agent. Any
+ * other agent runs outside a workflow, so its tree may not set a mode. As the nested session is
+ * discarded, a workflow node run that ends waiting on the user, such as a task that asks, returns
+ * an error.
+ */
 public class AgentTool extends BaseTool {
+
+  // An App needs a name that is an identifier, while the nested runner uses the caller's.
+  private static final String NESTED_APP_NAME = "agent_tool";
 
   private final BaseAgent agent;
   private final boolean skipSummarization;
   private final boolean includePlugins;
+  // The names of the task agents in the tree, whose delegation calls answer once the task ends.
+  private final ImmutableSet<String> taskNames;
+  // Whether the agent's tree sets a mode, so it runs as a workflow node.
+  private final boolean runsAsWorkflowNode;
 
   public static BaseTool fromConfig(ToolArgsConfig args, String configAbsPath)
       throws ConfigurationException {
@@ -97,15 +120,67 @@ public class AgentTool extends BaseTool {
 
   protected AgentTool(BaseAgent agent, boolean skipSummarization, boolean includePlugins) {
     super(agent.name(), agent.description());
-    // As in Kotlin: a task run as a workflow node ends in a finish_task response with no text, so
-    // the tool would lose its output; a chat agent delegates to it instead.
-    checkArgument(
-        !(agent instanceof LlmAgent llmAgent && llmAgent.hasMode(AgentMode.TASK)),
-        "AgentTool can't run the task agent '%s'; add it to a chat agent's subAgents.",
-        agent.name());
+    requireRunnableRoot(agent);
     this.agent = agent;
     this.skipSummarization = skipSummarization;
     this.includePlugins = includePlugins;
+    this.runsAsWorkflowNode = agent instanceof LlmAgent && setsMode(agent);
+    this.taskNames = taskNames(agent);
+  }
+
+  /**
+   * Throws {@link IllegalArgumentException} if this tool can't run {@code agent} or return its
+   * output.
+   */
+  private static void requireRunnableRoot(BaseAgent agent) {
+    boolean setsMode = setsMode(agent);
+    checkArgument(
+        agent instanceof LlmAgent || !setsMode,
+        "AgentTool runs agent modes only under an LlmAgent, but '%s' is not one.",
+        agent.name());
+    // A single-turn agent runs only as its parent's child node; as a root it would lose its mode.
+    checkArgument(
+        !hasMode(agent, AgentMode.SINGLE_TURN),
+        "AgentTool can't run the single-turn agent '%s' as a root.",
+        agent.name());
+    // A task ends in a finish_task response with no text, so its output would be lost.
+    checkArgument(
+        !hasMode(agent, AgentMode.TASK),
+        "AgentTool can't run the task agent '%s'; add it to a chat agent's subAgents.",
+        agent.name());
+    // Agents in a tree with modes run as workflow nodes, under any ancestors of the agent too.
+    if (setsMode) {
+      NodeValidation.validateAgentNames(agent);
+    }
+  }
+
+  /** Returns whether {@code agent} or an agent below it sets a mode. */
+  private static boolean setsMode(BaseAgent agent) {
+    return modeOf(agent).isPresent()
+        || (agent.subAgents() != null && agent.subAgents().stream().anyMatch(AgentTool::setsMode));
+  }
+
+  /** Returns the names of the task agents at or below {@code agent}. */
+  private static ImmutableSet<String> taskNames(BaseAgent agent) {
+    ImmutableSet.Builder<String> names = ImmutableSet.builder();
+    if (hasMode(agent, AgentMode.TASK)) {
+      names.add(agent.name());
+    }
+    if (agent.subAgents() != null) {
+      agent.subAgents().forEach(subAgent -> names.addAll(taskNames(subAgent)));
+    }
+    return names.build();
+  }
+
+  private static boolean hasMode(BaseAgent agent, AgentMode mode) {
+    return modeOf(agent).equals(Optional.of(mode));
+  }
+
+  private static Optional<AgentMode> modeOf(BaseAgent agent) {
+    // A mocked LlmAgent returns null from mode().
+    return agent instanceof LlmAgent llmAgent && llmAgent.mode() != null
+        ? llmAgent.mode()
+        : Optional.empty();
   }
 
   @VisibleForTesting
@@ -197,12 +272,18 @@ public class AgentTool extends BaseTool {
     InvocationContext parentContext = toolContext.invocationContext();
     ImmutableList<Plugin> plugins =
         this.includePlugins ? ImmutableList.of(parentContext.pluginManager()) : ImmutableList.of();
+    // Set before app(), so the runner keeps the caller's agent name as its app name.
+    Runner.Builder runnerBuilder = Runner.builder().appName(toolContext.agentName());
+    // A tree with modes runs as a workflow node, as Python's AgentTool runs a root LlmAgent.
+    if (runsAsWorkflowNode) {
+      runnerBuilder.app(
+          App.builder().name(NESTED_APP_NAME).rootNode((LlmAgent) agent).plugins(plugins).build());
+    } else {
+      runnerBuilder.agent(this.agent).plugins(plugins);
+    }
     // The nested run inherits the caller's scheduler, clock, and id provider.
     Runner runner =
-        Runner.builder()
-            .agent(this.agent)
-            .appName(toolContext.agentName())
-            .plugins(plugins)
+        runnerBuilder
             .memoryService(new InMemoryMemoryService())
             .scheduler(parentContext.scheduler())
             .instantSource(parentContext.instantSource())
@@ -214,6 +295,8 @@ public class AgentTool extends BaseTool {
         callerRunConfig.streamingMode() == StreamingMode.NONE
             ? callerRunConfig
             : callerRunConfig.toBuilder().streamingMode(StreamingMode.NONE).build();
+    // A node run's unanswered call can't resume, as the nested session is discarded, as in Python.
+    PendingCalls pendingCalls = new PendingCalls();
     return runner
         .sessionService()
         .createSession(toolContext.agentName(), "tmp-user", toolContext.state(), null)
@@ -225,14 +308,28 @@ public class AgentTool extends BaseTool {
               && !event.actions().stateDelta().isEmpty()) {
             updateState(event.actions().stateDelta(), toolContext.state());
           }
+          if (runsAsWorkflowNode) {
+            pendingCalls.track(event);
+          }
         })
         .reduce(RunOutcome.EMPTY, RunOutcome::with)
         .map(outcome -> {
+          ImmutableSet<String> waitingOn = pendingCalls.waitingOn();
+          if (!waitingOn.isEmpty()) {
+            // The calling model, not the user, sees the error, as in Python.
+            toolContext.actions().setSkipSummarization(false);
+            return ImmutableMap.of(
+                "error",
+                String.format(
+                    "Agent '%s' stopped waiting on %s, which AgentTool can't resume. To let"
+                        + " it ask the user, add it to an agent's subAgents.",
+                    agent.name(), waitingOn));
+          }
           Optional<String> outputText = outcome.lastContent().map(Content::text);
 
-          // A run that ends without text reports its last error, as in ADK Python, so the model
-          // sees the failure instead of an empty result.
-          if (outputText.orElse("").isEmpty() && !outcome.lastErrorMessage().isEmpty()) {
+          // A run without text (as in Python), or stopped by a failed task, reports its last error.
+          if ((outputText.orElse("").isEmpty() || pendingCalls.aTaskFailed())
+              && !outcome.lastErrorMessage().isEmpty()) {
             return ImmutableMap.of("result", outcome.lastErrorMessage());
           }
           if (outputText.isEmpty()) {
@@ -271,6 +368,55 @@ public class AgentTool extends BaseTool {
       return new RunOutcome(
           content.or(() -> lastContent),
           event.errorMessage().filter(message -> !message.isEmpty()).orElse(lastErrorMessage));
+    }
+  }
+
+  /**
+   * The calls a workflow node run leaves unanswered: long-running calls, shown by ID, and task
+   * delegations, shown by task name. A failed task whose call is unanswered stops the run, so then
+   * no delegation waits.
+   */
+  private final class PendingCalls {
+    // Call ID to the name the error shows.
+    private final Map<String, String> unanswered = new LinkedHashMap<>();
+    private final Set<String> delegations = new HashSet<>();
+    // Delegation call IDs whose task's latest event in its scope is an execution error.
+    private final Set<String> failedDelegations = new HashSet<>();
+
+    void track(Event event) {
+      if (event.partial().orElse(false)) {
+        return;
+      }
+      event.longRunningToolIds().ifPresent(ids -> ids.forEach(id -> unanswered.put(id, id)));
+      for (FunctionCall call : event.functionCalls()) {
+        Optional<String> task = call.name().filter(taskNames::contains);
+        Optional<String> id = call.id().filter(callId -> !callId.isEmpty());
+        if (task.isPresent() && id.isPresent()) {
+          unanswered.put(id.get(), task.get());
+          delegations.add(id.get());
+        }
+      }
+      event.functionResponses().forEach(response -> response.id().ifPresent(unanswered::remove));
+      // A delegated task runs in the scope named by its call's ID.
+      Optional<String> scope = event.isolationScope().filter(delegations::contains);
+      if (scope.isPresent()) {
+        if (LlmAgent.endsTaskWithError(event)) {
+          failedDelegations.add(scope.get());
+        } else if (event.content().isPresent()) {
+          failedDelegations.remove(scope.get());
+        }
+      }
+    }
+
+    boolean aTaskFailed() {
+      return failedDelegations.stream().anyMatch(unanswered::containsKey);
+    }
+
+    ImmutableSet<String> waitingOn() {
+      return unanswered.entrySet().stream()
+          .filter(entry -> !aTaskFailed() || !delegations.contains(entry.getKey()))
+          .map(Map.Entry::getValue)
+          .collect(toImmutableSet());
     }
   }
 
