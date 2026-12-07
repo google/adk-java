@@ -136,12 +136,12 @@ public class Gemini extends BaseLlm {
   private final @Nullable String requestApiVersion;
 
   /**
-   * Constructs a new Gemini instance. Each generate request sent through {@code apiClient} carries
-   * ADK's tracking tag, which the genai SDK appends to the client's tracking headers. On Agent
-   * Engine, Cloud Run or Kubernetes the tag names that runtime unless a base URL ADK can see, in
-   * the request config or the environment, points outside Google APIs; the client's own base URL is
-   * not visible. If the client's own headers already carry an ADK tag, requests send two because
-   * the SDK does not expose a client's headers.
+   * Constructs a new Gemini instance. Each generate request and live connection sent through {@code
+   * apiClient} carries ADK's tracking tag, which the genai SDK appends to the client's tracking
+   * headers. On Agent Engine, Cloud Run or Kubernetes the tag names that runtime unless a base URL
+   * ADK can see, in the request config or the environment, points outside Google APIs; the client's
+   * own base URL is not visible. If the client's own headers already carry an ADK tag, requests
+   * send two because the SDK does not expose a client's headers.
    *
    * @param modelName The name of the Gemini model to use (e.g., "gemini-2.0-flash").
    * @param apiClient The genai {@link com.google.genai.Client} instance for making API calls.
@@ -359,16 +359,22 @@ public class Gemini extends BaseLlm {
   private static GenerateContentConfig withTrackingHeaders(
       @Nullable GenerateContentConfig config, boolean vertexAi) {
     GenerateContentConfig base = config != null ? config : GenerateContentConfig.builder().build();
-    HttpOptions httpOptions = base.httpOptions().orElseGet(() -> HttpOptions.builder().build());
+    return base.toBuilder().httpOptions(withTrackingHeaders(base.httpOptions(), vertexAi)).build();
+  }
+
+  /**
+   * Returns {@code httpOptions}, or empty options, with ADK's tracking tag merged into its headers.
+   * The tag carries the runtime only toward a Google API.
+   */
+  private static HttpOptions withTrackingHeaders(
+      Optional<HttpOptions> httpOptions, boolean vertexAi) {
+    HttpOptions base = httpOptions.orElseGet(() -> HttpOptions.builder().build());
     return base.toBuilder()
-        .httpOptions(
-            httpOptions.toBuilder()
-                .headers(
-                    TrackingHeaders.mergeIntoGenAiSdkHeaders(
-                        httpOptions.headers().orElse(ImmutableMap.of()),
-                        TrackingHeaders.genAiTargetsGoogleApis(
-                            httpOptions.baseUrl().orElse(null), vertexAi, System::getenv)))
-                .build())
+        .headers(
+            TrackingHeaders.mergeIntoGenAiSdkHeaders(
+                base.headers().orElse(ImmutableMap.of()),
+                TrackingHeaders.genAiTargetsGoogleApis(
+                    base.baseUrl().orElse(null), vertexAi, System::getenv)))
         .build();
   }
 
@@ -543,6 +549,14 @@ public class Gemini extends BaseLlm {
         llmRequest.tools().size(),
         liveConnectConfig.systemInstruction().isPresent());
 
+    if (!clientSendsTrackingHeaders) {
+      // The genai SDK appends these connection headers to the client's own.
+      liveConnectConfig =
+          liveConnectConfig.toBuilder()
+              .httpOptions(
+                  withTrackingHeaders(liveConnectConfig.httpOptions(), apiClient.vertexAI()))
+              .build();
+    }
     return new GeminiLlmConnection(
         effectiveModelName, connectLiveTransport(effectiveModelName, liveConnectConfig));
   }
