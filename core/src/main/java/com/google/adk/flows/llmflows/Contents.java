@@ -117,18 +117,22 @@ public final class Contents implements RequestProcessor {
                   .collect(toImmutableList()));
     }
 
+    // Agents without a mode keep the history that Python builds, which drops such an answer.
+    boolean keepEarlierAnswers = context.agentMode(llmAgent).isPresent();
     ImmutableList<Content> contents =
         includeContents == LlmAgent.IncludeContents.NONE
             ? getCurrentTurnContents(
                 context.branch().orElse(null),
                 sessionEvents,
                 context.agent().name(),
-                groupFunctionResponses)
+                groupFunctionResponses,
+                keepEarlierAnswers)
             : getContents(
                 context.branch().orElse(null),
                 sessionEvents,
                 context.agent().name(),
-                groupFunctionResponses);
+                groupFunctionResponses,
+                keepEarlierAnswers);
     boolean hasTurnInScope = !contents.isEmpty();
     if (isolationScope != null && !hasTurnInScope) {
       // With no turn in its scope, everything there is this agent's task, such as its own tool
@@ -138,7 +142,8 @@ public final class Contents implements RequestProcessor {
               context.branch().orElse(null),
               sessionEvents,
               context.agent().name(),
-              groupFunctionResponses);
+              groupFunctionResponses,
+              keepEarlierAnswers);
     }
     if (isolationScope != null) {
       // Without history, a turn in the scope comes after the delegating call, so only an agent
@@ -296,7 +301,8 @@ public final class Contents implements RequestProcessor {
       @Nullable String currentBranch,
       List<Event> events,
       String agentName,
-      boolean groupFunctionResponses) {
+      boolean groupFunctionResponses,
+      boolean keepEarlierAnswers) {
     Set<String> visibleCallIds = new HashSet<>();
     for (Event event : events) {
       if (shouldIncludeEventInContext(currentBranch, event)) {
@@ -330,7 +336,11 @@ public final class Contents implements RequestProcessor {
       }
       if (start >= 0) {
         return getContents(
-            currentBranch, events.subList(start, events.size()), agentName, groupFunctionResponses);
+            currentBranch,
+            events.subList(start, events.size()),
+            agentName,
+            groupFunctionResponses,
+            keepEarlierAnswers);
       }
     }
     return ImmutableList.of();
@@ -372,7 +382,8 @@ public final class Contents implements RequestProcessor {
       @Nullable String currentBranch,
       List<Event> events,
       String agentName,
-      boolean groupFunctionResponses) {
+      boolean groupFunctionResponses,
+      boolean keepEarlierAnswers) {
     List<Event> filteredEvents = new ArrayList<>();
     boolean hasCompactEvent = false;
 
@@ -406,7 +417,7 @@ public final class Contents implements RequestProcessor {
       }
     }
 
-    resultEvents = rearrangeEventsForLatestFunctionResponse(resultEvents);
+    resultEvents = rearrangeEventsForLatestFunctionResponse(resultEvents, keepEarlierAnswers);
     resultEvents =
         rearrangeEventsForAsyncFunctionResponsesInHistory(resultEvents, groupFunctionResponses);
 
@@ -944,12 +955,14 @@ public final class Contents implements RequestProcessor {
   /**
    * Rearranges the events for the latest function response. If the latest function response is for
    * an async function call, all events between the initial function call and the latest function
-   * response will be removed.
+   * response will be removed. With {@code keepEarlierAnswers}, an event that only answers earlier
+   * calls stays.
    *
    * @param events The list of events.
    * @return A new list of events with the appropriate rearrangement.
    */
-  private static List<Event> rearrangeEventsForLatestFunctionResponse(List<Event> events) {
+  private static List<Event> rearrangeEventsForLatestFunctionResponse(
+      List<Event> events, boolean keepEarlierAnswers) {
     if (events.size() < 2) {
       // No need to process, since there is no function_call.
       return events;
@@ -1039,6 +1052,23 @@ public final class Contents implements RequestProcessor {
     }
 
     List<Event> resultEvents = new ArrayList<>(events.subList(0, functionCallEventIndex + 1));
+    if (keepEarlierAnswers) {
+      // An answer to an earlier call that came in meanwhile stays for the async step to pair.
+      Set<String> earlierCallIds = new HashSet<>();
+      events
+          .subList(0, functionCallEventIndex)
+          .forEach(event -> earlierCallIds.addAll(callIds(event)));
+      for (Event event : events.subList(functionCallEventIndex + 1, events.size() - 1)) {
+        // A call made later with a reused ID is the one its answer belongs to.
+        earlierCallIds.removeAll(callIds(event));
+        ImmutableList<FunctionResponse> responses = event.functionResponses();
+        if (!responses.isEmpty()
+            && responses.stream()
+                .allMatch(r -> r.id().filter(earlierCallIds::contains).isPresent())) {
+          resultEvents.add(event);
+        }
+      }
+    }
 
     // Collect all function response events between the call and the latest response
     List<Event> functionResponseEventsToMerge = new ArrayList<>();

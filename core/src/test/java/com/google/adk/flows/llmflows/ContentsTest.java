@@ -23,6 +23,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.joining;
 import static org.junit.Assert.assertThrows;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
@@ -382,6 +383,112 @@ public final class ContentsTest {
     List<Content> result = runContentsProcessor(inputEvents);
 
     assertThat(result).isEqualTo(expected);
+  }
+
+  @Test
+  public void rearrangeLatest_answerToAnEarlierCallBeforeTheLatestAnswer_isDroppedWithoutAMode() {
+    Event u1 = createUserEvent("u1", "Approve it.");
+    Event fc1 = createFunctionCallEvent("fc1", "approve", "call1");
+    Event u2 = createUserEvent("u2", "Now the task.");
+    Event fc2 = createFunctionCallEvent("fc2", "worker", "call2");
+    Event fr1 = createFunctionResponseEvent("fr1", "approve", "call1");
+    Event fr2 = createFunctionResponseEvent("fr2", "worker", "call2");
+
+    List<Content> result = runContentsProcessor(ImmutableList.of(u1, fc1, u2, fc2, fr1, fr2));
+
+    assertThat(result).isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, u2, fc2, fr2)));
+  }
+
+  @Test
+  public void rearrangeLatest_withAMode_keepsTheEarlierAnswer() {
+    Event u1 = createUserEvent("u1", "Approve it.");
+    Event fc1 = createFunctionCallEvent("fc1", "approve", "call1");
+    Event u2 = createUserEvent("u2", "Now the task.");
+    Event fc2 = createFunctionCallEvent("fc2", "worker", "call2");
+    Event fr1 = createFunctionResponseEvent("fr1", "approve", "call1");
+    Event fr2 = createFunctionResponseEvent("fr2", "worker", "call2");
+
+    List<Content> result =
+        runContentsProcessorWithMode(ImmutableList.of(u1, fc1, u2, fc2, fr1, fr2));
+
+    assertThat(result).isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, fr1, u2, fc2, fr2)));
+  }
+
+  @Test
+  public void rearrangeLatest_withAMode_answerToAReusedIntermediateCall_isDropped() {
+    Event u1 = createUserEvent("u1", "Approve it.");
+    Event fc1 = createFunctionCallEvent("fc1", "approve", "call1");
+    Event u2 = createUserEvent("u2", "Now the task.");
+    Event fc2 = createFunctionCallEvent("fc2", "worker", "call2");
+    Event fc3 = createFunctionCallEvent("fc3", "approve", "call1");
+    Event fr1 = createFunctionResponseEvent("fr1", "approve", "call1");
+    Event fr2 = createFunctionResponseEvent("fr2", "worker", "call2");
+
+    List<Content> result =
+        runContentsProcessorWithMode(ImmutableList.of(u1, fc1, u2, fc2, fc3, fr1, fr2));
+
+    assertThat(result).isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, u2, fc2, fr2)));
+  }
+
+  @Test
+  public void rearrangeLatest_withAMode_eventAlsoAnsweringAnUnknownCall_isDropped() {
+    Event u1 = createUserEvent("u1", "Approve it.");
+    Event fc1 = createFunctionCallEvent("fc1", "approve", "call1");
+    Event u2 = createUserEvent("u2", "Now the task.");
+    Event fc2 = createFunctionCallEvent("fc2", "worker", "call2");
+    Event fr1 =
+        createFunctionResponseEvent(
+            "fr1",
+            FunctionResponse.builder().name("approve").id("call1").build(),
+            FunctionResponse.builder().name("other").id("unknown").build());
+    Event fr2 = createFunctionResponseEvent("fr2", "worker", "call2");
+
+    List<Content> result =
+        runContentsProcessorWithMode(ImmutableList.of(u1, fc1, u2, fc2, fr1, fr2));
+
+    assertThat(result).isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, u2, fc2, fr2)));
+  }
+
+  @Test
+  public void rearrangeLatest_withAModeAndNoHistory_keepsTheEarlierAnswerInTheTurn() {
+    Event u1 = createUserEvent("u1", "Approve it.");
+    Event fc1 = createFunctionCallEvent("fc1", "approve", "call1");
+    Event u2 = createUserEvent("u2", "Now the task.");
+    Event fc2 = createFunctionCallEvent("fc2", "worker", "call2");
+    // User-authored answers extend the current turn back to the first message.
+    Event fr1 =
+        createFunctionResponseEvent("fr1", "approve", "call1").toBuilder().author(USER).build();
+    Event fr2 =
+        createFunctionResponseEvent("fr2", "worker", "call2").toBuilder().author(USER).build();
+
+    List<Content> result =
+        runContentsProcessorWithMode(
+            ImmutableList.of(u1, fc1, u2, fc2, fr1, fr2),
+            LlmAgent.IncludeContents.NONE,
+            /* isolationScope= */ null);
+
+    assertThat(result).isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, fr1, u2, fc2, fr2)));
+  }
+
+  @Test
+  public void rearrangeLatest_withAModeInAScopeWithNoTurn_keepsTheEarlierAnswer() {
+    ImmutableList<Event> events =
+        Stream.of(
+                createFunctionCallEvent("fc1", "lookup", "call1"),
+                createFunctionCallEvent("fc2", "fetch", "call2"),
+                createFunctionResponseEvent("fr1", "lookup", "call1"),
+                createFunctionResponseEvent("fr2", "fetch", "call2"))
+            .map(event -> event.toBuilder().isolationScope("scope").build())
+            .collect(toImmutableList());
+
+    List<Content> result =
+        runContentsProcessorWithMode(events, LlmAgent.IncludeContents.NONE, "scope");
+
+    // With no turn in the scope, the fallback builds the history and keeps the earlier answer.
+    assertThat(result)
+        .isEqualTo(
+            eventsToContents(
+                ImmutableList.of(events.get(0), events.get(2), events.get(1), events.get(3))));
   }
 
   @Test
@@ -2851,6 +2958,38 @@ public final class ContentsTest {
     RequestProcessor.RequestProcessingResult result =
         contentsProcessor.processRequest(context, initialRequest).blockingGet();
     return result.updatedRequest().contents();
+  }
+
+  private List<Content> runContentsProcessorWithMode(List<Event> events) {
+    return runContentsProcessorWithMode(
+        events, LlmAgent.IncludeContents.DEFAULT, /* isolationScope= */ null);
+  }
+
+  /** Runs the processor for a chat agent, the mode a workflow node would give it. */
+  private List<Content> runContentsProcessorWithMode(
+      List<Event> events,
+      LlmAgent.IncludeContents includeContents,
+      @Nullable String isolationScope) {
+    LlmAgent agent = LlmAgent.builder().name(AGENT).includeContents(includeContents).build();
+    Session session =
+        sessionService.createSession("test-app", "test-user", null, "test-session").blockingGet();
+    session.addEvents(events);
+    InvocationContext context =
+        Mockito.spy(
+            InvocationContext.builder()
+                .invocationId("test-invocation")
+                .agent(agent)
+                .session(session)
+                .sessionService(sessionService)
+                .build());
+    Mockito.doReturn(Optional.of(AgentMode.CHAT)).when(context).agentMode(agent);
+    Mockito.doReturn(Optional.ofNullable(isolationScope)).when(context).isolationScope();
+
+    return contentsProcessor
+        .processRequest(context, LlmRequest.builder().build())
+        .blockingGet()
+        .updatedRequest()
+        .contents();
   }
 
   private List<Content> runContentsProcessorGrouped(List<Event> events) {

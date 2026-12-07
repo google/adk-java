@@ -215,6 +215,55 @@ public final class RootAgentNodeTest {
   }
 
   @Test
+  public void answerToAnotherCallWhileATaskWaits_keepsItsScopeAndReachesTheCoordinator() {
+    TestLlm rootModel =
+        TestLlm.create(
+            createFunctionCallLlmResponse("c1", "pendingTool", ImmutableMap.of("message", "ok?")),
+            delegate("c2", "worker", "do it"),
+            createTextLlmResponse("All done."));
+    TestLlm workerModel =
+        TestLlm.create(createTextLlmResponse("Which one?"), finishTask("f1", "done"));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(rootModel)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .subAgents(task("worker", workerModel))
+            .build();
+    WorkflowSession session = new WorkflowSession(coordinator);
+    String approvalInvocation = session.turn(userText("approve it")).get(0).invocationId();
+    String taskInvocation = session.turn(userText("now the task")).get(0).invocationId();
+
+    ImmutableList<Event> answerTurn =
+        session.turn(answer("c1", ImmutableMap.of("status", "approved"), "pendingTool"));
+    int rootRequestsAfterTheAnswer = rootModel.getRequests().size();
+    int workerRequestsAfterTheAnswer = workerModel.getRequests().size();
+    ImmutableList<Event> reply = session.turn(userText("the second one"));
+
+    Event approval =
+        session.storedEvents().stream()
+            .filter(
+                e -> e.functionResponses().stream().anyMatch(r -> r.id().orElse("").equals("c1")))
+            .collect(onlyElement());
+    assertThat(answerTurn).isEmpty();
+    assertThat(approval.isolationScope()).isEmpty();
+    // The answer goes to its own call's invocation, not to the waiting task's.
+    assertThat(taskInvocation).isNotEqualTo(approvalInvocation);
+    assertThat(approval.invocationId()).isEqualTo(approvalInvocation);
+    assertThat(rootRequestsAfterTheAnswer).isEqualTo(2);
+    assertThat(workerRequestsAfterTheAnswer).isEqualTo(1);
+    assertThat(lastText(reply)).isEqualTo("All done.");
+    assertThat(
+            rootModel.getLastRequest().contents().stream()
+                .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+                .flatMap(part -> part.functionResponse().flatMap(FunctionResponse::name).stream())
+                .collect(toImmutableList()))
+        .containsExactly("pendingTool", "worker")
+        .inOrder();
+  }
+
+  @Test
   public void answerToAHandoffTargetsCall_continuesTheTargetRatherThanTheRoot() {
     TestLlm approverModel =
         TestLlm.create(
@@ -1298,40 +1347,6 @@ public final class RootAgentNodeTest {
     assertThat(lastText(second)).isEqualTo("All done.");
     assertThat(second.stream().map(Event::invocationId).distinct())
         .containsExactly(pausedInvocation);
-  }
-
-  @Test
-  public void answerToAnotherCallWhileATaskWaits_doesNotJoinTheTasksInvocation() {
-    LlmAgent coordinator =
-        LlmAgent.builder()
-            .name("coordinator")
-            .model(
-                TestLlm.create(
-                    createFunctionCallLlmResponse(
-                        "approve-1", "pendingTool", ImmutableMap.of("message", "approve?")),
-                    delegate("t1", "worker", "do it"),
-                    createTextLlmResponse("Approved.")))
-            .mode(AgentMode.CHAT)
-            .tools(pendingFunctionTool())
-            // The answer resumes the coordinator, which leaves the task waiting on the user.
-            .subAgents(task("worker", TestLlm.create(createTextLlmResponse("Which one?"))))
-            .build();
-    WorkflowSession session = new WorkflowSession(coordinator);
-    String firstInvocation = session.turn(userText("approve it")).get(0).invocationId();
-    String pausedInvocation = session.turn(userText("now the task")).get(0).invocationId();
-
-    ImmutableList<Event> unused =
-        session.turn(answer("approve-1", ImmutableMap.of("status", "approved"), "pendingTool"));
-
-    // The answer goes to its own call's invocation, not to the waiting task's.
-    assertThat(firstInvocation).isNotEqualTo(pausedInvocation);
-    assertThat(
-            session.storedEvents().stream()
-                .filter(event ->
-                    event.functionResponses().stream()
-                        .anyMatch(r -> r.id().filter("approve-1"::equals).isPresent()))
-                .map(Event::invocationId))
-        .containsExactly(firstInvocation);
   }
 
   @Test
