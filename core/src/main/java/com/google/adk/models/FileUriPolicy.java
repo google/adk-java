@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package com.google.adk.a2a.converters;
+package com.google.adk.models;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
@@ -36,7 +36,7 @@ import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Decides which file URIs received over A2A may reach the model.
+ * Decides which file URIs from a caller or a remote agent may reach the model.
  *
  * <p>A model backend fetches a file URI with the agent's own credentials, so a URI chosen by a
  * caller or a remote agent can read anything the agent can. {@link #denyAll()} admits none.
@@ -49,13 +49,13 @@ public final class FileUriPolicy {
     PLACEHOLDER,
     /** Remove the part. */
     DROP,
-    /** Fail the conversion with {@link DisallowedFileUriException}. */
+    /** Fail with {@link DisallowedFileUriException}. */
     REJECT
   }
 
   /**
-   * A file reference received over A2A, as seen by a policy predicate, with the ADK session it
-   * arrived in when the converter knows it.
+   * A file reference as seen by a policy predicate, with the ADK session it arrived in when the
+   * caller knows it.
    */
   public static final class FileUriContext {
     private final String uri;
@@ -202,7 +202,7 @@ public final class FileUriPolicy {
     this.boundSession = boundSession;
   }
 
-  /** The policy converters apply when none is configured: {@link #denyAll()}. */
+  /** The policy ADK applies when none is configured: {@link #denyAll()}. */
   public static FileUriPolicy defaultPolicy() {
     return DENY_ALL;
   }
@@ -217,7 +217,7 @@ public final class FileUriPolicy {
    * that are never safe: loopback and IP-literal hosts, the cloud metadata server, and paths that
    * climb out of their directory. Other schemes need a prefix or a predicate.
    *
-   * <p>Use this only when every A2A caller and remote agent is trusted with the agent's access.
+   * <p>Use this only when every caller and remote agent is trusted with the agent's access.
    */
   public static FileUriPolicy allowAll() {
     return ALLOW_ALL;
@@ -234,8 +234,8 @@ public final class FileUriPolicy {
 
   /**
    * Admits the artifacts that {@code GcsArtifactService} stored in {@code bucket} for the session
-   * the file reference arrived in: on an A2A server the session the caller's context id names, and
-   * on a client the invoking session. See {@link Builder#allowOwnArtifacts(String)}.
+   * the file reference arrived in, for example on an A2A server the session the caller's context id
+   * names. See {@link Builder#allowOwnArtifacts(String)}.
    */
   public static FileUriPolicy allowOwnArtifacts(String bucket) {
     return builder().allowOwnArtifacts(bucket).build();
@@ -277,7 +277,7 @@ public final class FileUriPolicy {
     return isOwnArtifact(uri, context) || (predicate != null && predicate.test(context));
   }
 
-  /** What converters do with a file part whose URI this policy does not admit. */
+  /** What happens to a file part whose URI this policy does not admit. */
   public DisallowedAction onDisallowed() {
     return onDisallowed;
   }
@@ -288,10 +288,10 @@ public final class FileUriPolicy {
   }
 
   /**
-   * Returns this policy applied to file references that arrived in the given ADK session, for
-   * converters that take a policy but not a session. Only a policy that knows the session can admit
-   * URIs through {@link Builder#allowOwnArtifacts(String)}. Calling this on a policy that is
-   * already bound replaces the session, and a context that names its own session keeps it.
+   * Returns this policy applied to file references that arrived in the given ADK session, for code
+   * that takes a policy but not a session. Only a policy that knows the session can admit URIs
+   * through {@link Builder#allowOwnArtifacts(String)}. Calling this on a policy that is already
+   * bound replaces the session, and a context that names its own session keeps it.
    */
   public FileUriPolicy forSession(String appName, String userId, String sessionId) {
     return new FileUriPolicy(
@@ -502,13 +502,12 @@ public final class FileUriPolicy {
      * and the user-scoped ones under {@code gs://{bucket}/{app}/{userId}/user/}. Nothing else in
      * the bucket is admitted, nor an artifact whose app, user or session id needs percent-encoding.
      *
-     * <p>This is only as narrow as the session ids are. An A2A server derives the user and session
-     * from the caller's context id, so a caller can name the artifacts of any context whose id it
-     * knows, just as it can already continue that conversation; ADK's A2A servers refuse context
-     * ids that contain {@code /} under such a policy, since those would blur where one session's
-     * artifacts end. File references converted without a session, such as by {@link
-     * PartConverter#defaultConverter(FileUriPolicy)} with a policy that was not bound through
-     * {@link #forSession}, are not admitted.
+     * <p>This is only as narrow as the session ids are. Where a caller chooses the session, as on
+     * an A2A server that derives it from the caller's context id, the caller can name the artifacts
+     * of any session whose id it knows, just as it can already continue that conversation; ADK's
+     * A2A servers refuse context ids that contain {@code /} under such a policy, since those would
+     * blur where one session's artifacts end. File references checked without a session, by a
+     * policy that was not bound through {@link #forSession}, are not admitted.
      *
      * @throws IllegalArgumentException if {@code bucket} is not a valid lowercase bucket name
      */

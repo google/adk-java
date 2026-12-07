@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package com.google.adk.a2a.converters;
+package com.google.adk.models;
 
 /**
  * Thrown when a {@link FileUriPolicy} with {@link FileUriPolicy.DisallowedAction#REJECT} meets a
@@ -21,6 +21,6 @@ package com.google.adk.a2a.converters;
  */
 public final class DisallowedFileUriException extends RuntimeException {
   public DisallowedFileUriException() {
-    super("A2A file URI is not allowed by the file URI policy");
+    super("File URI is not allowed by the file URI policy");
   }
 }

@@ -15,6 +15,7 @@
  */
 package com.google.adk.a2a.converters;
 
+import com.google.adk.models.FileUriPolicy;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.Part;
 
