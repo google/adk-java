@@ -143,6 +143,22 @@ public final class TrackingHeadersTest {
   }
 
   @Test
+  public void runtimeTag_deniedEnvironment_isNull() {
+    assertThat(TrackingHeaders.runtimeTag(TrackingHeadersTest::deny)).isNull();
+  }
+
+  @Test
+  public void runtimeTag_deniedAgentEngineId_fallsThroughToCloudRun() {
+    ImmutableMap<String, String> env = ImmutableMap.of("K_SERVICE", "service");
+
+    String tag =
+        TrackingHeaders.runtimeTag(
+            name -> name.equals("GOOGLE_CLOUD_AGENT_ENGINE_ID") ? deny(name) : env.get(name));
+
+    assertThat(tag).isEqualTo("cloud_run");
+  }
+
+  @Test
   public void isGoogleApisUrl_googleApiHosts() {
     ImmutableList<String> urls =
         ImmutableList.of(
@@ -204,6 +220,18 @@ public final class TrackingHeadersTest {
 
     assertThat(vertexAi).isTrue();
     assertThat(geminiApi).isTrue();
+  }
+
+  @Test
+  public void genAiTargetsGoogleApis_deniedEnvironment_isFalse() {
+    assertThat(TrackingHeaders.genAiTargetsGoogleApis(null, true, TrackingHeadersTest::deny))
+        .isFalse();
+  }
+
+  @Test
+  public void genAiTargetsGoogleApis_deniedEnvironmentWithGoogleRequestBaseUrl_isTrue() {
+    assertThat(TrackingHeaders.genAiTargetsGoogleApis(GOOGLE_URL, true, TrackingHeadersTest::deny))
+        .isTrue();
   }
 
   @Test
@@ -275,6 +303,11 @@ public final class TrackingHeadersTest {
       env.put(name, "set");
     }
     return TrackingHeaders.runtimeTag(env.buildOrThrow()::get);
+  }
+
+  /** An environment whose every read the platform denies, as under a {@code SecurityManager}. */
+  private static String deny(String name) {
+    throw new SecurityException("getenv denied");
   }
 
   /** A genai client's API, the one base URL variable set and its value, and the expected result. */

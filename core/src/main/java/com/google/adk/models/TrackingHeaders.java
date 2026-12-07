@@ -83,7 +83,8 @@ final class TrackingHeaders {
 
   /**
    * Returns the hosting runtime tag, or null when none is detected. Only checks whether variables
-   * the platform sets are non-empty; their values are never sent.
+   * the platform sets are non-empty; their values are never sent. A variable the platform denies
+   * reading counts as unset.
    */
   static @Nullable String runtimeTag(Function<String, @Nullable String> getenv) {
     // Most specific first: Agent Engine may also set K_*, Cloud Run on GKE KUBERNETES_SERVICE_HOST.
@@ -100,7 +101,12 @@ final class TrackingHeaders {
   }
 
   private static boolean isSet(Function<String, @Nullable String> getenv, String name) {
-    return !Strings.isNullOrEmpty(getenv.apply(name));
+    try {
+      return !Strings.isNullOrEmpty(getenv.apply(name));
+    } catch (SecurityException e) {
+      // Tracking headers must never fail the request.
+      return false;
+    }
   }
 
   /**
@@ -120,9 +126,10 @@ final class TrackingHeaders {
   /**
    * Returns whether a genai request goes to a Google API, judging by the base URL ADK can see: the
    * request's {@code requestBaseUrl}, else the base URL variable for the client's API, else the
-   * genai default, which is a Google API. Requests to a caller client's own base URL, to one set
-   * through {@code Client.setDefaultBaseUrls}, or to a request base URL on a client ADK built,
-   * whose tag is fixed when it is built, still carry the runtime tag.
+   * genai default, which is a Google API. When that variable cannot be read, the destination is
+   * unknown and this returns false. Requests to a caller client's own base URL, to one set through
+   * {@code Client.setDefaultBaseUrls}, or to a request base URL on a client ADK built, whose tag is
+   * fixed when it is built, still carry the runtime tag.
    */
   static boolean genAiTargetsGoogleApis(
       @Nullable String requestBaseUrl,
@@ -130,9 +137,14 @@ final class TrackingHeaders {
       Function<String, @Nullable String> getenv) {
     String baseUrl = requestBaseUrl;
     if (baseUrl == null) {
-      baseUrl =
-          Strings.emptyToNull(
-              getenv.apply(vertexAi ? "GOOGLE_VERTEX_BASE_URL" : "GOOGLE_GEMINI_BASE_URL"));
+      try {
+        baseUrl =
+            Strings.emptyToNull(
+                getenv.apply(vertexAi ? "GOOGLE_VERTEX_BASE_URL" : "GOOGLE_GEMINI_BASE_URL"));
+      } catch (SecurityException e) {
+        // The target is unknown, so leave the runtime tag out rather than risk a foreign host.
+        return false;
+      }
     }
     return baseUrl == null || isGoogleApisUrl(baseUrl);
   }
