@@ -45,6 +45,7 @@ import com.google.adk.apps.App;
 import com.google.adk.events.Event;
 import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.models.LlmRequest;
+import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestLlm;
@@ -693,10 +694,7 @@ public final class LlmAgentModeTest {
 
   @Test
   public void singleTurnSubAgentWithoutOutput_answersWithANullResult() {
-    LlmAgent helper =
-        singleTurn(
-            "helper",
-            TestLlm.create(createFunctionCallLlmResponse("x", "missing", ImmutableMap.of())));
+    LlmAgent helper = singleTurn("helper", TestLlm.create(LlmResponse.builder().build()));
     TestLlm model =
         TestLlm.create(
             createFunctionCallLlmResponse("call_1", "helper", ImmutableMap.of("request", "hi")),

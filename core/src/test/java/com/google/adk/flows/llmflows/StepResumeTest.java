@@ -121,6 +121,18 @@ public final class StepResumeTest {
   }
 
   @Test
+  public void decide_unnamedCallAnsweredAsUnnamed_doesNotReplay() {
+    Part unnamedCall = Part.builder().functionCall(FunctionCall.builder().id("c1").build()).build();
+    StepResume.Decision decision =
+        decide(
+            event(AGENT, unnamedCall, callPart("x", "c2")),
+            event(AGENT, responsePart("<unnamed>", "c1")));
+
+    assertThat(decision.action).isEqualTo(StepResume.Action.REPLAY_CALLS);
+    assertThat(decision.replayEvent().functionCalls()).containsExactly(call("x", "c2"));
+  }
+
+  @Test
   public void decide_nameOnlyResponseBeforeTheCall_doesNotAnswerIt() {
     StepResume.Decision decision =
         decide(
