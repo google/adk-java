@@ -31,6 +31,8 @@ import com.google.genai.types.CustomMetadata;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
+import com.google.genai.types.ToolCall;
+import com.google.genai.types.ToolResponse;
 import io.a2a.spec.DataPart;
 import io.a2a.spec.TextPart;
 import io.reactivex.rxjava3.core.Flowable;
@@ -282,6 +284,43 @@ public final class EventConverterTest {
     assertThat(((TextPart) parts.get(1)).getText()).isEqualTo("[other_agent] said: hey");
     // Another agent's output is rephrased as a complete message even when its event was partial.
     assertThat(parts.get(1).getMetadata()).doesNotContainKey(A2AMetadataKey.PARTIAL.getType());
+  }
+
+  @Test
+  public void messagePartsFromContext_otherAgentsServerSideToolParts_areLeftOut() {
+    Session session =
+        Session.builder("session1")
+            .events(
+                ImmutableList.of(
+                    event("user", Part.fromText("hello")),
+                    event(
+                        "other_agent",
+                        Part.builder()
+                            .toolCall(
+                                ToolCall.builder().id("t1").args(ImmutableMap.of("q", "x")).build())
+                            .build(),
+                        Part.builder()
+                            .toolResponse(
+                                ToolResponse.builder()
+                                    .id("t1")
+                                    .response(ImmutableMap.of("r", "sunny"))
+                                    .build())
+                            .build(),
+                        Part.fromText("It is sunny."))))
+            .build();
+    InvocationContext ctx =
+        InvocationContext.builder()
+            .session(session)
+            .sessionService(new InMemorySessionService())
+            .agent(new TestAgent())
+            .invocationId("invocation-id")
+            .build();
+
+    ImmutableList<io.a2a.spec.Part<?>> parts = EventConverter.messagePartsFromContext(ctx);
+
+    assertThat(parts.stream().map(part -> ((TextPart) part).getText()))
+        .containsExactly("hello", "For context:", "[other_agent] said: It is sunny.")
+        .inOrder();
   }
 
   @Test

@@ -36,6 +36,9 @@ import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Language;
 import com.google.genai.types.Outcome;
 import com.google.genai.types.Part;
+import com.google.genai.types.ToolCall;
+import com.google.genai.types.ToolResponse;
+import com.google.genai.types.ToolType;
 import io.a2a.spec.DataPart;
 import io.a2a.spec.FilePart;
 import io.a2a.spec.FileWithBytes;
@@ -457,8 +460,8 @@ public class PartConverterTest {
     assertThat(result.inlineData()).isPresent();
   }
 
-  // The four positive cases below deliberately use the literal wire strings rather than the enum
-  // constants. Inbound conversion and the outbound createDataPartFrom* helpers read the same enum,
+  // The six positive cases below deliberately use the literal wire strings rather than the enum
+  // constants. Inbound conversion and the outbound DataPart helpers read the same enum,
   // so an enum-based assertion moves in lockstep with the converter and could never fail. These
   // literals are the contract shared with the Python, Kotlin and Go converters, which is what a
   // typo would actually break.
@@ -486,6 +489,44 @@ public class PartConverterTest {
 
     assertThat(result.codeExecutionResult()).isPresent();
     assertThat(result.codeExecutionResult().get().output()).hasValue("done");
+  }
+
+  @Test
+  public void toGenaiPart_withLabelledToolCall_returnsGenaiToolCallPart() {
+    DataPart dataPart =
+        new DataPart(
+            ImmutableMap.of(
+                "id", "t1", "toolType", "GOOGLE_SEARCH_WEB", "args", ImmutableMap.of("q", "x")),
+            ImmutableMap.of("adk_type", "tool_call"));
+
+    Part result = PartConverter.toGenaiPart(dataPart);
+
+    assertThat(result.toolCall())
+        .hasValue(
+            ToolCall.builder()
+                .id("t1")
+                .toolType(ToolType.Known.GOOGLE_SEARCH_WEB)
+                .args(ImmutableMap.of("q", "x"))
+                .build());
+  }
+
+  @Test
+  public void toGenaiPart_withLabelledToolResponse_returnsGenaiToolResponsePart() {
+    DataPart dataPart =
+        new DataPart(
+            ImmutableMap.of(
+                "id", "t1", "toolType", "GOOGLE_SEARCH_WEB", "response", ImmutableMap.of("r", 2)),
+            ImmutableMap.of("adk_type", "tool_response"));
+
+    Part result = PartConverter.toGenaiPart(dataPart);
+
+    assertThat(result.toolResponse())
+        .hasValue(
+            ToolResponse.builder()
+                .id("t1")
+                .toolType(ToolType.Known.GOOGLE_SEARCH_WEB)
+                .response(ImmutableMap.of("r", 2))
+                .build());
   }
 
   @Test
@@ -902,6 +943,117 @@ public class PartConverterTest {
     assertThat(thrown)
         .hasMessageThat()
         .startsWith("Failed to parse DataPart payload from inlineData");
+    assertKeepsSecretOut(thrown);
+  }
+
+  @Test
+  public void fromGenaiPart_toolCall_returnsTypedDataPart() {
+    Part part =
+        Part.builder()
+            .toolCall(
+                ToolCall.builder()
+                    .id("t1")
+                    .toolType(ToolType.Known.GOOGLE_SEARCH_WEB)
+                    .args(ImmutableMap.of("q", "x"))
+                    .build())
+            .build();
+
+    DataPart result = (DataPart) PartConverter.fromGenaiPart(part, false);
+
+    assertThat(result.getData())
+        .containsExactly(
+            "id", "t1", "toolType", "GOOGLE_SEARCH_WEB", "args", ImmutableMap.of("q", "x"));
+    assertThat(result.getMetadata()).containsExactly("adk_type", "tool_call");
+  }
+
+  @Test
+  public void fromGenaiPart_toolResponse_returnsTypedDataPart() {
+    Part part =
+        Part.builder()
+            .toolResponse(ToolResponse.builder().id("t1").response(ImmutableMap.of("r", 2)).build())
+            .build();
+
+    DataPart result = (DataPart) PartConverter.fromGenaiPart(part, true);
+
+    assertThat(result.getData()).containsExactly("id", "t1", "response", ImmutableMap.of("r", 2));
+    assertThat(result.getMetadata())
+        .containsExactly("adk_type", "tool_response", "adk_partial", true);
+  }
+
+  @Test
+  public void toolCall_roundTripsThroughDataPart() {
+    Part part =
+        Part.builder()
+            .toolCall(
+                ToolCall.builder()
+                    .id("t1")
+                    .toolType(ToolType.Known.URL_CONTEXT)
+                    .args(ImmutableMap.of("url", "https://example.com"))
+                    .build())
+            .build();
+
+    Part result = PartConverter.toGenaiPart(PartConverter.fromGenaiPart(part, false));
+
+    assertThat(result.toolCall()).isEqualTo(part.toolCall());
+  }
+
+  @Test
+  public void toGenaiPart_withMalformedToolCall_keepsPayloadOutOfException() {
+    DataPart dataPart =
+        new DataPart(
+            ImmutableMap.of("id", "t1", "args", PEER_SECRET),
+            ImmutableMap.of("adk_type", "tool_call"));
+
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, () -> PartConverter.toGenaiPart(dataPart));
+
+    assertThat(thrown).hasMessageThat().startsWith("Failed to parse DataPart payload as ToolCall");
+    assertKeepsSecretOut(thrown);
+  }
+
+  @Test
+  public void toGenaiPart_withSnakeCaseToolType_readsIt() {
+    DataPart dataPart =
+        new DataPart(
+            ImmutableMap.of("id", "t1", "tool_type", "URL_CONTEXT"),
+            ImmutableMap.of("adk_type", "tool_call"));
+
+    Part result = PartConverter.toGenaiPart(dataPart);
+
+    assertThat(result.toolCall().flatMap(ToolCall::toolType))
+        .hasValue(new ToolType(ToolType.Known.URL_CONTEXT));
+  }
+
+  @Test
+  public void fromGenaiPart_toolCallReadFromPeer_isSentOnAgain() {
+    DataPart received =
+        new DataPart(
+            ImmutableMap.of("id", "t1", "args", ImmutableMap.of("q", "x")),
+            ImmutableMap.of("adk_type", "tool_call"));
+
+    DataPart result =
+        (DataPart) PartConverter.fromGenaiPart(PartConverter.toGenaiPart(received), false);
+
+    assertThat(result.getData()).isEqualTo(received.getData());
+    assertThat(result.getMetadata()).containsExactly("adk_type", "tool_call");
+  }
+
+  @Test
+  public void fromGenaiPart_withUnserializableToolCall_keepsPayloadOutOfException() {
+    Part part =
+        Part.builder()
+            .toolCall(
+                ToolCall.builder()
+                    .id("t1")
+                    .args(ImmutableMap.of("note", new ThrowingGetter()))
+                    .build())
+            .build();
+
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class, () -> PartConverter.fromGenaiPart(part, false));
+
+    assertThat(thrown).hasMessageThat().startsWith("Failed to serialize tool_call payload");
     assertKeepsSecretOut(thrown);
   }
 

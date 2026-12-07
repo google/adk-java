@@ -246,6 +246,8 @@ public final class EventConverter {
             // convert only non-thought parts to user message parts, skip thought parts as they are
             // not meant to be shown to the user
             .filter(part -> !part.thought().orElse(false))
+            // A server-side tool call or response is left out, as ADK Python and Kotlin do.
+            .filter(part -> part.toolCall().isEmpty() && part.toolResponse().isEmpty())
             .map(part -> PartConverter.remoteCallAsUserPart(event.author(), part))
             .collect(toImmutableList());
     if (parts.isEmpty()) {
