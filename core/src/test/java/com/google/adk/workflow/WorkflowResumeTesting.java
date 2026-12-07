@@ -34,6 +34,7 @@ import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.ListEventsResponse;
 import com.google.adk.sessions.ListSessionsResponse;
 import com.google.adk.sessions.Session;
+import com.google.adk.summarizer.EventsCompactionConfig;
 import com.google.adk.testing.TestNode;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.ToolContext;
@@ -245,6 +246,22 @@ final class WorkflowResumeTesting {
       this(root, resumable, new InMemorySessionService(), plugins);
     }
 
+    /** A resumable session whose app compacts events with {@code compactionConfig}. */
+    WorkflowSession(Node root, EventsCompactionConfig compactionConfig) {
+      this.runner =
+          Runner.builder()
+              .app(
+                  App.builder()
+                      .name(APP)
+                      .rootNode(root)
+                      .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+                      .eventsCompactionConfig(compactionConfig)
+                      .build())
+              .sessionService(new InMemorySessionService())
+              .build();
+      this.sessionId = runner.sessionService().createSession(APP, USER).blockingGet().id();
+    }
+
     /** A session whose app uses {@code resumabilityConfig}, such as legacy resumability. */
     WorkflowSession(Node root, ResumabilityConfig resumabilityConfig) {
       this.runner =
@@ -350,6 +367,13 @@ final class WorkflowResumeTesting {
           .sessionService()
           .getSession(APP, USER, sessionId, Optional.empty())
           .blockingGet();
+    }
+
+    /** Stores {@code event} as though something outside a turn, such as compaction, added it. */
+    void store(Event event) {
+      Session session =
+          runner.sessionService().getSession(APP, USER, sessionId, Optional.empty()).blockingGet();
+      var unused = runner.sessionService().appendEvent(session, event).blockingGet();
     }
   }
 

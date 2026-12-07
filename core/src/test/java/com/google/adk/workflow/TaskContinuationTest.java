@@ -37,8 +37,12 @@ import static com.google.common.truth.Truth.assertThat;
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
+import com.google.adk.events.EventCompaction;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.sessions.Session;
+import com.google.adk.summarizer.BaseEventSummarizer;
+import com.google.adk.summarizer.EventsCompactionConfig;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.tools.BaseTool;
@@ -50,6 +54,7 @@ import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GenerateContentResponse;
+import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
@@ -363,6 +368,45 @@ public final class TaskContinuationTest {
     session.advance(userText("again"));
 
     // The failed task ended, so the coordinator answers instead of waiting on it.
+    assertThat(model.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void failedDelegatedTaskWithACompactionSummaryInItsScope_letsTheCoordinatorAnswer() {
+    TestLlm model =
+        TestLlm.create(
+            createFunctionCallLlmResponse("t1", "worker", ImmutableMap.of("request", "Book.")),
+            createTextLlmResponse("Sorry, try again."));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .subAgents(
+                task("worker", TestLlm.create(null, new IllegalStateException("model down"))))
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, coordinator)));
+    var unused = session.failingTurn(go());
+    // A summary carries an invocation ID of its own, so it must not read as the task waiting.
+    session.store(
+        Event.builder()
+            .id("summary")
+            .invocationId("summary_invocation")
+            .author("user")
+            .isolationScope("t1")
+            .actions(
+                EventActions.builder()
+                    .compaction(
+                        EventCompaction.builder()
+                            .startTimestamp(0L)
+                            .endTimestamp(1L)
+                            .compactedContent(Content.fromParts(Part.fromText("Summary.")))
+                            .build())
+                    .build())
+            .build());
+
+    session.advance(userText("again"));
+
     assertThat(model.getRequests()).hasSize(2);
   }
 
@@ -897,6 +941,74 @@ public final class TaskContinuationTest {
   private static Node countingNode(String name, AtomicInteger runs) {
     return new TestNode(
         name, (ctx, input) -> Flowable.empty().doOnSubscribe(unused -> runs.incrementAndGet()));
+  }
+
+  @Test
+  public void taskPastTheTokenThreshold_compactsOnlyItsOwnHistory() {
+    TestLlm workerModel =
+        TestLlm.create(
+            withPromptTokens(createTextLlmResponse("Which day?"), 500),
+            withPromptTokens(createTextLlmResponse("Which time?"), 500),
+            createFunctionCallLlmResponse(
+                "f1", "finish_task", ImmutableMap.of("result", "Booked.")));
+    TestLlm model =
+        TestLlm.create(
+            createFunctionCallLlmResponse("t1", "worker", ImmutableMap.of("request", "Book.")),
+            createTextLlmResponse("Done."));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .subAgents(task("worker", workerModel))
+            .build();
+    BaseEventSummarizer summarizer =
+        events ->
+            Maybe.just(
+                Event.builder()
+                    .id(Event.generateEventId())
+                    .author("user")
+                    .actions(
+                        EventActions.builder()
+                            .compaction(
+                                EventCompaction.builder()
+                                    .startTimestamp(events.get(0).timestamp())
+                                    .endTimestamp(events.get(events.size() - 1).timestamp())
+                                    .compactedContent(
+                                        Content.builder()
+                                            .role("model")
+                                            .parts(Part.fromText("Task summary."))
+                                            .build())
+                                    .build())
+                            .build())
+                    .build());
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, coordinator)),
+            new EventsCompactionConfig(
+                /* compactionInterval= */ null,
+                /* overlapSize= */ null,
+                summarizer,
+                /* tokenThreshold= */ 100,
+                /* eventRetentionSize= */ 1));
+    session.advance(go());
+    session.advance(userText("Monday"));
+
+    session.advance(userText("Noon"));
+
+    // The task's request carries the summary instead of its compacted turns; the coordinator's
+    // never sees them.
+    assertThat(workerModel.getLastRequest().contents().toString()).contains("Task summary.");
+    assertThat(workerModel.getLastRequest().contents().toString()).doesNotContain("Which day?");
+    assertThat(model.getLastRequest().contents().toString()).doesNotContain("Task summary.");
+    assertThat(model.getLastRequest().contents().toString()).doesNotContain("Which day?");
+  }
+
+  private static LlmResponse withPromptTokens(LlmResponse response, int tokens) {
+    return response.toBuilder()
+        .usageMetadata(
+            GenerateContentResponseUsageMetadata.builder().promptTokenCount(tokens).build())
+        .build();
   }
 
   private static LlmAgent task(String name, TestLlm model) {

@@ -23,9 +23,9 @@ import org.jspecify.annotations.Nullable;
 /**
  * Configuration for event compaction.
  *
- * <p>Compaction ignores isolation scopes, so it does not shrink the history of an agent that works
- * in a scope of its own, such as a {@link com.google.adk.agents.AgentMode#TASK} node or task root
- * agent.
+ * <p>Token-threshold compaction summarizes the history of each isolation scope on its own, such as
+ * a {@link com.google.adk.agents.AgentMode#TASK} agent's, while compaction by invocation count
+ * summarizes only events outside isolation scopes.
  *
  * @param compactionInterval The number of <b>new</b> user-initiated invocations that, once fully
  *     represented in the session's events, will trigger a compaction.

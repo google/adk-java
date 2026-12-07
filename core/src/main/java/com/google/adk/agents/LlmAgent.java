@@ -1121,7 +1121,9 @@ public class LlmAgent extends BaseAgent {
     Event latest = null;
     boolean finished = false;
     for (Event event : context.invocationContext().session().immutableEvents()) {
-      if (event.isolationScope().filter(callId::equals).isPresent()) {
+      // A summary in the scope says nothing about the task's own run, as in Python.
+      if (event.isolationScope().filter(callId::equals).isPresent()
+          && event.actions().compaction().isEmpty()) {
         latest = event;
         finished |= finishesTask(event);
       }

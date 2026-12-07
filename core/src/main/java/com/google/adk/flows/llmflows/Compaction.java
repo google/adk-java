@@ -47,8 +47,15 @@ public class Compaction implements RequestProcessor {
     int tokenThreshold = config.tokenThreshold();
 
     // Summarizer will not be missing since the runner will always add a default one if missing.
+    // A scope counts only its agent's tokens, as in Python; unscoped agents share one history.
+    String isolationScope = context.isolationScope().orElse(null);
     TailRetentionEventCompactor compactor =
-        new TailRetentionEventCompactor(config.summarizer(), retentionSize, tokenThreshold);
+        new TailRetentionEventCompactor(
+            config.summarizer(),
+            retentionSize,
+            tokenThreshold,
+            isolationScope,
+            isolationScope == null ? null : context.agent().name());
 
     return compactor
         .compact(context.session(), context.sessionService())
