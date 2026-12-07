@@ -1681,14 +1681,24 @@ public final class AgentTransferLoopTest {
     TestLlm coordinatorModel =
         TestLlm.create(
             createFunctionCallLlmResponse("t1", "booker", ImmutableMap.of("request", "book")),
-            createTextLlmResponse("coordinator took over"));
+            createTextLlmResponse("coordinator took over"),
+            createTextLlmResponse("coordinator 3"));
     LlmAgent coordinator = chat("coordinator", coordinatorModel, booker);
 
-    var unused = new WorkflowSession(workflow(new Edge(START, coordinator))).turn(go());
+    ImmutableList<Event> events =
+        new WorkflowSession(workflow(new Edge(START, coordinator))).turn(go());
 
-    // The delegation belongs to the coordinator run that is still waiting on it.
+    // Unlike Kotlin and Python, which run the task again, the coordinator takes over.
     assertThat(bookerModel.getRequests()).hasSize(1);
-    assertThat(coordinatorModel.getRequests()).hasSize(2);
+    // The delegation then answers empty, so the waiting coordinator run replies after the handoff.
+    assertThat(
+            events.stream()
+                .filter(event -> event.author().equals("coordinator"))
+                .flatMap(event -> event.content().stream())
+                .map(Content::text)
+                .filter(text -> text != null && !text.isEmpty()))
+        .containsExactly("coordinator took over", "coordinator 3")
+        .inOrder();
   }
 
   @Test

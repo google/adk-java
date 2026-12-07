@@ -94,6 +94,8 @@ public final class NodeExecutionState {
   private @Nullable ImmutableList<Route> selectedRoutes;
   private boolean routesEmitted;
   private boolean replay;
+  // Set when the run ends because a child waits for input, such as a task that asked the user.
+  private volatile boolean waitsOnChild;
   private @Nullable Exception failure;
   private @Nullable String failureNodePath;
   private @Nullable ImmutableMap<String, ResumeScan.RecoveredNode> recoveredChildren;
@@ -460,6 +462,16 @@ public final class NodeExecutionState {
   /** Returns the next run ID for a child node named {@code name}, counting from {@code "1"}. */
   String nextChildRunId(String name) {
     return String.valueOf(childRunCounts.merge(name, 1, Integer::sum));
+  }
+
+  /** Records that this run ended because a child waits for input. */
+  void markWaitsOnChild() {
+    waitsOnChild = true;
+  }
+
+  /** Returns whether this run ended because a child waits for input. */
+  boolean waitsOnChild() {
+    return waitsOnChild;
   }
 
   /** Returns the run counts of the nodes that run at the top of the invocation. */

@@ -301,7 +301,8 @@ public final class NodeRunner {
             parentState.releaseOutputDelegation();
           }
         })
-        .flatMapMaybe(child -> childResult(parent, child, delegatesOutput, config.raiseOnWait()));
+        .flatMapMaybe(
+            child -> childResult(parent, node, child, delegatesOutput, config.raiseOnWait()));
   }
 
   /**
@@ -727,7 +728,11 @@ public final class NodeRunner {
    * caller takes on as its own.
    */
   private static Maybe<Object> childResult(
-      Context parent, Context child, boolean delegatesOutput, boolean raiseOnWait) {
+      Context parent,
+      Node startedNode,
+      Context child,
+      boolean delegatesOutput,
+      boolean raiseOnWait) {
     NodeExecutionState parentState = parent.requireNodeState();
     NodeExecutionState childState = child.requireNodeState();
     if (child.eventActions().skipSummarization().orElse(false)) {
@@ -750,10 +755,17 @@ public final class NodeRunner {
       return Maybe.error(new NodeInterruptedException());
     }
     Node childNode = childState.node();
-    if (raiseOnWait
-        && childState.output().isEmpty()
-        && child.eventActions().transferToAgent().isEmpty()
-        && (childNode instanceof Workflow || childNode.waitForOutput())) {
+    // After a handoff, the child context holds the target rather than the started node.
+    boolean isStartedNode = childNode.equals(startedNode);
+    // A handoff target need not give an output; only the started node leaves one unfinished.
+    boolean leftWaiting =
+        isStartedNode
+            && childState.output().isEmpty()
+            && child.eventActions().transferToAgent().isEmpty()
+            && (childNode instanceof Workflow || childNode.waitForOutput());
+    // A handoff target that stopped on a waiting child, such as a task that asks, still waits.
+    boolean targetWaits = !isStartedNode && childState.waitsOnChild();
+    if (raiseOnWait && (leftWaiting || targetWaits)) {
       return Maybe.error(new NodeInterruptedException());
     }
     // No event of this run carries a delegate's replayed or shared output, so the caller emits it.
@@ -1021,7 +1033,11 @@ public final class NodeRunner {
     private Completable onError(Throwable error) {
       if (error instanceof NodeInterruptedException pause) {
         // A waiting child's interrupt IDs are already recorded; ask sends and records a request's.
-        return pause.request() == null ? flushPending() : ask(pause.request());
+        if (pause.request() == null) {
+          nodeState.markWaitsOnChild();
+          return flushPending();
+        }
+        return ask(pause.request());
       }
       if (error instanceof DynamicNodeFailedException childFailure) {
         // The child already sent an error event, so the node takes on its failure without one.
