@@ -19,6 +19,7 @@ package com.google.adk.tools;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.google.adk.agents.InvocationContext;
@@ -38,6 +39,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.Before;
@@ -310,6 +312,32 @@ public final class FunctionToolTest {
         tool.runAsync(ImmutableMap.of("value", Integer.valueOf(42)), toolContext).blockingGet();
 
     assertThat(result).containsExactly("value", 42L);
+  }
+
+  @Test
+  public void create_withEnumOverridingToString_declaresAcceptedValues() throws Exception {
+    FunctionTool tool = FunctionTool.create(Functions.class, "echoUnit");
+
+    Schema unitSchema = tool.declaration().get().parameters().get().properties().get().get("unit");
+    assertThat(unitSchema.enum_()).hasValue(ImmutableList.of("CELSIUS", "FAHRENHEIT"));
+
+    for (String value : unitSchema.enum_().get()) {
+      Map<String, Object> result =
+          tool.runAsync(ImmutableMap.of("unit", value), toolContext).blockingGet();
+      assertThat(result).containsExactly("unit", value);
+    }
+  }
+
+  @Test
+  public void create_withJsonPropertyEnum_declaresAcceptedValues() throws Exception {
+    FunctionTool tool = FunctionTool.create(Functions.class, "echoSize");
+
+    Schema sizeSchema = tool.declaration().get().parameters().get().properties().get().get("size");
+    assertThat(sizeSchema.enum_()).hasValue(ImmutableList.of("small", "large"));
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of("size", "small"), toolContext).blockingGet();
+    assertThat(result).containsExactly("size", "SMALL");
   }
 
   @Test
@@ -1035,6 +1063,33 @@ public final class FunctionToolTest {
   }
 
   static class Functions {
+
+    /** An enum whose toString() differs from the name Jackson binds. */
+    public enum Unit {
+      CELSIUS,
+      FAHRENHEIT;
+
+      @Override
+      public String toString() {
+        return name().toLowerCase(Locale.ROOT);
+      }
+    }
+
+    /** An enum whose constants Jackson binds by their {@code @JsonProperty} names. */
+    public enum Size {
+      @JsonProperty("small")
+      SMALL,
+      @JsonProperty("large")
+      LARGE
+    }
+
+    public static Map<String, Object> echoUnit(@Annotations.Schema(name = "unit") Unit unit) {
+      return ImmutableMap.of("unit", unit.name());
+    }
+
+    public static Map<String, Object> echoSize(@Annotations.Schema(name = "size") Size size) {
+      return ImmutableMap.of("size", size.name());
+    }
 
     @Annotations.Schema(
         name = "doThing",
