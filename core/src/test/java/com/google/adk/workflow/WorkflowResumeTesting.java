@@ -16,16 +16,23 @@
 
 package com.google.adk.workflow;
 
+import static com.google.adk.testing.ResumabilityTestUtils.pendingFunctionTool;
+import static com.google.adk.testing.TestUtils.createFunctionCallLlmResponse;
+import static com.google.adk.testing.TestUtils.createLlmResponse;
+import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.apps.App;
 import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
+import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.Plugin;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.BaseSessionService;
@@ -35,6 +42,7 @@ import com.google.adk.sessions.ListEventsResponse;
 import com.google.adk.sessions.ListSessionsResponse;
 import com.google.adk.sessions.Session;
 import com.google.adk.summarizer.EventsCompactionConfig;
+import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.ToolContext;
@@ -56,6 +64,7 @@ import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.functions.Predicate;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -188,12 +197,89 @@ final class WorkflowResumeTesting {
         .build();
   }
 
+  static Content userText(String text) {
+    return Content.builder().role("user").parts(Part.fromText(text)).build();
+  }
+
   static Content modelText(String text) {
     return Content.builder().role("model").parts(Part.fromText(text)).build();
   }
 
   static Event.Builder newEvent() {
     return Event.builder().id(Event.generateEventId()).author("");
+  }
+
+  /** Returns a {@link AgentMode#TASK} agent named {@code name} that runs on {@code model}. */
+  static LlmAgent task(String name, TestLlm model) {
+    return LlmAgent.builder().name(name).model(model).mode(AgentMode.TASK).build();
+  }
+
+  /**
+   * Returns a chat agent with the long-running {@code pendingTool} and the task sub-agent {@code
+   * worker}.
+   */
+  static LlmAgent approvingCoordinator(String name, TestLlm model, TestLlm workerModel) {
+    return LlmAgent.builder()
+        .name(name)
+        .model(model)
+        .description("Coordinates.")
+        .mode(AgentMode.CHAT)
+        .tools(pendingFunctionTool())
+        .subAgents(task("worker", workerModel))
+        .build();
+  }
+
+  /**
+   * Returns a model whose first turn waits on approval {@code approvalId} and delegates task {@code
+   * t1} to {@code worker}, and whose next turn says {@code all done}.
+   */
+  static TestLlm approveAndDelegate(String approvalId) {
+    return TestLlm.create(
+        calls(
+            pendingCall(approvalId),
+            FunctionCall.builder()
+                .id("t1")
+                .name("worker")
+                .args(ImmutableMap.of("request", "do it"))
+                .build()),
+        createTextLlmResponse("all done"));
+  }
+
+  /** Returns a task model that asks which one, then finishes with {@code done}. */
+  static TestLlm asksThenFinishes() {
+    return TestLlm.create(
+        createTextLlmResponse("which one?"),
+        createFunctionCallLlmResponse(
+            "finish_w", "finish_task", ImmutableMap.of("result", "done")));
+  }
+
+  /** Returns a call {@code id} to the long-running {@code pendingTool}. */
+  static FunctionCall pendingCall(String id) {
+    return FunctionCall.builder()
+        .id(id)
+        .name("pendingTool")
+        .args(ImmutableMap.of("message", "ok?"))
+        .build();
+  }
+
+  /** Returns a model turn that makes {@code calls}. */
+  static LlmResponse calls(FunctionCall... calls) {
+    return createLlmResponse(
+        Content.builder()
+            .role("model")
+            .parts(
+                Arrays.stream(calls)
+                    .map(call -> Part.builder().functionCall(call).build())
+                    .collect(toImmutableList()))
+            .build());
+  }
+
+  /** Returns the texts of {@code events} that are not empty. */
+  static ImmutableList<String> texts(List<Event> events) {
+    return events.stream()
+        .map(Event::stringifyContent)
+        .filter(text -> !text.isEmpty())
+        .collect(toImmutableList());
   }
 
   /** Returns a node that outputs the input it received under the key {@code received}. */
@@ -308,15 +394,15 @@ final class WorkflowResumeTesting {
     }
 
     ImmutableList<Event> resume(String invocationId, @Nullable Content message) {
+      return resume(invocationId, message, /* stateDelta= */ null);
+    }
+
+    ImmutableList<Event> resume(
+        String invocationId, @Nullable Content message, @Nullable Map<String, Object> stateDelta) {
       return ImmutableList.copyOf(
           runner
               .runAsync(
-                  USER,
-                  sessionId,
-                  invocationId,
-                  message,
-                  RunConfig.builder().build(),
-                  /* stateDelta= */ null)
+                  USER, sessionId, invocationId, message, RunConfig.builder().build(), stateDelta)
               .timeout(30, SECONDS)
               .toList()
               .blockingGet());

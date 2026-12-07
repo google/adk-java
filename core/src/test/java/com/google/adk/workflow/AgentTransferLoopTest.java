@@ -33,6 +33,7 @@ import static com.google.adk.workflow.WorkflowResumeTesting.outputEventAt;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.replyInput;
+import static com.google.adk.workflow.WorkflowResumeTesting.userText;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
@@ -2126,6 +2127,96 @@ public final class AgentTransferLoopTest {
     assertThat(pathOf(reply)).isEqualTo("wf@1/c@1");
   }
 
+  @Test
+  public void peerTargetThatRepliedBesideAPausedBranch_runsOnceOnResume() {
+    TestLlm secondModel = repliesTwice("from second");
+    LlmAgent first = chat("first", TestLlm.create(transferTo("second")));
+    LlmAgent unusedRoot = chat("root", says("unused"), first, chat("second", secondModel));
+
+    ImmutableList<Event> events = answerOtherBesides(first);
+
+    assertThat(secondModel.getRequests()).hasSize(1);
+    assertThat(events.stream().flatMap(event -> event.output().stream())).contains("answered");
+  }
+
+  @Test
+  public void childTargetThatRepliedBesideAPausedBranch_runsOnceOnResume() {
+    TestLlm childModel = repliesTwice("from child");
+    LlmAgent coordinator =
+        chat("coordinator", TestLlm.create(transferTo("child")), chat("child", childModel));
+
+    ImmutableList<Event> events = answerOtherBesides(coordinator);
+
+    assertThat(childModel.getRequests()).hasSize(1);
+    assertThat(events.stream().flatMap(event -> event.output().stream())).contains("answered");
+  }
+
+  @Test
+  public void chatNodeThatRepliedBesideAPausedBranch_runsOnceOnResume() {
+    TestLlm chatModel = repliesTwice("from chat");
+
+    ImmutableList<Event> events = answerOtherBesides(chat("chat", chatModel));
+
+    // Answering `other` is not a message to the chat node, so it does not reply again.
+    assertThat(chatModel.getRequests()).hasSize(1);
+    assertThat(events.stream().flatMap(event -> event.output().stream())).contains("answered");
+  }
+
+  @Test
+  public void chatNodeThatRepliedBesideAPausedBranch_resumedWithAStateDelta_doesNotReplyAgain() {
+    TestLlm chatModel = repliesTwice("from chat");
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(
+                new Edge(START, chat("chat", chatModel)),
+                new Edge(START, new AskingAgent("other", "answered"))));
+    String invocationId = session.turn(go()).get(0).invocationId();
+
+    // A resume drops the text as superseded and stores the delta on an event without content.
+    var unused = session.resume(invocationId, userText("more"), ImmutableMap.of("k", 1));
+
+    assertThat(chatModel.getRequests()).hasSize(1);
+  }
+
+  @Test
+  public void peerTargetThatRepliedBesideATaskThatAsked_runsOnceOnTheReply() {
+    TestLlm secondModel = repliesTwice("from second");
+    LlmAgent first = chat("first", TestLlm.create(transferTo("second")));
+    LlmAgent unusedRoot = chat("root", says("unused"), first, chat("second", secondModel));
+    LlmAgent task =
+        LlmAgent.builder()
+            .name("task")
+            .model(
+                TestLlm.create(
+                    createTextLlmResponse("which one?"),
+                    createFunctionCallLlmResponse(
+                        "finish_1", "finish_task", ImmutableMap.of("result", "done"))))
+            .mode(AgentMode.TASK)
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, first), new Edge(START, task)));
+    session.advance(go());
+
+    ImmutableList<Event> events = session.turn(userText("b"));
+
+    // The reply is for the task, so `second` does not reply again.
+    assertThat(secondModel.getRequests()).hasSize(1);
+    assertThat(events.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "done"));
+  }
+
+  /**
+   * Runs {@code node} beside an {@code other} node that waits on its own branch, answers {@code
+   * other}, and returns the events of that resumed turn.
+   */
+  private static ImmutableList<Event> answerOtherBesides(Node node) {
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, node), new Edge(START, new AskingAgent("other", "answered"))));
+    session.advance(go());
+    return session.turn(answer("ask_other", ImmutableMap.of("ok", true)));
+  }
+
   /** An agent that says its name and finishes without an output. */
   private static final class QuietAgent extends BaseAgent {
     final AtomicInteger runs = new AtomicInteger();
@@ -2357,12 +2448,13 @@ public final class AgentTransferLoopTest {
     return events.size();
   }
 
-  private static TestLlm says(String text) {
-    return TestLlm.create(createTextLlmResponse(text));
+  /** Returns a model that says {@code text}, and something else if it runs again. */
+  private static TestLlm repliesTwice(String text) {
+    return TestLlm.create(createTextLlmResponse(text), createTextLlmResponse("again"));
   }
 
-  private static Content userText(String text) {
-    return Content.builder().role("user").parts(Part.fromText(text)).build();
+  private static TestLlm says(String text) {
+    return TestLlm.create(createTextLlmResponse(text));
   }
 
   private static LlmResponse transferTo(String agent) {

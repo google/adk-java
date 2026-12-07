@@ -24,8 +24,13 @@ import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.adk.testing.WorkflowTestNodes.workflow;
 import static com.google.adk.workflow.WorkflowResumeTesting.START;
 import static com.google.adk.workflow.WorkflowResumeTesting.answer;
+import static com.google.adk.workflow.WorkflowResumeTesting.approveAndDelegate;
+import static com.google.adk.workflow.WorkflowResumeTesting.approvingCoordinator;
+import static com.google.adk.workflow.WorkflowResumeTesting.asksThenFinishes;
 import static com.google.adk.workflow.WorkflowResumeTesting.go;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
+import static com.google.adk.workflow.WorkflowResumeTesting.task;
+import static com.google.adk.workflow.WorkflowResumeTesting.texts;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.MoreCollectors.onlyElement;
@@ -45,6 +50,7 @@ import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestUtils.EchoTool;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
+import com.google.adk.workflow.WorkflowResumeTesting.WaitingNode;
 import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -1132,6 +1138,53 @@ public final class TaskDelegationTest {
     assertThat(model.getRequests()).hasSize(2);
   }
 
+  @Test
+  public void answerToACallBesideATaskThatAsked_leavesTheTaskWaiting() {
+    TestLlm workerModel = asksThenFinishes();
+    WorkflowSession session =
+        new WorkflowSession(
+            approvingCoordinator("coordinator", approveAndDelegate("a1"), workerModel));
+    session.advance(go());
+
+    ImmutableList<Event> answer = session.turn(approval());
+    ImmutableList<Event> reply = session.turn(userTurn("the second one"));
+
+    // The answer does not make the task ask again; the reply then finishes it.
+    assertThat(answer.stream().filter(event -> event.author().equals("worker"))).isEmpty();
+    assertThat(workerModel.getRequests()).hasSize(2);
+    assertThat(texts(reply)).contains("all done");
+  }
+
+  @Test
+  public void customNodeThatWroteStateBeforeATask_passesTheReplyToTheTask() {
+    TestLlm workerModel = asksThenFinishes();
+    LlmAgent worker = task("worker", workerModel);
+    RunNodeConfig raiseOnWait = RunNodeConfig.builder().raiseOnWait(true).build();
+    Node driver =
+        new WaitingNode(
+            "driver",
+            (ctx, input) -> {
+              ctx.state().put("touched", true);
+              return ctx.runNode(worker, "do it", raiseOnWait).toFlowable();
+            },
+            /* rerunOnResume= */ true);
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, driver)));
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userTurn("the second one"));
+
+    assertThat(workerModel.getRequests()).hasSize(2);
+    assertThat(
+            reply.stream()
+                .filter(event -> pathOf(event).equals("wf@1/driver@1"))
+                .flatMap(event -> event.output().stream()))
+        .containsExactly(ImmutableMap.of("result", "done"));
+  }
+
+  private static Content approval() {
+    return answer("a1", ImmutableMap.of("status", "approved"), "pendingTool");
+  }
+
   private static LlmAgent chat(TestLlm model, BaseAgent... subAgents) {
     return LlmAgent.builder()
         .name("coordinator")
@@ -1139,10 +1192,6 @@ public final class TaskDelegationTest {
         .mode(AgentMode.CHAT)
         .subAgents(subAgents)
         .build();
-  }
-
-  private static LlmAgent task(String name, TestLlm model) {
-    return LlmAgent.builder().name(name).model(model).mode(AgentMode.TASK).build();
   }
 
   private static LlmResponse delegate(String id, String agent, String request) {

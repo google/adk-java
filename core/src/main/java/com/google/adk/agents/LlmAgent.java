@@ -1739,8 +1739,9 @@ public class LlmAgent extends BaseAgent {
 
   /**
    * Returns {@code true} for a {@link AgentMode#CHAT} or {@link AgentMode#TASK} agent, whose node
-   * stays open across turns until it produces an output. An agent without a mode is a chat agent
-   * when another agent in its tree sets a mode.
+   * stays open across turns until it produces an output. After it finishes a turn, a resume runs it
+   * again only for an answer to its calls or a user reply meant for it or one of its tasks. An
+   * agent without a mode is a chat agent when another agent in its tree sets a mode.
    */
   @Experimental
   @Override

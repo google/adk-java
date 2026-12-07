@@ -105,16 +105,25 @@ final class ResumeScan {
   }
 
   /**
-   * Decides whether {@code node} runs again or replays its result from {@code recovered}. In order:
-   * a node with unanswered interrupts waits on them, unless it reruns on resume and has answers,
-   * when it replays a handoff whose target alone still waits and reruns otherwise; a node that
-   * failed, in {@code recovered} or {@code failedThisTurn}, reruns; a recorded output, route or
-   * transfer replays, though a reply to one of its tasks does not replay a transfer; a node {@code
-   * canceledMidRun} in this turn reruns; an answered node that does not rerun on resume completes
-   * with its answers. Otherwise, in order: an {@link LlmAgent} that waits for output and finished
-   * since its last answer or reply replays; a {@code dynamic} node that waits for output reruns; a
-   * node that reruns on resume or waits for output reruns unless it finished since its last answer
-   * or reply; any other {@code dynamic} node reruns, while a graph node does not.
+   * Decides whether {@code node} runs again or replays its result from {@code recovered}. A node
+   * with nothing recovered runs, and so does a workflow, which replays its own children. Otherwise
+   * the first of these rules that applies decides:
+   *
+   * <ol>
+   *   <li>A node with unanswered interrupts waits on them, unless it reruns on resume and has
+   *       answers: then it replays a handoff whose target alone still waits, and reruns otherwise.
+   *   <li>A node that failed, in {@code recovered} or {@code failedThisTurn}, reruns.
+   *   <li>A recorded output or route replays, and so does a recorded transfer, unless the node is
+   *       single-turn or got a reply to one of its tasks after handing off inline.
+   *   <li>A node {@code canceledMidRun} in this turn reruns.
+   *   <li>An answered node that does not rerun on resume completes with its answers.
+   *   <li>An {@link LlmAgent} that waits for an output and finished its turn stays done until an
+   *       answer to its calls or a user reply meant for it or one of its tasks.
+   *   <li>A {@code dynamic} node that waits for an output reruns.
+   *   <li>A node that waits for an output or reruns on resume reruns unless it finished since its
+   *       last answer or reply.
+   *   <li>Any other node reruns when it is {@code dynamic}.
+   * </ol>
    */
   static Interception intercept(
       Node node,
