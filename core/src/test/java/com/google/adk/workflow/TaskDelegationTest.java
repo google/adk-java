@@ -29,6 +29,7 @@ import static com.google.adk.workflow.WorkflowResumeTesting.approvingCoordinator
 import static com.google.adk.workflow.WorkflowResumeTesting.asksThenFinishes;
 import static com.google.adk.workflow.WorkflowResumeTesting.go;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
+import static com.google.adk.workflow.WorkflowResumeTesting.retrying;
 import static com.google.adk.workflow.WorkflowResumeTesting.task;
 import static com.google.adk.workflow.WorkflowResumeTesting.texts;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -42,14 +43,19 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.flows.llmflows.Functions;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.BaseLlmConnection;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
+import com.google.adk.testing.ResumabilityTestUtils;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestUtils.EchoTool;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
+import com.google.adk.tools.FunctionTool;
 import com.google.adk.workflow.WorkflowResumeTesting.WaitingNode;
 import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
 import com.google.common.collect.ImmutableList;
@@ -1179,6 +1185,481 @@ public final class TaskDelegationTest {
                 .filter(event -> pathOf(event).equals("wf@1/driver@1"))
                 .flatMap(event -> event.output().stream()))
         .containsExactly(ImmutableMap.of("result", "done"));
+  }
+
+  @Test
+  public void graphAgentWithACallItsToolAnsweredInTurn_doesNotWaitOnIt() {
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(
+                TestLlm.create(
+                    createLlmResponse(
+                        Content.builder()
+                            .role("model")
+                            .parts(
+                                callPart("a1", "pendingTool", "approve?"),
+                                callPart("e1", "echoTool", "hi"))
+                            .build()),
+                    createTextLlmResponse("all done")))
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), longRunningEchoFunctionTool())
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, agent)));
+    session.advance(go());
+
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // The echo tool answered its call in the first turn, so only the approval was open.
+    assertThat(texts(answer)).contains("all done");
+    assertThat(
+            answer.stream()
+                .anyMatch(event -> event.author().equals("wf") && event.actions().endOfAgent()))
+        .isTrue();
+  }
+
+  @Test
+  public void finishedRerunAgentWithACallItsToolAnswered_doesNotRunAgainOnASiblingsResume() {
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        callPart("a1", "pendingTool", "approve?"), callPart("e1", "echoTool", "hi"))
+                    .build()),
+            createTextLlmResponse("all done"),
+            createTextLlmResponse("again"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), longRunningEchoFunctionTool())
+            .build();
+    TestLlm siblingModel =
+        TestLlm.create(callsPending("s1"), createTextLlmResponse("sibling done"));
+    LlmAgent sibling =
+        LlmAgent.builder()
+            .name("sibling")
+            .model(siblingModel)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, agent), new Edge(START, sibling)));
+    session.advance(go());
+    session.advance(approval());
+
+    var unused = session.turn(answer("s1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // As in Python, an agent that already reran and finished stays done on a sibling's resume.
+    assertThat(model.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void finishedRerunTaskWithACallItsToolAnswered_doesNotRunAgainOnASiblingsResume() {
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        callPart("a1", "pendingTool", "approve?"), callPart("e1", "echoTool", "hi"))
+                    .build()),
+            finishTask("f1", "done"),
+            finishTask("f2", "again"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.TASK)
+            .tools(pendingFunctionTool(), longRunningEchoFunctionTool())
+            .build();
+    TestLlm siblingModel =
+        TestLlm.create(callsPending("s1"), createTextLlmResponse("sibling done"));
+    LlmAgent sibling =
+        LlmAgent.builder()
+            .name("sibling")
+            .model(siblingModel)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, agent), new Edge(START, sibling)));
+    session.advance(go());
+    session.advance(approval());
+
+    var unused = session.turn(answer("s1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // Its finish_task response ends its rerun, so it replays its result, as in Python.
+    assertThat(model.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void interimAnswerOnAConfirmedRerun_closesTheCallAsAnAnswerInItsTurnDoes() {
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        callPart("a1", "pendingTool", "approve?"),
+                        callPart("e1", "statusTool", "go"))
+                    .build()),
+            createTextLlmResponse("export pending"),
+            createTextLlmResponse("again"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), confirmedStatusFunctionTool())
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, agent)));
+    FunctionCall confirmation =
+        session.turn(go()).stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(onlyElement());
+    session.advance(approval());
+
+    ImmutableList<Event> confirmed =
+        session.turn(
+            answer(
+                confirmation.id().orElseThrow(),
+                ImmutableMap.of("confirmed", true),
+                Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+
+    // As in Python's workflow, the tool's interim answer on the confirmed rerun closes its call.
+    assertThat(texts(confirmed)).contains("export pending");
+    assertThat(
+            confirmed.stream().anyMatch(e -> e.author().equals("wf") && e.actions().endOfAgent()))
+        .isTrue();
+    assertThat(model.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void confirmedRerunThatAnsweredItsCall_doesNotWaitOnItAgainOnASiblingsResume() {
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        callPart("a1", "pendingTool", "approve?"), callPart("e1", "echoTool", "hi"))
+                    .build()),
+            createTextLlmResponse("all done"),
+            createTextLlmResponse("again"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), confirmingLongRunningEchoFunctionTool())
+            .build();
+    TestLlm siblingModel =
+        TestLlm.create(callsPending("s1"), createTextLlmResponse("sibling done"));
+    LlmAgent sibling =
+        LlmAgent.builder()
+            .name("sibling")
+            .model(siblingModel)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, agent), new Edge(START, sibling)));
+    FunctionCall confirmation =
+        session.turn(go()).stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(onlyElement());
+    session.advance(approval());
+    session.advance(
+        answer(
+            confirmation.id().orElseThrow(),
+            ImmutableMap.of("confirmed", true),
+            Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+
+    ImmutableList<Event> siblingAnswered =
+        session.turn(answer("s1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The scan sees the rerun's own answer to e1, so the agent stays done and the workflow ends.
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(texts(siblingAnswered)).contains("sibling done");
+    assertThat(
+            siblingAnswered.stream()
+                .anyMatch(e -> e.author().equals("wf") && e.actions().endOfAgent()))
+        .isTrue();
+  }
+
+  @Test
+  public void rerunThatEndsWithoutTheHandoffItMadeBeforeItsAnswers_staysDoneOnASiblingsResume() {
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        callPart("a1", "pendingTool", "approve?"),
+                        callPart("e1", "echoTool", "hi"),
+                        Part.builder()
+                            .functionCall(
+                                FunctionCall.builder()
+                                    .id("x1")
+                                    .name("transfer_to_agent")
+                                    .args(ImmutableMap.of("agent_name", "child"))
+                                    .build())
+                            .build())
+                    .build()),
+            createTextLlmResponse("all done"),
+            createTextLlmResponse("again"));
+    TestLlm childModel = TestLlm.create(createTextLlmResponse("from child"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), longRunningEchoFunctionTool())
+            .subAgents(
+                LlmAgent.builder().name("child").model(childModel).mode(AgentMode.CHAT).build())
+            .build();
+    TestLlm siblingModel =
+        TestLlm.create(callsPending("s1"), createTextLlmResponse("sibling done"));
+    LlmAgent sibling =
+        LlmAgent.builder()
+            .name("sibling")
+            .model(siblingModel)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, agent), new Edge(START, sibling)));
+    session.advance(go());
+    session.advance(approval());
+    int modelRequests = model.getRequests().size();
+    int childRequests = childModel.getRequests().size();
+
+    var unused = session.turn(answer("s1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The rerun's result replaces its earlier handoff, so the sibling's resume replays neither.
+    assertThat(model.getRequests()).hasSize(modelRequests);
+    assertThat(childModel.getRequests()).hasSize(childRequests);
+  }
+
+  @Test
+  public void confirmedRerunThatRetriesAfterAnsweringItsCall_letsTheWorkflowFinish() {
+    AtomicInteger modelCalls = new AtomicInteger();
+    BaseLlm model =
+        new BaseLlm("flaky") {
+          @Override
+          public Flowable<LlmResponse> generateContent(LlmRequest request, boolean stream) {
+            return switch (modelCalls.incrementAndGet()) {
+              case 1 ->
+                  Flowable.just(
+                      createLlmResponse(
+                          Content.builder()
+                              .role("model")
+                              .parts(
+                                  callPart("a1", "pendingTool", "approve?"),
+                                  callPart("e1", "echoTool", "hi"))
+                              .build()));
+              case 2 -> Flowable.error(new IllegalStateException("model unavailable"));
+              default -> Flowable.just(createTextLlmResponse("all done"));
+            };
+          }
+
+          @Override
+          public BaseLlmConnection connect(LlmRequest request) {
+            throw new UnsupportedOperationException();
+          }
+        };
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .nodeConfig(retrying(2))
+            .tools(pendingFunctionTool(), confirmingLongRunningEchoFunctionTool())
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, agent)));
+    FunctionCall confirmation =
+        session.turn(go()).stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(onlyElement());
+    session.advance(approval());
+
+    ImmutableList<Event> confirmed =
+        session.turn(
+            answer(
+                confirmation.id().orElseThrow(),
+                ImmutableMap.of("confirmed", true),
+                Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+
+    // The first attempt answered e1 before the model failed, and the retry keeps that answer.
+    assertThat(texts(confirmed)).contains("all done");
+    assertThat(
+            confirmed.stream().anyMatch(e -> e.author().equals("wf") && e.actions().endOfAgent()))
+        .isTrue();
+  }
+
+  @Test
+  public void confirmedLongRunningToolThatReturnsNothing_keepsItsCallOpenForTheUser() {
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(callPart("e1", "pendingTool", "approve?"))
+                    .build()),
+            createTextLlmResponse("waiting for approval"),
+            createTextLlmResponse("all done"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(
+                FunctionTool.create(
+                    ResumabilityTestUtils.Tools.class,
+                    "pendingTool",
+                    /* requireConfirmation= */ true,
+                    /* isLongRunning= */ true))
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, agent)));
+    FunctionCall confirmation =
+        session.turn(go()).stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(onlyElement());
+
+    ImmutableList<Event> confirmed =
+        session.turn(
+            answer(
+                confirmation.id().orElseThrow(),
+                ImmutableMap.of("confirmed", true),
+                Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+    ImmutableList<Event> answered =
+        session.turn(answer("e1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // A confirmation request doesn't answer e1, so e1 waits for the user, whose answer arrives.
+    assertThat(
+            confirmed.stream().anyMatch(e -> e.author().equals("wf") && e.actions().endOfAgent()))
+        .isFalse();
+    assertThat(texts(answered)).contains("all done");
+  }
+
+  @Test
+  public void rerunThatAsksToConfirmItsCallAgain_keepsWaitingOnIt() {
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        callPart("a1", "pendingTool", "approve?"), callPart("e1", "echoTool", "hi"))
+                    .build()),
+            createTextLlmResponse("all done"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), confirmingLongRunningEchoFunctionTool())
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, agent)));
+    FunctionCall confirmation =
+        session.turn(go()).stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(onlyElement());
+
+    ImmutableList<Event> approved = session.turn(approval());
+
+    // The rerun still waits on e1's confirmation, which doesn't close e1, so the workflow waits.
+    assertThat(texts(approved)).doesNotContain("all done");
+    assertThat(approved.stream().anyMatch(e -> e.author().equals("wf") && e.actions().endOfAgent()))
+        .isFalse();
+    ImmutableList<Event> confirmed =
+        session.turn(
+            answer(
+                confirmation.id().orElseThrow(),
+                ImmutableMap.of("confirmed", true),
+                Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+    assertThat(texts(confirmed)).contains("all done");
+  }
+
+  @Test
+  public void confirmedLongRunningToolAnsweringOnTheRerun_letsTheWorkflowFinish() {
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        callPart("a1", "pendingTool", "approve?"), callPart("e1", "echoTool", "hi"))
+                    .build()),
+            createTextLlmResponse("all done"));
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("agent")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), confirmingLongRunningEchoFunctionTool())
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, agent)));
+    FunctionCall confirmation =
+        session.turn(go()).stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(onlyElement());
+    session.advance(approval());
+
+    ImmutableList<Event> confirmed =
+        session.turn(
+            answer(
+                confirmation.id().orElseThrow(),
+                ImmutableMap.of("confirmed", true),
+                Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+
+    // The confirmed run answered e1 itself, so the workflow finishes after the reply.
+    assertThat(texts(confirmed)).contains("all done");
+    assertThat(
+            confirmed.stream().anyMatch(e -> e.author().equals("wf") && e.actions().endOfAgent()))
+        .isTrue();
+  }
+
+  private static LlmResponse callsPending(String id) {
+    return createLlmResponse(
+        Content.builder().role("model").parts(callPart(id, "pendingTool", "ok?")).build());
+  }
+
+  private static Part callPart(String id, String name, String message) {
+    return Part.builder()
+        .functionCall(
+            FunctionCall.builder()
+                .id(id)
+                .name(name)
+                .args(ImmutableMap.of("message", message))
+                .build())
+        .build();
+  }
+
+  /** A long-running echo tool that asks the user to confirm each call first. */
+  private static FunctionTool confirmingLongRunningEchoFunctionTool() {
+    return FunctionTool.create(
+        ResumabilityTestUtils.Tools.class,
+        "echoTool",
+        /* requireConfirmation= */ true,
+        /* isLongRunning= */ true);
+  }
+
+  /** A long-running status tool that asks to confirm each call, then answers it as pending. */
+  private static FunctionTool confirmedStatusFunctionTool() {
+    return FunctionTool.create(
+        TaskDelegationTest.class,
+        "statusTool",
+        /* requireConfirmation= */ true,
+        /* isLongRunning= */ true);
+  }
+
+  public static ImmutableMap<String, Object> statusTool(String message) {
+    return ImmutableMap.of("status", "pending");
   }
 
   private static Content approval() {

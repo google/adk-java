@@ -17,6 +17,7 @@
 package com.google.adk.workflow;
 
 import static com.google.common.base.Strings.isNullOrEmpty;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.BaseAgent;
@@ -105,13 +106,27 @@ final class ResumeScan {
   }
 
   /**
+   * Returns the IDs in {@code ownCalls} that {@code event}'s function responses answer. A response
+   * that asks to confirm its call leaves the call open for the confirmed run.
+   */
+  static ImmutableSet<String> answersToOwnCalls(Event event, Set<String> ownCalls) {
+    return event.functionResponses().stream()
+        .flatMap(response -> response.id().stream())
+        .filter(ownCalls::contains)
+        .filter(id -> !event.actions().requestedToolConfirmations().containsKey(id))
+        .collect(toImmutableSet());
+  }
+
+  /**
    * Decides whether {@code node} runs again or replays its result from {@code recovered}. A node
    * with nothing recovered runs, and so does a workflow, which replays its own children. Otherwise
    * the first of these rules that applies decides:
    *
    * <ol>
    *   <li>A node with unanswered interrupts waits on them, unless it reruns on resume and has
-   *       answers: then it replays a handoff whose target alone still waits, and reruns otherwise.
+   *       answers: then it replays a handoff whose target alone still waits, and reruns otherwise,
+   *       without waiting on a call its own tool answered. An agent left with no open call that ran
+   *       since its last answer or reply goes on to the rules below instead.
    *   <li>A node that failed, in {@code recovered} or {@code failedThisTurn}, reruns.
    *   <li>A recorded output or route replays, and so does a recorded transfer, unless the node is
    *       single-turn or got a reply to one of its tasks after handing off inline.
@@ -171,11 +186,22 @@ final class ResumeScan {
             && Collections.disjoint(unresolved, recovered.directInterruptIds)) {
           return Interception.replay(/* output= */ null, /* route= */ null, branch, transfer);
         }
-        // Agents must wait on open calls; other nodes may proceed without them, as in Kotlin.
-        return Interception.run(
-            resolved, node instanceof BaseAgent ? unresolved : ImmutableSet.of());
+        // A call the node's own tool answered is not open, as in Python's workflow rerun.
+        ImmutableSet<String> open =
+            Sets.difference(unresolved, recovered.answeredByNodeIds).immutableCopy();
+        // An agent with no call open that ran since its answers goes on to the rules below.
+        if (!open.isEmpty() || !recovered.ranSinceAnswers || !(node instanceof BaseAgent)) {
+          // Agents wait on open calls; other nodes may proceed without them, as in Kotlin.
+          return node instanceof BaseAgent
+              ? Interception.run(
+                  resolved,
+                  open,
+                  Sets.intersection(open, recovered.directInterruptIds).immutableCopy())
+              : Interception.run(resolved);
+        }
+      } else {
+        return Interception.waitOn(branch, unresolved, transfer);
       }
-      return Interception.waitOn(branch, unresolved, transfer);
     }
     // A node that takes on a child's failure leaves no error event, so this turn records it.
     if (recovered.failed || failedThisTurn) {
@@ -371,10 +397,16 @@ final class ResumeScan {
     /** The interrupts that the node raised itself, not a descendant. */
     final Set<String> directInterruptIds = new HashSet<>();
 
+    /** The node's own calls that its events answered, as a long-running tool that returned. */
+    final Set<String> answeredByNodeIds = new HashSet<>();
+
     final Map<String, @Nullable Object> resolvedResponses = new LinkedHashMap<>();
 
     /** Whether the node's last direct event, since its last answer or reply, shows it finished. */
     boolean finishedAfterResume;
+
+    /** Whether the node emitted an event of its own since its last answer or reply, if any. */
+    boolean ranSinceAnswers = true;
 
     /** Returns the IDs of the interrupts the node raised that are not answered yet. */
     ImmutableSet<String> unresolved() {
@@ -385,6 +417,7 @@ final class ResumeScan {
     void recordAnswer(String interruptId, @Nullable Object answer) {
       output = null;
       finishedAfterResume = false;
+      ranSinceAnswers = false;
       resolvedResponses.put(interruptId, answer);
     }
   }
@@ -392,7 +425,8 @@ final class ResumeScan {
   /**
    * How a node that already ran resumes: whether it runs again with {@code resumeInputs}, keyed by
    * interrupt ID, or replays its result on {@code branch}, where null keeps its scheduled branch.
-   * When a node reruns, it keeps waiting on {@code interrupts} if it ends without a result.
+   * When a node reruns, it keeps waiting on {@code interrupts} if it ends without a result, except
+   * the ones in {@code directInterrupts}, its own calls, that the rerun answers itself.
    */
   record Interception(
       boolean shouldRun,
@@ -400,22 +434,30 @@ final class ResumeScan {
       @Nullable ImmutableList<Route> route,
       @Nullable String branch,
       ImmutableSet<String> interrupts,
+      ImmutableSet<String> directInterrupts,
       Map<String, @Nullable Object> resumeInputs,
       @Nullable String transferToAgent) {
 
     /** The node runs again and reads {@code resumeInputs}. */
     static Interception run(Map<String, @Nullable Object> resumeInputs) {
-      return run(resumeInputs, ImmutableSet.of());
+      return run(resumeInputs, ImmutableSet.of(), ImmutableSet.of());
     }
 
-    /** The node reruns, reads {@code resumeInputs}, and keeps waiting on {@code open}. */
-    static Interception run(Map<String, @Nullable Object> resumeInputs, ImmutableSet<String> open) {
+    /**
+     * The node reruns, reads {@code resumeInputs}, and keeps waiting on {@code open}, of which
+     * {@code directOpen} are its own calls.
+     */
+    static Interception run(
+        Map<String, @Nullable Object> resumeInputs,
+        ImmutableSet<String> open,
+        ImmutableSet<String> directOpen) {
       return new Interception(
           /* shouldRun= */ true,
           /* output= */ null,
           /* route= */ null,
           /* branch= */ null,
           open,
+          directOpen,
           resumeInputs,
           /* transferToAgent= */ null);
     }
@@ -431,6 +473,7 @@ final class ResumeScan {
           /* route= */ null,
           branch,
           interrupts,
+          ImmutableSet.of(),
           ImmutableMap.of(),
           transferToAgent);
     }
@@ -446,6 +489,7 @@ final class ResumeScan {
           output,
           route,
           branch,
+          ImmutableSet.of(),
           ImmutableSet.of(),
           ImmutableMap.of(),
           transferToAgent);
@@ -512,15 +556,24 @@ final class ResumeScan {
             .filter(scope -> !scope.isEmpty())
             .ifPresent(scope -> node.isolationScope = scope);
       }
+      if (isDirect && !node.ranSinceAnswers) {
+        // A rerun's results replace the route and transfer recorded before its answers.
+        node.route = null;
+        node.transferToAgent = null;
+      }
       // The finish check below reads the failure and the interrupts that these record.
       int at = key.lastIndexOf('@');
       recordOutcome(event, isDirect, ownerPath, at < 0 ? key : key.substring(0, at), node);
       boolean raisedAny = recordRaisedInterrupts(event, isDirect, node);
+      if (isDirect) {
+        node.answeredByNodeIds.addAll(answersToOwnCalls(event, node.directInterruptIds));
+      }
       if (isDirect && raisedAny && event.actions().transferToAgent().isEmpty()) {
         // A later interrupt means the run continued, so the earlier transfer is not its result.
         node.transferToAgent = null;
       }
       if (isDirect) {
+        node.ranSinceAnswers = true;
         node.finishedAfterResume =
             !raisedAny
                 && !node.failed
@@ -547,6 +600,7 @@ final class ResumeScan {
       for (RecoveredNode node : recovered.values()) {
         if (node.taskScopes.contains(scope)) {
           node.finishedAfterResume = false;
+          node.ranSinceAnswers = false;
           node.repliedTo = true;
         }
       }
@@ -718,6 +772,7 @@ final class ResumeScan {
       for (String id : raised) {
         // An interrupt raised again waits for a new answer, as in Python.
         node.resolvedResponses.remove(id);
+        node.answeredByNodeIds.remove(id);
         node.interruptIds.add(id);
         if (isDirect) {
           node.directInterruptIds.add(id);
