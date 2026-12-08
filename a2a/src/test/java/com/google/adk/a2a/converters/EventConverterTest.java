@@ -16,6 +16,7 @@
 
 package com.google.adk.a2a.converters;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.adk.agents.BaseAgent;
@@ -28,6 +29,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
+import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
@@ -419,6 +421,153 @@ public final class EventConverterTest {
     ImmutableList<io.a2a.spec.Part<?>> parts = EventConverter.answerParts(events);
 
     assertThat(((TextPart) Iterables.getOnlyElement(parts)).getText()).isEqualTo("hi");
+  }
+
+  @Test
+  public void messagePartsFromContext_afterStateEventOfThisInvocation_sendsHistoryBeforeIt() {
+    // A before-agent callback of this invocation that only updated state.
+    Event stateOnly = Event.builder().author("test_agent").invocationId("current").build();
+
+    ImmutableList<String> texts =
+        sentTexts(
+            event("user", Part.fromText("hello")),
+            event("test_agent", Part.fromText("hi")),
+            event("user", Part.fromText("how are you?")),
+            stateOnly);
+
+    assertThat(texts).containsExactly("how are you?");
+  }
+
+  @Test
+  public void messagePartsFromContext_afterStateEventOfEarlierInvocation_startsAfterIt() {
+    // A before-agent callback may have blocked that turn, so its input is not sent again.
+    Event stateOnly = Event.builder().author("test_agent").invocationId("earlier").build();
+
+    ImmutableList<String> texts =
+        sentTexts(
+            event("user", Part.fromText("blocked input")),
+            stateOnly,
+            event("user", Part.fromText("next question")));
+
+    assertThat(texts).containsExactly("next question");
+  }
+
+  @Test
+  public void messagePartsFromContext_afterContextIdOnlyEventOfThisInvocation_startsAfterIt() {
+    // An event that kept the context ID shows the remote agent has the turn before it.
+    Event contextIdOnly =
+        Event.builder()
+            .author("test_agent")
+            .invocationId("current")
+            .customMetadata(ImmutableList.of(metadata("a2a:context_id", "context-1")))
+            .build();
+
+    ImmutableList<String> texts =
+        sentTexts(
+            event("user", Part.fromText("hello")),
+            contextIdOnly,
+            event("user", Part.fromText("how are you?")));
+
+    assertThat(texts).containsExactly("how are you?");
+  }
+
+  @Test
+  public void messagePartsFromContext_afterResponseOnlyEventOfThisInvocation_startsAfterIt() {
+    // A remote response with no content and no context ID is still a response.
+    Event emptyResponse =
+        Event.builder()
+            .author("test_agent")
+            .invocationId("current")
+            .customMetadata(ImmutableList.of(metadata("a2a:response", "{}")))
+            .build();
+
+    ImmutableList<String> texts =
+        sentTexts(
+            event("user", Part.fromText("hello")),
+            emptyResponse,
+            event("user", Part.fromText("how are you?")));
+
+    assertThat(texts).containsExactly("how are you?");
+  }
+
+  @Test
+  public void isEmptyEventOfInvocation_withEmptyContentOfThisInvocation_returnsTrue() {
+    Event emptyContent =
+        Event.builder()
+            .author("test_agent")
+            .invocationId("current")
+            .content(Content.builder().build())
+            .build();
+
+    assertThat(EventConverter.isEmptyEventOfInvocation(emptyContent, "test_agent", "current"))
+        .isTrue();
+  }
+
+  @Test
+  public void isEmptyEventOfInvocation_withAnotherAuthor_returnsFalse() {
+    Event userEvent = Event.builder().author("user").invocationId("current").build();
+
+    assertThat(EventConverter.isEmptyEventOfInvocation(userEvent, "test_agent", "current"))
+        .isFalse();
+  }
+
+  @Test
+  public void isEmptyEventOfInvocation_withError_returnsFalse() {
+    Event error =
+        Event.builder()
+            .author("test_agent")
+            .invocationId("current")
+            .errorMessage("Failed to communicate with the remote agent")
+            .build();
+
+    assertThat(EventConverter.isEmptyEventOfInvocation(error, "test_agent", "current")).isFalse();
+  }
+
+  @Test
+  public void isEmptyEventOfInvocation_withErrorCodeOnly_returnsFalse() {
+    Event error =
+        Event.builder()
+            .author("test_agent")
+            .invocationId("current")
+            .errorCode(new FinishReason(FinishReason.Known.SAFETY))
+            .build();
+
+    assertThat(EventConverter.isEmptyEventOfInvocation(error, "test_agent", "current")).isFalse();
+  }
+
+  @Test
+  public void isEmptyEventOfInvocation_withoutAuthor_returnsFalse() {
+    Event noAuthor = Event.builder().invocationId("current").build();
+
+    assertThat(EventConverter.isEmptyEventOfInvocation(noAuthor, "test_agent", "current"))
+        .isFalse();
+  }
+
+  @Test
+  public void messagePartsFromContext_afterCallbackReply_startsAfterIt() {
+    // A reply written by a callback has content, so it still ends the history.
+    ImmutableList<String> texts =
+        sentTexts(
+            event("user", Part.fromText("blocked input")),
+            event("test_agent", Part.fromText("Request withheld.")).toBuilder()
+                .invocationId("current")
+                .build(),
+            event("user", Part.fromText("next question")));
+
+    assertThat(texts).containsExactly("next question");
+  }
+
+  private static ImmutableList<String> sentTexts(Event... events) {
+    InvocationContext ctx =
+        InvocationContext.builder()
+            .session(Session.builder("session1").events(ImmutableList.copyOf(events)).build())
+            .sessionService(new InMemorySessionService())
+            .agent(new TestAgent())
+            .invocationId("current")
+            .build();
+    return EventConverter.messagePartsFromContext(ctx).stream()
+        .map(part -> ((TextPart) part).getText())
+        .collect(toImmutableList());
   }
 
   private static final class TestAgent extends BaseAgent {

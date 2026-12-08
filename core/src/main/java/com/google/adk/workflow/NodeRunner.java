@@ -34,6 +34,7 @@ import com.google.adk.workflow.ResumeScan.Interception;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.genai.types.Content;
@@ -55,11 +56,14 @@ import io.reactivex.rxjava3.subjects.CompletableSubject;
 import io.reactivex.rxjava3.subjects.SingleSubject;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -107,6 +111,7 @@ public final class NodeRunner {
   private final @Nullable String overrideIsolationScope;
   private final Map<String, @Nullable Object> resumeInputs;
   private final ImmutableSet<String> openInterrupts;
+  private final ImmutableSet<String> directOpenInterrupts;
   private final boolean checkInput;
   private final @Nullable NodeExecutionState topLevelPeer;
   private final @Nullable ActivationScope enclosingScope;
@@ -136,6 +141,7 @@ public final class NodeRunner {
     this.overrideIsolationScope = builder.overrideIsolationScope;
     this.resumeInputs = builder.resumeInputs;
     this.openInterrupts = builder.openInterrupts;
+    this.directOpenInterrupts = builder.directOpenInterrupts;
     this.checkInput = builder.checkInput;
     this.topLevelPeer = builder.topLevelPeer;
     this.enclosingScope = builder.enclosingScope;
@@ -417,6 +423,7 @@ public final class NodeRunner {
                 : config.overrideIsolationScope().orElse(null))
         .resumeInputs(interception.resumeInputs())
         .openInterrupts(interception.interrupts())
+        .directOpenInterrupts(interception.directInterrupts())
         .checkInput(false)
         .enclosingScope(enclosingScope)
         .build()
@@ -791,7 +798,8 @@ public final class NodeRunner {
   Single<Context> run(@Nullable Object nodeInput) {
     return Single.defer(() -> {
       if (parent != null) {
-        return runAttempts(nodeInput, resumeInputs, openInterrupts, overrideIsolationScope);
+        return runAttempts(
+            nodeInput, resumeInputs, openInterrupts, directOpenInterrupts, overrideIsolationScope);
       }
       // A root scans its own progress and resumes like a dynamic child.
       String path = segment(node.name(), runId);
@@ -824,9 +832,16 @@ public final class NodeRunner {
             state.markRoutesEmitted();
           }
         }
-        return new Activation(context).flushPending().toSingleDefault(context);
+        return new Activation(context, ImmutableSet.of(), new HashSet<>())
+            .flushPending()
+            .toSingleDefault(context);
       }
-      return runAttempts(nodeInput, interception.resumeInputs(), interception.interrupts(), scope);
+      return runAttempts(
+          nodeInput,
+          interception.resumeInputs(),
+          interception.interrupts(),
+          interception.directInterrupts(),
+          scope);
     });
   }
 
@@ -834,10 +849,13 @@ public final class NodeRunner {
       @Nullable Object nodeInput,
       Map<String, @Nullable Object> resumeInputs,
       ImmutableSet<String> openInterrupts,
+      ImmutableSet<String> directOpenInterrupts,
       @Nullable String isolationScope) {
     RetryConfig policy = node.config().retryConfig().orElse(null);
     int maxAttempts = policy == null ? 1 : Math.max(1, policy.maxAttempts());
     AtomicReference<@Nullable NodeExecutionState> previousAttempt = new AtomicReference<>();
+    // Kept across attempts: a retry doesn't run a call again that an earlier attempt answered.
+    Set<String> answeredCallIds = ConcurrentHashMap.newKeySet();
     // A retry starts on another thread, so each attempt restores the caller's trace context.
     io.opentelemetry.context.Context traceContext = io.opentelemetry.context.Context.current();
     // concatMap loops instead of recursing, so many instant retries keep the stack flat.
@@ -845,30 +863,33 @@ public final class NodeRunner {
         .concatMapSingle(attempt ->
             backoff(policy, attempt)
                 .andThen(
-                    Single.defer(
-                            () -> {
-                              Context context =
-                                  newContext(resumeInputs, previousAttempt.get(), isolationScope);
-                              previousAttempt.set(context.requireNodeState());
-                              Activation activation = new Activation(context);
-                              Completable run = activation.run(nodeInput);
-                              // After the chain is built, whose doFinally closes the scope.
-                              if (!context.requireNodeState().scope().open()) {
-                                // The caller's end cancels every run it started, this one too, and
-                                // an error here could race that cancel and go undelivered.
-                                return Single.never();
-                              }
-                              return run.toSingleDefault(activation);
-                            })
+                    Single.defer(() -> {
+                          Context context =
+                              newContext(resumeInputs, previousAttempt.get(), isolationScope);
+                          previousAttempt.set(context.requireNodeState());
+                          Activation activation =
+                              new Activation(context, directOpenInterrupts, answeredCallIds);
+                          Completable run = activation.run(nodeInput);
+                          // After the chain is built, whose doFinally closes the scope.
+                          if (!context.requireNodeState().scope().open()) {
+                            // The caller's end cancels every run it started, this one too, and
+                            // an error here could race that cancel and go undelivered.
+                            return Single.never();
+                          }
+                          return run.toSingleDefault(activation);
+                        })
                         .compose(Tracing.withContext(traceContext))))
         .takeUntil(activation -> !activation.retries(policy))
         .lastOrError()
-        .map(activation -> keepOpenInterrupts(activation.context, openInterrupts));
+        .map(activation ->
+            keepOpenInterrupts(
+                activation.context,
+                Sets.difference(openInterrupts, answeredCallIds).immutableCopy()));
   }
 
   /**
-   * Keeps {@code context} waiting on {@code openInterrupts}, those this rerun started with, if it
-   * finishes without a failure, output, or route, since only an answer closes them.
+   * Keeps {@code context} waiting on {@code openInterrupts}, those this rerun started with and
+   * didn't answer itself, if it finishes without a failure, output, or route.
    */
   private static Context keepOpenInterrupts(Context context, ImmutableSet<String> openInterrupts) {
     NodeExecutionState state = context.requireNodeState();
@@ -961,10 +982,15 @@ public final class NodeRunner {
     private final NodeExecutionState nodeState;
     // Set when the node takes on a child's failure, which only the child's own policy retries.
     private boolean childFailed;
+    // The node's own open calls, and those that its own events answered, such as a confirmed tool.
+    private final ImmutableSet<String> ownOpenCalls;
+    private final Set<String> answeredCallIds;
 
-    Activation(Context context) {
+    Activation(Context context, ImmutableSet<String> ownOpenCalls, Set<String> answeredCallIds) {
       this.context = context;
       this.nodeState = context.requireNodeState();
+      this.ownOpenCalls = ownOpenCalls;
+      this.answeredCallIds = answeredCallIds;
     }
 
     Completable run(@Nullable Object nodeInput) {
@@ -1064,6 +1090,7 @@ public final class NodeRunner {
      * own output was dropped.
      */
     private boolean track(Event event) {
+      answeredCallIds.addAll(ResumeScan.answersToOwnCalls(event, ownOpenCalls));
       boolean outputKept = true;
       if (event.output().isPresent()) {
         outputKept = nodeState.tryProduceOutput(event.output().get());
@@ -1479,6 +1506,7 @@ public final class NodeRunner {
     private @Nullable String overrideIsolationScope;
     private Map<String, @Nullable Object> resumeInputs = ImmutableMap.of();
     private ImmutableSet<String> openInterrupts = ImmutableSet.of();
+    private ImmutableSet<String> directOpenInterrupts = ImmutableSet.of();
     private boolean checkInput = true;
     private @Nullable NodeExecutionState topLevelPeer;
     private @Nullable ActivationScope enclosingScope;
@@ -1599,6 +1627,13 @@ public final class NodeRunner {
     @CanIgnoreReturnValue
     Builder openInterrupts(ImmutableSet<String> openInterrupts) {
       this.openInterrupts = checkNotNull(openInterrupts);
+      return this;
+    }
+
+    /** Sets which of the open interrupts are the node's own calls, which its rerun may answer. */
+    @CanIgnoreReturnValue
+    Builder directOpenInterrupts(ImmutableSet<String> directOpenInterrupts) {
+      this.directOpenInterrupts = checkNotNull(directOpenInterrupts);
       return this;
     }
 

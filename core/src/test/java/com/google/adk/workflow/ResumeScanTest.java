@@ -33,6 +33,7 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.events.ToolConfirmation;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils;
@@ -75,6 +76,357 @@ public final class ResumeScanTest {
           .build();
 
   private static final Schema NULL_SCHEMA = Schema.builder().type(Type.Known.NULL).build();
+
+  @Test
+  public void intercept_unresolvedInterruptAndATaskReply_rerunsOnlyARerunNode() {
+    RecoveredNode recovered = new RecoveredNode();
+    recovered.interruptIds.add("a");
+    recovered.repliedTo = true;
+    recovered.repliedToNestedTask = true;
+    Node rerunNode = dispatcher("rerun", (ctx, input) -> Flowable.empty());
+
+    Interception rerun =
+        ResumeScan.intercept(
+            rerunNode,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+    Interception graph =
+        ResumeScan.intercept(
+            emitter("static", "out"),
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    assertThat(rerun.shouldRun()).isTrue();
+    assertThat(graph.shouldRun()).isFalse();
+    assertThat(graph.interrupts()).containsExactly("a");
+  }
+
+  @Test
+  public void
+      intercept_recordedHandoffAndATaskReply_replaysTheHandoffUnlessTheNodeWaitsOnItsCall() {
+    LlmAgent agent =
+        LlmAgent.builder().name("first").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
+    RecoveredNode targetWaits = new RecoveredNode();
+    targetWaits.transferToAgent = "child";
+    targetWaits.interruptIds.add("a");
+    targetWaits.repliedTo = true;
+    targetWaits.repliedToNestedTask = true;
+    RecoveredNode nodeWaits = new RecoveredNode();
+    nodeWaits.transferToAgent = "child";
+    nodeWaits.interruptIds.add("a");
+    nodeWaits.directInterruptIds.add("a");
+    nodeWaits.repliedTo = true;
+    nodeWaits.repliedToNestedTask = true;
+
+    Interception handoff =
+        ResumeScan.intercept(
+            agent,
+            targetWaits,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+    Interception waiting =
+        ResumeScan.intercept(
+            agent,
+            nodeWaits,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    assertThat(handoff.shouldRun()).isFalse();
+    assertThat(handoff.transferToAgent()).isEqualTo("child");
+    assertThat(handoff.interrupts()).isEmpty();
+    // The node still waits on its own call, so it reruns for the reply and keeps that call open.
+    assertThat(waiting.shouldRun()).isTrue();
+    assertThat(waiting.interrupts()).containsExactly("a");
+  }
+
+  @Test
+  public void intercept_taskNodeWithAScopeAndAReplyToItsTaskWhileItsCallIsOpen_reruns() {
+    LlmAgent task =
+        LlmAgent.builder().name("task").model(TestLlm.create("ok")).mode(AgentMode.TASK).build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/task@1")
+                .isolationScope("wf@1/task@1")
+                .content(callContent(LONG_RUNNING_CALL, "a1"))
+                .longRunningToolIds(ImmutableSet.of("a1"))
+                .build(),
+            nodeEvent("wf@1/task@1/worker@t1")
+                .isolationScope("t1")
+                .content(modelText("Which one?"))
+                .build(),
+            replyEvent("t1"));
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("task@1");
+
+    Interception interception =
+        ResumeScan.intercept(
+            task,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // The reply is in its task's scope, not the node's own, so the node reruns to pass it on.
+    assertThat(recovered.repliedToNestedTask).isTrue();
+    assertThat(interception.shouldRun()).isTrue();
+    assertThat(interception.interrupts()).containsExactly("a1");
+  }
+
+  @Test
+  public void scan_messageInANodesOwnScopeWhileItsCallIsOpen_isNoReplyToItsTask() {
+    LlmAgent task =
+        LlmAgent.builder().name("task").model(TestLlm.create("ok")).mode(AgentMode.TASK).build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/task@1")
+                .isolationScope("wf@1/task@1")
+                .content(callContent(LONG_RUNNING_CALL, "a1"))
+                .longRunningToolIds(ImmutableSet.of("a1"))
+                .build(),
+            nodeEvent("wf@1/task@1/helper@h1")
+                .isolationScope("wf@1/task@1")
+                .content(modelText("hint"))
+                .build(),
+            replyEvent("wf@1/task@1"));
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("task@1");
+
+    Interception interception =
+        ResumeScan.intercept(
+            task,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // The message is for the task itself, as its helper shares its scope, and it waits on a1.
+    assertThat(recovered.repliedToNestedTask).isFalse();
+    assertThat(interception.shouldRun()).isFalse();
+    assertThat(interception.interrupts()).containsExactly("a1");
+  }
+
+  @Test
+  public void intercept_agentRerunWithACallItsToolAnsweredInTurn_doesNotKeepIt() {
+    LlmAgent chat =
+        LlmAgent.builder().name("chat").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/chat@1", "e1"),
+            nodeEvent("wf@1/chat@1")
+                .content(answer("e1", ImmutableMap.of("status", "done"), LONG_RUNNING_CALL))
+                .build(),
+            interruptEvent("wf@1/chat@1", "a1"),
+            answerEvent("a1", ImmutableMap.of("v", 1)));
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+
+    Interception interception =
+        ResumeScan.intercept(
+            chat,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // The tool's own response answered the call, so only the user's answer was awaited.
+    assertThat(interception.shouldRun()).isTrue();
+    assertThat(interception.interrupts()).isEmpty();
+  }
+
+  @Test
+  public void intercept_agentRerunWaitingOnADescendantsCall_marksOnlyItsOwnCallsAsDirect() {
+    LlmAgent chat =
+        LlmAgent.builder().name("chat").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/chat@1", "c1"),
+            interruptEvent("wf@1/chat@1/helper@1", "d1"),
+            interruptEvent("wf@1/chat@1", "a1"),
+            answerEvent("a1", ImmutableMap.of("v", 1)));
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+
+    Interception interception =
+        ResumeScan.intercept(
+            chat,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // A rerun may answer only its own call; the descendant's stays open until it answers.
+    assertThat(interception.interrupts()).containsExactly("c1", "d1");
+    assertThat(interception.directInterrupts()).containsExactly("c1");
+  }
+
+  @Test
+  public void scan_rerunAfterAnAnswer_dropsTheTransferRecordedBeforeIt() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            nodeEvent("wf@1/chat@1")
+                .content(callContent(LONG_RUNNING_CALL, "a1"))
+                .longRunningToolIds(ImmutableSet.of("a1"))
+                .actions(EventActions.builder().transferToAgent("helper").build())
+                .build(),
+            answerEvent("a1", ImmutableMap.of("v", 1)),
+            nodeEvent("wf@1/chat@1").content(modelText("Done.")).build());
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+
+    // The rerun's own results replace the handoff it made before the answer.
+    assertThat(recovered.transferToAgent).isNull();
+    assertThat(recovered.ranSinceAnswers).isTrue();
+  }
+
+  @Test
+  public void intercept_agentRerunWithACallWaitingForConfirmation_keepsIt() {
+    LlmAgent chat =
+        LlmAgent.builder().name("chat").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/chat@1", "e1"),
+            nodeEvent("wf@1/chat@1")
+                .content(
+                    answer("e1", ImmutableMap.of("error", "needs confirmation"), LONG_RUNNING_CALL))
+                .actions(
+                    EventActions.builder()
+                        .requestedToolConfirmations(
+                            ImmutableMap.of("e1", ToolConfirmation.builder().build()))
+                        .build())
+                .build(),
+            interruptEvent("wf@1/chat@1", "a1"),
+            answerEvent("a1", ImmutableMap.of("v", 1)));
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+
+    Interception interception =
+        ResumeScan.intercept(
+            chat,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // The tool asked for a confirmation, so the call waits for the confirmed run's response.
+    assertThat(interception.shouldRun()).isTrue();
+    assertThat(interception.interrupts()).containsExactly("e1");
+  }
+
+  @Test
+  public void intercept_finishedAgentWithACallItsToolAnsweredInTurn_stillWaitsOnIt() {
+    LlmAgent chat =
+        LlmAgent.builder().name("chat").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/chat@1", "e1"),
+            nodeEvent("wf@1/chat@1")
+                .content(answer("e1", ImmutableMap.of("status", "done"), LONG_RUNNING_CALL))
+                .build(),
+            nodeEvent("wf@1/chat@1").content(modelText("done")).build());
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+
+    Interception interception =
+        ResumeScan.intercept(
+            chat,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // Only a rerun leaves out a call its tool answered; as in Python, a finished agent still waits.
+    assertThat(interception.shouldRun()).isFalse();
+    assertThat(interception.interrupts()).containsExactly("e1");
+  }
+
+  @Test
+  public void scan_ownResponseToADescendantsCall_isNoAnswerInTurn() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/chat@1/helper@1", "e1"),
+            nodeEvent("wf@1/chat@1")
+                .content(answer("e1", ImmutableMap.of("status", "done"), LONG_RUNNING_CALL))
+                .build());
+
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+
+    // The call is a descendant's, so the node's own response to it doesn't count as its tool's.
+    assertThat(recovered.interruptIds).containsExactly("e1");
+    assertThat(recovered.answeredByNodeIds).isEmpty();
+  }
+
+  @Test
+  public void scan_responseFromAnotherNodeWithTheSameId_leavesTheCallOpen() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/a@1", "e1"),
+            nodeEvent("wf@1/b@1")
+                .content(answer("e1", ImmutableMap.of("status", "done"), LONG_RUNNING_CALL))
+                .build());
+
+    ImmutableMap<String, RecoveredNode> recovered = ResumeScan.scan(events, "wf@1", "inv");
+
+    assertThat(recovered.get("a@1").answeredByNodeIds).isEmpty();
+  }
+
+  @Test
+  public void intercept_handoffBesideACallItsToolAnsweredInTurn_rerunsInsteadOfReplaying() {
+    LlmAgent first =
+        LlmAgent.builder().name("first").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/first@1", "e1"),
+            nodeEvent("wf@1/first@1")
+                .content(answer("e1", ImmutableMap.of("status", "done"), LONG_RUNNING_CALL))
+                .actions(EventActions.builder().transferToAgent("child").build())
+                .build(),
+            interruptEvent("wf@1/first@1/child@1", "a1"),
+            interruptEvent("wf@1/first@1/child@1", "a2"),
+            answerEvent("a1", ImmutableMap.of("v", 1)));
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("first@1");
+
+    Interception interception =
+        ResumeScan.intercept(
+            first,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false,
+            /* context= */ null);
+
+    // As in Python, Go and Kotlin, the handoff replays only once the node's own calls are answered.
+    assertThat(recovered.unresolved()).containsExactly("e1", "a2");
+    assertThat(interception.shouldRun()).isTrue();
+    assertThat(interception.transferToAgent()).isNull();
+  }
+
+  @Test
+  public void intercept_agentRerunWithACallRaisedAgainAfterItsToolAnswered_keepsIt() {
+    LlmAgent chat =
+        LlmAgent.builder().name("chat").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/chat@1", "e1"),
+            nodeEvent("wf@1/chat@1")
+                .content(answer("e1", ImmutableMap.of("status", "done"), LONG_RUNNING_CALL))
+                .build(),
+            interruptEvent("wf@1/chat@1", "e1"),
+            interruptEvent("wf@1/chat@1", "a1"),
+            answerEvent("a1", ImmutableMap.of("v", 1)));
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+
+    Interception interception =
+        ResumeScan.intercept(
+            chat,
+            recovered,
+            /* dynamic= */ false,
+            /* canceledMidRun= */ false,
+            /* failedThisTurn= */ false);
+
+    // A call raised again waits for a new answer, as in Python.
+    assertThat(interception.shouldRun()).isTrue();
+    assertThat(interception.interrupts()).containsExactly("e1");
+  }
 
   @Test
   public void scan_interruptRaisedBelowAChild_isAnsweredOnThatChild() {

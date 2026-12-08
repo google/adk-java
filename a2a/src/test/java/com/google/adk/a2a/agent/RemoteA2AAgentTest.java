@@ -36,6 +36,7 @@ import static org.mockito.Mockito.when;
 import com.google.adk.a2a.common.A2AMetadata;
 import com.google.adk.a2a.converters.EventConverter;
 import com.google.adk.a2a.converters.PartConverter;
+import com.google.adk.a2a.converters.RecordingLogs;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.Callbacks;
@@ -101,16 +102,22 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.ExternalResource;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.event.Level;
 
 @RunWith(JUnit4.class)
 public final class RemoteA2AAgentTest {
 
   private static final ImmutableMap<String, Object> AUTH_CONFIG =
       ImmutableMap.of("authScheme", "oauth2", "rawAuthCredential", "secret");
+  private static final String PEER_SECRET = "PEER-SECRET-8e4f";
+
+  @Rule public final ExternalResource logs = RecordingLogs.rule();
 
   private Client mockClient;
   private AgentCard agentCard;
@@ -1093,6 +1100,31 @@ public final class RemoteA2AAgentTest {
             ImmutableList.of(
                 metadata("a2a:task_id", "task-1"), metadata("a2a:context_id", "context-1")),
             functionResponse("fn", "call-1", ImmutableMap.of("result", "ok")));
+
+    assertThat(message.getTaskId()).isEqualTo("task-1");
+    assertThat(message.getContextId()).isEqualTo("context-1");
+    DataPart answer = (DataPart) Iterables.getOnlyElement(message.getParts());
+    assertThat(answer.getMetadata()).containsEntry("adk_type", "function_response");
+    assertThat(answer.getData()).containsEntry("id", "call-1");
+  }
+
+  @Test
+  public void runAsync_answeringRemoteCallAfterStateOnlyEvent_sendsAnswerInItsTask() {
+    // A before-agent callback that only wrote state left an event after the user's answer.
+    Message message =
+        sendAndCapture(
+            historyContext(
+                event("remote-agent", functionCall("fn", "call-1")).toBuilder()
+                    .customMetadata(
+                        ImmutableList.of(
+                            metadata("a2a:task_id", "task-1"),
+                            metadata("a2a:context_id", "context-1")))
+                    .build(),
+                event("user", functionResponse("fn", "call-1", ImmutableMap.of("result", "ok"))),
+                Event.builder()
+                    .author("remote-agent")
+                    .invocationId(invocationContext.invocationId())
+                    .build()));
 
     assertThat(message.getTaskId()).isEqualTo("task-1");
     assertThat(message.getContextId()).isEqualTo("context-1");
@@ -2253,6 +2285,120 @@ public final class RemoteA2AAgentTest {
   }
 
   @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_afterStateOnlyBeforeAgentCallback_sendsTheUserMessage() {
+    // A before-agent callback that only writes state lets the agent run, but leaves an event of
+    // this agent with no content in the session.
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .beforeAgentCallback(
+                ImmutableList.<Callbacks.BeforeAgentCallback>of(
+                    (CallbackContext callbackContext) -> {
+                      callbackContext.state().put("seen", true);
+                      return Maybe.empty();
+                    }))
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+    mockStreamResponse(consumer -> consumer.accept(createFinalEvent("hi"), agentCard));
+
+    var unused =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("hello")))
+            .toList()
+            .blockingGet();
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient)
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    assertThat(((TextPart) messageCaptor.getValue().getParts().get(0)).getText())
+        .isEqualTo("hello");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_afterTurnBlockedByStateOnlyCallback_doesNotSendBlockedInput() {
+    // The guard blocks "blocked input" without replying: it writes state and ends the invocation.
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .beforeAgentCallback(
+                ImmutableList.<Callbacks.BeforeAgentCallback>of(
+                    (CallbackContext callbackContext) -> {
+                      boolean blocked =
+                          callbackContext.userContent().flatMap(Content::parts).stream()
+                              .flatMap(List::stream)
+                              .anyMatch(part -> part.text().orElse("").equals("blocked input"));
+                      if (blocked) {
+                        callbackContext.state().put("blocked", true);
+                        callbackContext.invocationContext().setEndInvocation(true);
+                      }
+                      return Maybe.empty();
+                    }))
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+    mockStreamResponse(consumer -> consumer.accept(createFinalEvent("ok"), agentCard));
+
+    for (String text : ImmutableList.of("first question", "blocked input", "next question")) {
+      var unused =
+          runner
+              .runAsync("user", session.id(), Content.fromParts(Part.fromText(text)))
+              .toList()
+              .blockingGet();
+    }
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient, times(2))
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    Message last = messageCaptor.getAllValues().get(1);
+    assertThat(
+            last.getParts().stream()
+                .map(part -> ((TextPart) part).getText())
+                .collect(ImmutableList.toImmutableList()))
+        .containsExactly("next question");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // cast for Mockito
+  public void runAsync_afterFailedTurnWithStateOnlyCallback_resendsFailedInput() {
+    // The callback writes state on every turn; the first turn's request fails.
+    RemoteA2AAgent agent =
+        getAgentBuilder()
+            .beforeAgentCallback(
+                ImmutableList.<Callbacks.BeforeAgentCallback>of(
+                    (CallbackContext callbackContext) -> {
+                      callbackContext.state().put("seen", true);
+                      return Maybe.empty();
+                    }))
+            .build();
+    InMemoryRunner runner = new InMemoryRunner(agent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+    mockStreamError(new RuntimeException("network down"));
+    var unused =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("first question")))
+            .toList()
+            .blockingGet();
+    mockStreamResponse(consumer -> consumer.accept(createFinalEvent("ok"), agentCard));
+
+    unused =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("second question")))
+            .toList()
+            .blockingGet();
+
+    ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+    verify(mockClient, times(2))
+        .sendMessage(messageCaptor.capture(), any(List.class), any(Consumer.class), any());
+    assertThat(
+            messageCaptor.getAllValues().get(1).getParts().stream()
+                .map(part -> ((TextPart) part).getText())
+                .collect(ImmutableList.toImmutableList()))
+        .containsExactly("first question", "second question")
+        .inOrder();
+  }
+
+  @Test
   public void runAsync_handlesClientError() {
     RemoteA2AAgent agent = createAgent();
     mockStreamError(new RuntimeException("Connection failed: secret"));
@@ -2687,6 +2833,101 @@ public final class RemoteA2AAgentTest {
         TaskState.WORKING,
         true,
         false);
+  }
+
+  @Test
+  public void runAsync_requestThatFailsToSerialize_logsOnlyTheExceptionType() {
+    Message message =
+        sendAnswer(
+            functionCall("fn", "call-1"),
+            ImmutableList.of(),
+            functionResponse("fn", "call-1", ImmutableMap.of("result", new ThrowingGetter())));
+
+    assertThat(message.getParts()).hasSize(1);
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN, "Failed to serialize request (JsonMappingException)", null));
+  }
+
+  @Test
+  public void runAsync_responseThatFailsToSerialize_logsOnlyTheExceptionType() {
+    mockStreamResponse(
+        consumer -> consumer.accept(new TaskEvent(taskWithUnserializableMetadata()), agentCard));
+
+    List<Event> events = createAgent().runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(events).hasSize(1);
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN, "Failed to serialize response metadata (JsonMappingException)", null));
+  }
+
+  @Test
+  public void runAsync_aggregatedResponseThatFailsToSerialize_logsOnlyTheExceptionType() {
+    // A completing last chunk marked partial converts to no event, so the buffered text becomes a
+    // merged event that records that chunk as its response.
+    Artifact lastChunk =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(ImmutableList.of(new TextPart("is")))
+            .metadata(ImmutableMap.of("note", new ThrowingGetter()))
+            .build();
+    Task completedTask =
+        new Task.Builder()
+            .id("task-1")
+            .contextId("context-1")
+            .status(new TaskStatus(TaskState.COMPLETED))
+            .build();
+    TaskArtifactUpdateEvent lastChunkUpdate =
+        new TaskArtifactUpdateEvent.Builder()
+            .append(true)
+            .lastChunk(true)
+            .contextId("context-1")
+            .artifact(lastChunk)
+            .taskId("task-1")
+            .metadata(ImmutableMap.of("adk_partial", true))
+            .build();
+    mockStreamResponse(consumer -> {
+      consumer.accept(createPartialEvent("Par", true, false), agentCard);
+      consumer.accept(new TaskUpdateEvent(completedTask, lastChunkUpdate), agentCard);
+    });
+
+    List<Event> events = createAgent().runAsync(invocationContext).toList().blockingGet();
+
+    // The partial chunk, then the merged event.
+    assertThat(events).hasSize(2);
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN,
+                "Failed to serialize response metadata for aggregated event (JsonMappingException)",
+                null));
+  }
+
+  /** A completed task whose artifact metadata holds a value Jackson cannot serialize. */
+  private static Task taskWithUnserializableMetadata() {
+    Artifact artifact =
+        new Artifact.Builder()
+            .artifactId("artifact-1")
+            .parts(ImmutableList.of(new TextPart("Paris")))
+            .metadata(ImmutableMap.of("note", new ThrowingGetter()))
+            .build();
+    return new Task.Builder()
+        .id("task-1")
+        .contextId("context-1")
+        .status(new TaskStatus(TaskState.COMPLETED))
+        .artifacts(ImmutableList.of(artifact))
+        .build();
+  }
+
+  /** A value Jackson cannot serialize: its getter throws with {@link #PEER_SECRET}. */
+  private static final class ThrowingGetter {
+    @SuppressWarnings("DoNotCallSuggester") // Jackson calls it; throwing is the point.
+    public String getValue() {
+      throw new IllegalStateException("cannot read " + PEER_SECRET);
+    }
   }
 
   private ClientEvent createFinalEvent(String text) {

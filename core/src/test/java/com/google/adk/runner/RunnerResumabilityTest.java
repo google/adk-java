@@ -256,6 +256,42 @@ public final class RunnerResumabilityTest {
         .inOrder();
   }
 
+  // A confirmed long-running call that returns nothing lets SequentialAgent(A, B) go on to B.
+  @Test
+  public void runAsync_withConfirmedPendingCall_inSequentialAgent_runsTheNextSubAgent() {
+    LlmAgent agentA =
+        createTestAgentBuilder(
+                createTestLlm(
+                    createFunctionCallLlmResponse(
+                        "lro_call_id", "pendingTool", ImmutableMap.of("message", "hello")),
+                    createTextLlmResponse("agent A waits")))
+            .name("a_agent")
+            .tools(
+                FunctionTool.create(
+                    Tools.class,
+                    "pendingTool",
+                    /* requireConfirmation= */ true,
+                    /* isLongRunning= */ true))
+            .build();
+    LlmAgent agentB =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("agent B done")))
+            .name("b_agent")
+            .build();
+    SequentialAgent workflowAgent =
+        SequentialAgent.builder()
+            .name("workflow_agent")
+            .subAgents(ImmutableList.of(agentA, agentB))
+            .build();
+    Runner runner = resumableRunner(workflowAgent);
+    Session session = newSession(runner);
+    FunctionCall confirmation = runTurnAskingConfirmation(runner, session, "from user");
+
+    ImmutableList<Event> afterConfirmation = approveConfirmation(runner, session, confirmation);
+
+    // For the sequence, the response asking for confirmation answers the call, so B runs now.
+    assertThat(simplifyEvents(afterConfirmation)).contains("b_agent: agent B done");
+  }
+
   // A LoopAgent(w1, w2) paused on w1 resumes w1, then advances the loop to w2 and closes it.
   @Test
   public void runAsync_withLongRunningCall_inLoopAgent_runsRemainingSubAgentsAfterResume() {

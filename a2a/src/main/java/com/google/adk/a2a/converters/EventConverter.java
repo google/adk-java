@@ -32,9 +32,12 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import io.a2a.spec.Part;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.jspecify.annotations.Nullable;
 
 /** Converter for ADK Events to A2A Messages. */
@@ -186,9 +189,11 @@ public final class EventConverter {
    * Returns the parts from the context events that should be sent to the agent.
    *
    * <p>All session events from the previous remote agent response (or the beginning of the session
-   * in case of the first agent invocation) are included into the A2A message. A failed request is
-   * not a response. Events from other agents are presented as user messages and rephased as if a
-   * user was telling what happened in the session up to the point. Credential parts are left out.
+   * in case of the first agent invocation) are included into the A2A message, skipping this agent's
+   * empty events of the current invocation (see {@link #isEmptyEventOfInvocation}). A failed
+   * request is not a response. Events from other agents are presented as user messages and
+   * rephrased as if a user was telling what happened in the session up to the point. Credential
+   * parts are left out.
    *
    * @param context The invocation context to get the parts from.
    * @return A list of A2A Parts.
@@ -199,11 +204,25 @@ public final class EventConverter {
       return ImmutableList.of();
     }
     ImmutableSet<String> credentialCallIds = credentialCallIds(events);
+    String agentName = context.agent().name();
     int lastResponseIndex = -1;
+    // Invocations in which a later event of this agent was seen while scanning back.
+    Set<String> invocationsWithLaterEvent = new HashSet<>();
     for (int i = events.size() - 1; i >= 0; i--) {
       Event event = events.get(i);
-      // A failed request's turn may not have reached the remote agent, so it is sent again.
-      if (event.author().equals(context.agent().name()) && !isFailedRequest(event)) {
+      if (!Objects.equals(event.author(), agentName)) {
+        continue;
+      }
+      // A failed request's turn may not have reached the remote agent, so it is sent again. An
+      // empty event of this invocation, or of an earlier one in which this agent went on, as when
+      // its request failed, was not a reply either.
+      boolean notAReply =
+          isFailedRequest(event)
+              || isEmptyEventOfInvocation(event, agentName, context.invocationId())
+              || (isEmptyEventOfInvocation(event, agentName, event.invocationId())
+                  && invocationsWithLaterEvent.contains(event.invocationId()));
+      invocationsWithLaterEvent.add(event.invocationId());
+      if (!notAReply) {
         lastResponseIndex = i;
         break;
       }
@@ -225,6 +244,25 @@ public final class EventConverter {
       contentToParts(content, partial).forEach(partsBuilder::add);
     }
     return partsBuilder.build();
+  }
+
+  /**
+   * Returns whether {@code event} is an event of {@code agentName} in invocation {@code
+   * invocationId} with no content, no error, no recorded response and no context ID, such as one a
+   * before-agent callback wrote only to update state. Such an event from an earlier invocation
+   * still ends the history, since a callback may have blocked that turn. Within one invocation, as
+   * when a {@code LoopAgent} runs the agent again, it does not.
+   */
+  @Experimental
+  public static boolean isEmptyEventOfInvocation(
+      Event event, String agentName, String invocationId) {
+    return Objects.equals(event.author(), agentName)
+        && Objects.equals(event.invocationId(), invocationId)
+        && event.content().flatMap(Content::parts).map(List::isEmpty).orElse(true)
+        && event.errorMessage().isEmpty()
+        && event.errorCode().isEmpty()
+        && findMetadata(event, A2AMetadata.Key.RESPONSE.getValue()).isEmpty()
+        && contextId(event).isEmpty();
   }
 
   /** Returns whether the event records a failed request: an error with no response or context. */

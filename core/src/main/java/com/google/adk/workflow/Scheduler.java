@@ -294,6 +294,7 @@ final class Scheduler {
                 .overrideBranch(trigger.branch())
                 .resumeInputs(interception.resumeInputs())
                 .openInterrupts(interception.interrupts())
+                .directOpenInterrupts(interception.directInterrupts())
                 .build()
                 .run(trigger.input())
                 .compose(Tracing.withContext(traceContext));
