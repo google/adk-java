@@ -270,10 +270,13 @@ public class RemoteA2AAgent extends BaseAgent {
   private @Nullable Message prepareMessage(
       InvocationContext invocationContext, ImmutableList<Event> events) {
     // An answer that was all credentials answers no call, so history is sent instead.
-    Event callEvent = EventConverter.findUserFunctionCall(events);
+    ImmutableList<Event> answered =
+        withoutTrailingEmptyEvents(events, invocationContext.invocationId());
+    Event callEvent = answered.isEmpty() ? null : EventConverter.findUserFunctionCall(answered);
     if (callEvent != null) {
       // As in ADK Python, a call that came without ids sends none.
-      return newA2AMessage(invocationContext, Message.Role.USER, EventConverter.answerParts(events))
+      return newA2AMessage(
+              invocationContext, Message.Role.USER, EventConverter.answerParts(answered))
           .taskId(emptyToNull(EventConverter.taskId(callEvent)))
           .contextId(emptyToNull(EventConverter.contextId(callEvent)))
           .build();
@@ -360,6 +363,17 @@ public class RemoteA2AAgent extends BaseAgent {
         .filter(m -> m.key().orElse("").equals(key.getValue()))
         .findFirst()
         .flatMap(CustomMetadata::stringValue);
+  }
+
+  /** Returns {@code events} without this agent's empty events of this invocation at the end. */
+  private ImmutableList<Event> withoutTrailingEmptyEvents(
+      ImmutableList<Event> events, String invocationId) {
+    int end = events.size();
+    while (end > 0
+        && EventConverter.isEmptyEventOfInvocation(events.get(end - 1), name(), invocationId)) {
+      end--;
+    }
+    return events.subList(0, end);
   }
 
   @Override
