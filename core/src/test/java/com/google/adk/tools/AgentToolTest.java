@@ -51,10 +51,14 @@ import com.google.adk.testing.TestLlm;
 import com.google.adk.utils.ComponentRegistry;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.types.CodeExecutionResult;
 import com.google.genai.types.Content;
+import com.google.genai.types.ExecutableCode;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
+import com.google.genai.types.Language;
+import com.google.genai.types.Outcome;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Flowable;
@@ -1284,6 +1288,228 @@ public final class AgentToolTest {
         agentTool.runAsync(ImmutableMap.of("request", "test"), toolContext).blockingGet();
 
     assertThat(result).containsExactly("result", "Non-thought text 1. Non-thought text 2.");
+  }
+
+  @Test
+  public void call_codeExecutionResult_returnsItsOutput() throws Exception {
+    Event answer =
+        Event.builder()
+            .id("answer")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .codeExecutionResult(
+                            CodeExecutionResult.builder()
+                                .outcome(Outcome.Known.OUTCOME_OK)
+                                .output("42\n")
+                                .build())
+                        .build()))
+            .build();
+    BaseAgent testAgent = createSubAgent("agent_name", answer);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "42");
+  }
+
+  @Test
+  public void call_executableCodeWithError_returnsTheCode() throws Exception {
+    Event answer =
+        Event.builder()
+            .id("answer")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .executableCode(
+                            ExecutableCode.builder()
+                                .language(Language.Known.PYTHON)
+                                .code("print(6 * 7)")
+                                .build())
+                        .build()))
+            .errorMessage("Model stopped")
+            .build();
+    BaseAgent testAgent = createSubAgent("agent_name", answer);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "print(6 * 7)");
+  }
+
+  @Test
+  public void call_textCodeAndOutput_setsCodeOnItsOwnLines() throws Exception {
+    Event answer =
+        Event.builder()
+            .id("answer")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.fromText("Computing:"),
+                    Part.builder()
+                        .executableCode(
+                            ExecutableCode.builder()
+                                .language(Language.Known.PYTHON)
+                                .code("print(6 * 7)")
+                                .build())
+                        .build(),
+                    Part.builder()
+                        .codeExecutionResult(
+                            CodeExecutionResult.builder()
+                                .outcome(Outcome.Known.OUTCOME_OK)
+                                .output("42\n")
+                                .build())
+                        .build(),
+                    Part.fromText("The answer is "),
+                    Part.fromText("42.")))
+            .build();
+    BaseAgent testAgent = createSubAgent("agent_name", answer);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "Computing:\nprint(6 * 7)\n42\nThe answer is 42.");
+  }
+
+  @Test
+  public void call_codeOutputWithSpaces_keepsAllButTrailingNewlines() throws Exception {
+    Event answer =
+        Event.builder()
+            .id("answer")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .codeExecutionResult(
+                            CodeExecutionResult.builder()
+                                .outcome(Outcome.Known.OUTCOME_OK)
+                                .output("\n 42 \n\n")
+                                .build())
+                        .build()))
+            .build();
+    BaseAgent testAgent = createSubAgent("agent_name", answer);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "\n 42 ");
+  }
+
+  @Test
+  public void call_emptyCodePart_addsNoNewline() throws Exception {
+    Event answer =
+        Event.builder()
+            .id("answer")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.fromText("A"),
+                    Part.builder().executableCode(ExecutableCode.builder().build()).build(),
+                    Part.fromText("B")))
+            .build();
+    BaseAgent testAgent = createSubAgent("agent_name", answer);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "AB");
+  }
+
+  @Test
+  public void call_thoughtCodeParts_areLeftOut() throws Exception {
+    Event answer =
+        Event.builder()
+            .id("answer")
+            .invocationId("invocationId")
+            .author("agent_name")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .executableCode(
+                            ExecutableCode.builder()
+                                .language(Language.Known.PYTHON)
+                                .code("print(6 * 7)")
+                                .build())
+                        .thought(true)
+                        .build(),
+                    Part.builder()
+                        .codeExecutionResult(
+                            CodeExecutionResult.builder()
+                                .outcome(Outcome.Known.OUTCOME_OK)
+                                .output("42\n")
+                                .build())
+                        .thought(true)
+                        .build(),
+                    Part.fromText("The answer is 42.")))
+            .build();
+    BaseAgent testAgent = createSubAgent("agent_name", answer);
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("result", "The answer is 42.");
+  }
+
+  @Test
+  public void call_withOutputSchema_codePartsAreLeftOutOfValidation() throws Exception {
+    Schema outputSchema =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(ImmutableMap.of("answer", Schema.builder().type("INTEGER").build()))
+            .required(ImmutableList.of("answer"))
+            .build();
+    LlmAgent testAgent =
+        createTestAgentBuilder(
+                createTestLlm(
+                    LlmResponse.builder()
+                        .content(
+                            Content.fromParts(
+                                Part.builder()
+                                    .executableCode(
+                                        ExecutableCode.builder()
+                                            .language(Language.Known.PYTHON)
+                                            .code("print(6 * 7)")
+                                            .build())
+                                    .build(),
+                                Part.builder()
+                                    .codeExecutionResult(
+                                        CodeExecutionResult.builder()
+                                            .outcome(Outcome.Known.OUTCOME_OK)
+                                            .output("42\n")
+                                            .build())
+                                    .build(),
+                                Part.fromText("{\"answer\": 42}")))
+                        .build()))
+            .name("agent_name")
+            .description("agent description")
+            .outputSchema(outputSchema)
+            .build();
+    AgentTool agentTool = AgentTool.create(testAgent);
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        agentTool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("answer", 42);
   }
 
   @Test
