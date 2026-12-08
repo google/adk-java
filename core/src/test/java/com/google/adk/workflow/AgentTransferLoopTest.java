@@ -17,6 +17,7 @@
 package com.google.adk.workflow;
 
 import static com.google.adk.testing.ResumabilityTestUtils.assertEndOfAgent;
+import static com.google.adk.testing.ResumabilityTestUtils.assertNoEndOfAgent;
 import static com.google.adk.testing.ResumabilityTestUtils.pendingFunctionTool;
 import static com.google.adk.testing.TestUtils.createFunctionCallLlmResponse;
 import static com.google.adk.testing.TestUtils.createLlmResponse;
@@ -25,6 +26,10 @@ import static com.google.adk.testing.WorkflowTestNodes.dispatcher;
 import static com.google.adk.testing.WorkflowTestNodes.workflow;
 import static com.google.adk.workflow.WorkflowResumeTesting.START;
 import static com.google.adk.workflow.WorkflowResumeTesting.answer;
+import static com.google.adk.workflow.WorkflowResumeTesting.approveAndDelegate;
+import static com.google.adk.workflow.WorkflowResumeTesting.approvingCoordinator;
+import static com.google.adk.workflow.WorkflowResumeTesting.asksThenFinishes;
+import static com.google.adk.workflow.WorkflowResumeTesting.calls;
 import static com.google.adk.workflow.WorkflowResumeTesting.captureInput;
 import static com.google.adk.workflow.WorkflowResumeTesting.go;
 import static com.google.adk.workflow.WorkflowResumeTesting.interrupt;
@@ -32,7 +37,9 @@ import static com.google.adk.workflow.WorkflowResumeTesting.longRunningAsk;
 import static com.google.adk.workflow.WorkflowResumeTesting.outputEventAt;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
+import static com.google.adk.workflow.WorkflowResumeTesting.pendingCall;
 import static com.google.adk.workflow.WorkflowResumeTesting.replyInput;
+import static com.google.adk.workflow.WorkflowResumeTesting.task;
 import static com.google.adk.workflow.WorkflowResumeTesting.userText;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
@@ -2376,6 +2383,75 @@ public final class AgentTransferLoopTest {
   /** Returns the failure of a turn of a workflow that runs {@code node} after its start. */
   private static Throwable handoffError(Node node) {
     return new WorkflowSession(workflow(new Edge(START, node))).failingTurn(go()).error();
+  }
+
+  @Test
+  public void coordinatorReachedByAHandoff_passesAReplyToItsTaskWhileItsCallIsOpen() {
+    TestLlm workerModel = asksThenFinishes();
+    LlmAgent child = approvingCoordinator("child", approveAndDelegate("ask_1"), workerModel);
+    LlmAgent first =
+        LlmAgent.builder()
+            .name("first")
+            .model(TestLlm.create(transferTo("child")))
+            .subAgents(child)
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, first)));
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userText("the second one"));
+    int workerRequestsAfterReply = workerModel.getRequests().size();
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // The reply reaches the task while the workflow keeps waiting on the approval.
+    assertThat(workerRequestsAfterReply).isEqualTo(2);
+    assertThat(workerModel.getRequests().get(1).contents()).contains(userText("the second one"));
+    assertNoEndOfAgent(reply, "wf");
+    assertThat(answer.stream().map(Event::stringifyContent)).contains("all done");
+  }
+
+  @Test
+  public void handoffBesideADelegationAndAnOpenCall_waitsForTheCallAfterATaskReply() {
+    TestLlm workerModel = asksThenFinishes();
+    TestLlm childModel = says("from child");
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(
+                TestLlm.create(
+                    calls(
+                        pendingCall("ask_1"),
+                        FunctionCall.builder()
+                            .id("t1")
+                            .name("worker")
+                            .args(ImmutableMap.of("request", "do it"))
+                            .build(),
+                        FunctionCall.builder()
+                            .id("to_child")
+                            .name("transfer_to_agent")
+                            .args(ImmutableMap.of("agent_name", "child"))
+                            .build())))
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .subAgents(task("worker", workerModel), chat("child", childModel))
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, coordinator)));
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userText("the second one"));
+    int workerRequestsAfterReply = workerModel.getRequests().size();
+    int childRequestsAfterReply = childModel.getRequests().size();
+    var unused = session.turn(approval());
+
+    // The reply finishes the task, and the handoff waits for the approval, then runs once.
+    assertThat(workerRequestsAfterReply).isEqualTo(2);
+    assertNoEndOfAgent(reply, "wf");
+    assertThat(childRequestsAfterReply).isEqualTo(0);
+    // The coordinator's own checkpoint at its handoff carries the workflow as its author.
+    assertThat(
+            reply.stream()
+                .filter(event -> event.actions().endOfAgent() && !pathOf(event).contains("/")))
+        .isEmpty();
+    assertThat(childModel.getRequests()).hasSize(1);
   }
 
   private static LlmAgent chat(String name, TestLlm model, BaseAgent... subAgents) {

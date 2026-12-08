@@ -665,7 +665,24 @@ public class InvocationContext {
     Set<String> scope = new HashSet<>();
     collectAgentNames(agent, scope);
     return hasUnansweredLongRunningCall(
-        events(/* currentInvocation= */ true, /* currentBranch= */ false), scope);
+        events(/* currentInvocation= */ true, /* currentBranch= */ false),
+        scope,
+        /* confirmationAnswers= */ true);
+  }
+
+  /**
+   * Returns whether a long-running call that {@code agent} made on this branch in this invocation
+   * is unanswered, so a run on another branch does not count. A response that asks to confirm the
+   * call is no answer to it.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public boolean hasUnansweredLongRunningCallBy(BaseAgent agent) {
+    return hasUnansweredLongRunningCall(
+        events(/* currentInvocation= */ true, /* currentBranch= */ true),
+        ImmutableSet.of(agent.name()),
+        /* confirmationAnswers= */ false);
   }
 
   private static void collectAgentNames(BaseAgent agent, Set<String> names) {
@@ -680,10 +697,11 @@ public class InvocationContext {
   /**
    * Whether {@code events} hold a long-running call with no response. {@code scope} restricts which
    * authors' calls count; responses always count whoever authored them, since a resumed answer is
-   * authored by the user.
+   * authored by the user. {@code confirmationAnswers} says whether a response asking to confirm the
+   * call counts as its answer.
    */
   private static boolean hasUnansweredLongRunningCall(
-      ImmutableList<Event> events, Set<String> scope) {
+      ImmutableList<Event> events, Set<String> scope, boolean confirmationAnswers) {
     if (events.isEmpty()) {
       return false;
     }
@@ -707,7 +725,12 @@ public class InvocationContext {
     Set<String> answered = new HashSet<>();
     for (Event event : events) {
       for (FunctionResponse response : event.functionResponses()) {
-        response.id().ifPresent(answered::add);
+        response
+            .id()
+            .filter(id ->
+                confirmationAnswers
+                    || !event.actions().requestedToolConfirmations().containsKey(id))
+            .ifPresent(answered::add);
       }
     }
     return !answered.containsAll(awaited);

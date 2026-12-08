@@ -19,6 +19,7 @@ package com.google.adk.flows.llmflows;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
@@ -97,16 +98,22 @@ final class StepResume {
     }
     // Only branches that agent tools open are resumed here.
     boolean hasAgentTools = context.agent().subAgents().stream().anyMatch(LlmAgent::runsAsTool);
-    if (!context.isResumable() && !hasAgentTools) {
-      return CONTINUE;
-    }
     ImmutableList<Event> events =
-        context.events(/* currentInvocation= */ true, /* currentBranch= */ true);
+        hasAgentTools || context.isResumable()
+            ? context.events(/* currentInvocation= */ true, /* currentBranch= */ true)
+            : ImmutableList.of();
+    // An answer on an agent tool's branch resumes that tool first, whatever else is still open.
     if (hasAgentTools) {
       Optional<Event> subBranchCall = callThatOpenedBranchOfLatestAnswer(context, events);
       if (subBranchCall.isPresent()) {
         return new Decision(Action.REPLAY_CALLS, subBranchCall.get());
       }
+    }
+    // A delegating mode agent's own open call holds its step, even without resumability.
+    if (context.agentMode(context.agent()).isPresent()
+        && tools.values().stream().anyMatch(LlmAgent::delegatesTask)
+        && context.hasUnansweredLongRunningCallBy(context.agent())) {
+      return PAUSE;
     }
     if (!context.isResumable() || events.isEmpty()) {
       return CONTINUE;
@@ -161,10 +168,15 @@ final class StepResume {
       }
       for (int i = last - 1; i >= 0; i--) {
         Event callEvent = events.get(i);
+        // A task's branch resumes through its delegation, not by replaying the agent's calls.
         boolean opensBranch =
             agentName.equals(callEvent.author())
                 && callEvent.functionCalls().stream()
-                    .anyMatch(call -> call.id().filter(runIds::contains).isPresent());
+                    .anyMatch(call ->
+                        call.id().filter(runIds::contains).isPresent()
+                            && call.name()
+                                .filter(name -> isSingleTurnTool(context, name))
+                                .isPresent());
         if (opensBranch) {
           // A long-running call still waits for its own answer, so it does not run again here.
           return Optional.ofNullable(
@@ -176,6 +188,15 @@ final class StepResume {
       }
     }
     return Optional.empty();
+  }
+
+  /** Returns whether {@code name} is one of the agent's single-turn agent tools. */
+  private static boolean isSingleTurnTool(InvocationContext context, String name) {
+    return context.agent().subAgents().stream()
+        .anyMatch(subAgent ->
+            subAgent.name().equals(name)
+                && subAgent instanceof LlmAgent llmAgent
+                && llmAgent.hasMode(AgentMode.SINGLE_TURN));
   }
 
   /** The multi-event core: pause on an unanswered call, else replay an unexecuted one. */

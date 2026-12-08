@@ -855,12 +855,11 @@ public class LlmAgent extends BaseAgent {
       }
       // Normal path: emit an end-of-agent checkpoint so a later run can skip this agent.
       AtomicBoolean paused = new AtomicBoolean(false);
-      return flow.doOnNext(
-              event -> {
-                if (invocationContext.shouldPauseInvocation(event)) {
-                  paused.set(true);
-                }
-              })
+      return flow.doOnNext(event -> {
+            if (invocationContext.shouldPauseInvocation(event)) {
+              paused.set(true);
+            }
+          })
           .concatWith(
               Flowable.defer(() -> {
                 // Only the checkpoint is withheld, as in Python; the flow still runs. A
@@ -869,7 +868,8 @@ public class LlmAgent extends BaseAgent {
                 // An open delegation leaves the agent unfinished too, so a resume re-enters it.
                 if (paused.get()
                     || invocationContext.lastEventsPauseInvocation()
-                    || Functions.leftADelegationUnanswered(invocationContext, delegationTools())) {
+                    || Functions.leftADelegationUnanswered(invocationContext, delegationTools())
+                    || waitsOnOwnCall(invocationContext)) {
                   return Flowable.empty();
                 }
                 return endOfAgentAndRecord(invocationContext);
@@ -1084,12 +1084,22 @@ public class LlmAgent extends BaseAgent {
         return answers;
       }
       DelegationRun run = new DelegationRun(context, agentContext, tools, finishTool);
+      // A rerun for a task's reply runs the flow, whose step pauses on the agent's own open call.
       return answers.concatWith(
           Flowable.defer(() ->
               unansweredDeferredTransfer(context, tools, ownScopeOnly)
                   .map(transfer -> handOffAfterDelegations(run, transfer))
                   .orElseGet(() -> delegationRounds(run))));
     });
+  }
+
+  /**
+   * Returns whether this agent, running with a mode, still waits on a long-running call it made, as
+   * when it ran again for a reply to its task.
+   */
+  private boolean waitsOnOwnCall(InvocationContext invocationContext) {
+    return invocationContext.agentMode(this).isPresent()
+        && invocationContext.hasUnansweredLongRunningCallBy(this);
   }
 
   /** Returns this agent's task delegation tools, keyed by name. */

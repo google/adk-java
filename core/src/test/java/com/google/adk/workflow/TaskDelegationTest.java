@@ -16,6 +16,8 @@
 
 package com.google.adk.workflow;
 
+import static com.google.adk.testing.ResumabilityTestUtils.assertNoEndOfAgent;
+import static com.google.adk.testing.ResumabilityTestUtils.confirmingEchoFunctionTool;
 import static com.google.adk.testing.ResumabilityTestUtils.longRunningEchoFunctionTool;
 import static com.google.adk.testing.ResumabilityTestUtils.pendingFunctionTool;
 import static com.google.adk.testing.TestUtils.createFunctionCallLlmResponse;
@@ -27,8 +29,10 @@ import static com.google.adk.workflow.WorkflowResumeTesting.answer;
 import static com.google.adk.workflow.WorkflowResumeTesting.approveAndDelegate;
 import static com.google.adk.workflow.WorkflowResumeTesting.approvingCoordinator;
 import static com.google.adk.workflow.WorkflowResumeTesting.asksThenFinishes;
+import static com.google.adk.workflow.WorkflowResumeTesting.calls;
 import static com.google.adk.workflow.WorkflowResumeTesting.go;
 import static com.google.adk.workflow.WorkflowResumeTesting.pathOf;
+import static com.google.adk.workflow.WorkflowResumeTesting.pendingCall;
 import static com.google.adk.workflow.WorkflowResumeTesting.retrying;
 import static com.google.adk.workflow.WorkflowResumeTesting.task;
 import static com.google.adk.workflow.WorkflowResumeTesting.texts;
@@ -36,6 +40,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
@@ -52,6 +57,7 @@ import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
 import com.google.adk.testing.ResumabilityTestUtils;
 import com.google.adk.testing.TestLlm;
+import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils.EchoTool;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
@@ -1015,6 +1021,167 @@ public final class TaskDelegationTest {
   }
 
   @Test
+  public void answerToAHelpersCallWhileTheCoordinatorsCallIsOpen_resumesTheHelperFirst() {
+    TestLlm helperModel =
+        TestLlm.create(
+            createFunctionCallLlmResponse("ask_1", "pendingTool", ImmutableMap.of("message", "?")),
+            createTextLlmResponse("Friday"));
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .model(helperModel)
+            .mode(AgentMode.SINGLE_TURN)
+            .tools(pendingFunctionTool())
+            .build();
+    TestLlm model =
+        TestLlm.create(
+            createLlmResponse(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        callPart("a1", "pendingTool", "approve?"),
+                        Part.builder()
+                            .functionCall(
+                                FunctionCall.builder()
+                                    .id("call_1")
+                                    .name("helper")
+                                    .args(ImmutableMap.of("request", "q"))
+                                    .build())
+                            .build())
+                    .build()),
+            createTextLlmResponse("It is Friday."));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .subAgents(helper, task("worker", TestLlm.create(finishTask("finish_w", "Booked."))))
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, coordinator)), /* resumable= */ false);
+    session.advance(go());
+
+    session.advance(answer("ask_1", ImmutableMap.of("status", "Friday"), "pendingTool"));
+    int helperRequestsBeforeTheApproval = helperModel.getRequests().size();
+    ImmutableList<Event> approved = session.turn(approval());
+
+    // The helper's answer resumes the helper at once, while the coordinator's model waits for a1.
+    assertThat(helperRequestsBeforeTheApproval).isEqualTo(2);
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(texts(approved)).contains("It is Friday.");
+  }
+
+  @Test
+  public void answerToATasksOwnCallBesideAHandoffAndAnOpenCall_waitsForTheCallBeforeTheHandoff() {
+    for (boolean resumable : new boolean[] {false, true}) {
+      TestLlm workerModel =
+          TestLlm.create(calls(pendingCall("w1")), finishTask("finish_w", "done"));
+      TestLlm childModel = TestLlm.create(createTextLlmResponse("from child"));
+      TestLlm model =
+          TestLlm.create(
+              createLlmResponse(
+                  Content.builder()
+                      .role("model")
+                      .parts(
+                          callPart("a1", "pendingTool", "approve?"),
+                          Part.builder()
+                              .functionCall(
+                                  FunctionCall.builder()
+                                      .id("t1")
+                                      .name("worker")
+                                      .args(ImmutableMap.of("request", "do it"))
+                                      .build())
+                              .build(),
+                          Part.builder()
+                              .functionCall(
+                                  FunctionCall.builder()
+                                      .id("to_child")
+                                      .name("transfer_to_agent")
+                                      .args(ImmutableMap.of("agent_name", "child"))
+                                      .build())
+                              .build())
+                      .build()));
+      LlmAgent coordinator =
+          LlmAgent.builder()
+              .name("coordinator")
+              .model(model)
+              .mode(AgentMode.CHAT)
+              .tools(pendingFunctionTool())
+              .subAgents(
+                  LlmAgent.builder()
+                      .name("worker")
+                      .description("Does work.")
+                      .model(workerModel)
+                      .mode(AgentMode.TASK)
+                      .tools(pendingFunctionTool())
+                      .build(),
+                  LlmAgent.builder().name("child").model(childModel).mode(AgentMode.CHAT).build())
+              .build();
+      WorkflowSession session =
+          new WorkflowSession(workflow(new Edge(START, coordinator)), resumable);
+      session.advance(go());
+
+      ImmutableList<Event> taskAnswered =
+          session.turn(answer("w1", ImmutableMap.of("status", "ok"), "pendingTool"));
+
+      // The task finishes, but the handoff waits until the coordinator's own a1 is answered.
+      assertWithMessage("resumable=%s", resumable)
+          .that(taskAnswered.stream().anyMatch(e -> e.actions().transferToAgent().isPresent()))
+          .isFalse();
+      assertWithMessage("resumable=%s", resumable).that(childModel.getRequests()).isEmpty();
+    }
+  }
+
+  @Test
+  public void replyToATaskBesideAConfirmedCallThatReturnsNothing_withoutResumability_waits() {
+    TestLlm model =
+        TestLlm.create(
+            calls(
+                FunctionCall.builder()
+                    .id("e1")
+                    .name("pendingTool")
+                    .args(ImmutableMap.of("message", "approve?"))
+                    .build(),
+                FunctionCall.builder()
+                    .id("t1")
+                    .name("worker")
+                    .args(ImmutableMap.of("request", "do it"))
+                    .build()),
+            createTextLlmResponse("all done"));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(
+                FunctionTool.create(
+                    ResumabilityTestUtils.Tools.class,
+                    "pendingTool",
+                    /* requireConfirmation= */ true,
+                    /* isLongRunning= */ true))
+            .subAgents(task("worker", asksThenFinishes()))
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, coordinator)), /* resumable= */ false);
+    FunctionCall confirmation =
+        session.turn(go()).stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(onlyElement());
+    session.advance(userTurn("the second one"));
+
+    var unused =
+        session.turn(
+            answer(
+                confirmation.id().orElseThrow(),
+                ImmutableMap.of("confirmed", true),
+                Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+
+    // The confirmed tool returned nothing, so e1 still waits and the model is not called yet.
+    assertThat(model.getRequests()).hasSize(1);
+  }
+
+  @Test
   public void soloDelegationThatABeforeToolCallbackAnswers_doesNotRunTheTask() {
     TestLlm workerModel = TestLlm.create(finishTask("finish_w", "Booked."));
     TestLlm model =
@@ -1660,6 +1827,344 @@ public final class TaskDelegationTest {
 
   public static ImmutableMap<String, Object> statusTool(String message) {
     return ImmutableMap.of("status", "pending");
+  }
+
+  @Test
+  public void replyToATaskDelegatedBesideALongRunningCall_reachesTheTask() {
+    TestLlm workerModel = asksThenFinishes();
+    TestLlm rootModel = approveAndDelegate("a1");
+    WorkflowSession session =
+        new WorkflowSession(approvingCoordinator("coordinator", rootModel, workerModel));
+    String pausedInvocation = session.turn(go()).get(0).invocationId();
+
+    ImmutableList<Event> reply = session.turn(userTurn("the second one"));
+    int rootRequestsAfterTheReply = rootModel.getRequests().size();
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // The reply finishes the task while the approval stays open; its answer lets the root go on.
+    Event taskAnswer =
+        reply.stream()
+            .filter(event -> responseNames(event).contains("worker"))
+            .collect(onlyElement());
+    assertThat(taskAnswer.invocationId()).isEqualTo(pausedInvocation);
+    assertThat(workerModel.getRequests().get(1).contents()).contains(userTurn("the second one"));
+    assertThat(texts(reply)).doesNotContain("all done");
+    assertThat(texts(answer)).contains("all done");
+    // The model sees the task's answer only together with the approval, as the model API requires.
+    assertThat(rootRequestsAfterTheReply).isEqualTo(1);
+    assertThat(
+            rootModel.getLastRequest().contents().stream()
+                .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+                .filter(part -> part.functionResponse().isPresent())
+                .count())
+        .isEqualTo(2);
+  }
+
+  @Test
+  public void replyToATaskDelegatedBesideALongRunningCall_withoutResumability_waitsForTheCall() {
+    TestLlm rootModel = approveAndDelegate("a1");
+    WorkflowSession session =
+        new WorkflowSession(
+            approvingCoordinator("coordinator", rootModel, asksThenFinishes()),
+            /* resumable= */ false);
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userTurn("the second one"));
+    int rootRequestsAfterTheReply = rootModel.getRequests().size();
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // The model API needs every answer of a step together, so the model waits for the approval.
+    assertThat(texts(reply)).doesNotContain("all done");
+    assertThat(rootRequestsAfterTheReply).isEqualTo(1);
+    assertThat(texts(answer)).contains("all done");
+  }
+
+  @Test
+  public void answerToATasksOwnCallBesideALongRunningCall_withoutResumability_waitsForTheCall() {
+    TestLlm workerModel =
+        TestLlm.create(calls(pendingCall("w1")), finishTask("finish_w", "worker done"));
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .description("Does work.")
+            .model(workerModel)
+            .mode(AgentMode.TASK)
+            .tools(pendingFunctionTool())
+            .build();
+    TestLlm rootModel = approveAndDelegate("a1");
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(rootModel)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .subAgents(worker)
+            .build();
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, coordinator)), /* resumable= */ false);
+    session.advance(go());
+
+    ImmutableList<Event> taskAnswered =
+        session.turn(answer("w1", ImmutableMap.of("status", "approved"), "pendingTool"));
+    int rootRequestsAfterTheTask = rootModel.getRequests().size();
+    ImmutableList<Event> approved = session.turn(approval());
+
+    // The task's answer finishes it, but the model waits for a1 to see both answers together.
+    assertThat(texts(taskAnswered)).doesNotContain("all done");
+    assertThat(rootRequestsAfterTheTask).isEqualTo(1);
+    assertThat(texts(approved)).contains("all done");
+  }
+
+  @Test
+  public void replyToATaskBesideALongRunningCallAfterAnEarlierAnswer_withoutResumability_waits() {
+    TestLlm rootModel =
+        TestLlm.create(
+            calls(pendingCall("p1")),
+            calls(
+                pendingCall("a1"),
+                FunctionCall.builder()
+                    .id("t1")
+                    .name("worker")
+                    .args(ImmutableMap.of("request", "do it"))
+                    .build()),
+            createTextLlmResponse("all done"));
+    WorkflowSession session =
+        new WorkflowSession(
+            approvingCoordinator("coordinator", rootModel, asksThenFinishes()),
+            /* resumable= */ false);
+    session.advance(go());
+    // The answer to p1 resumes the same invocation, where the model delegates beside a1.
+    session.advance(answer("p1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    ImmutableList<Event> reply = session.turn(userTurn("the second one"));
+    int rootRequestsAfterTheReply = rootModel.getRequests().size();
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // The earlier answer to p1 is no new answer, so the model still waits for a1.
+    assertThat(texts(reply)).doesNotContain("all done");
+    assertThat(rootRequestsAfterTheReply).isEqualTo(2);
+    assertThat(texts(answer)).contains("all done");
+  }
+
+  @Test
+  public void graphCoordinatorReplyToATaskBesideALongRunningCall_reachesTheTask() {
+    TestLlm workerModel = asksThenFinishes();
+    LlmAgent coordinator =
+        approvingCoordinator("coordinator", approveAndDelegate("a1"), workerModel);
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, coordinator)));
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userTurn("the second one"));
+    int workerRequestsAfterReply = workerModel.getRequests().size();
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // The reply reaches the task while the workflow keeps waiting on the approval.
+    assertThat(workerRequestsAfterReply).isEqualTo(2);
+    assertThat(workerModel.getRequests().get(1).contents()).contains(userTurn("the second one"));
+    assertThat(texts(reply)).doesNotContain("all done");
+    assertNoEndOfAgent(reply, "wf");
+    assertThat(texts(answer)).contains("all done");
+  }
+
+  @Test
+  public void taskNodeReplyToItsTaskWhileItsCallIsOpen_reachesTheTask() {
+    TestLlm workerModel = asksThenFinishes();
+    TestLlm taskModel =
+        TestLlm.create(
+            calls(
+                pendingCall("a1"),
+                FunctionCall.builder()
+                    .id("t1")
+                    .name("worker")
+                    .args(ImmutableMap.of("request", "do it"))
+                    .build()),
+            finishTask("finish_1", "all done"));
+    LlmAgent outer =
+        LlmAgent.builder()
+            .name("outer")
+            .model(taskModel)
+            .description("Does outer.")
+            .mode(AgentMode.TASK)
+            .tools(pendingFunctionTool())
+            .subAgents(task("worker", workerModel))
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, outer)));
+    session.advance(go());
+
+    ImmutableList<Event> reply = session.turn(userTurn("the second one"));
+    int workerRequestsAfterReply = workerModel.getRequests().size();
+    int outerRequestsAfterReply = taskModel.getRequests().size();
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // A task node has a scope of its own, so only a reply in its task's scope reaches the task.
+    assertThat(workerRequestsAfterReply).isEqualTo(2);
+    assertThat(workerModel.getRequests().get(1).contents()).contains(userTurn("the second one"));
+    assertThat(outerRequestsAfterReply).isEqualTo(1);
+    assertNoEndOfAgent(reply, "wf");
+    assertThat(
+            answer.stream()
+                .flatMap(event -> event.functionCalls().stream())
+                .map(call -> call.name().orElse("")))
+        .contains("finish_task");
+  }
+
+  @Test
+  public void taskNodeWithAHelperMessagedWhileACallIsOpen_keepsWaiting() {
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .model(TestLlm.create(createTextLlmResponse("a hint")))
+            .description("Helps.")
+            .mode(AgentMode.SINGLE_TURN)
+            .build();
+    TestLlm taskModel =
+        TestLlm.create(
+            createFunctionCallLlmResponse("h1", "helper", ImmutableMap.of("request", "hint?")),
+            createFunctionCallLlmResponse("a1", "pendingTool", ImmutableMap.of("message", "ok?")),
+            finishTask("finish_1", "done"));
+    LlmAgent task =
+        LlmAgent.builder()
+            .name("task")
+            .model(taskModel)
+            .description("Does task.")
+            .mode(AgentMode.TASK)
+            .tools(pendingFunctionTool())
+            .subAgents(helper)
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, task)));
+    session.advance(go());
+
+    ImmutableList<Event> message = session.turn(userTurn("any news?"));
+    ImmutableList<Event> answer = session.turn(approval());
+
+    // The message is not a reply to the helper, so the task waits without running again.
+    assertThat(message.stream().filter(event -> event.author().equals("task"))).isEmpty();
+    assertNoEndOfAgent(message, "wf");
+    assertThat(answer.stream().flatMap(event -> event.output().stream()))
+        .contains(ImmutableMap.of("result", "done"));
+  }
+
+  @Test
+  public void graphCoordinatorWhoseTaskAsksAgain_answerToAnotherBranchLeavesItWaiting() {
+    TestLlm workerModel =
+        TestLlm.create(
+            createTextLlmResponse("which one?"),
+            createTextLlmResponse("which color?"),
+            finishTask("finish_w", "done"));
+    LlmAgent coordinator =
+        approvingCoordinator("coordinator", approveAndDelegate("a1"), workerModel);
+    Node other =
+        new TestNode(
+            "other",
+            (ctx, input) ->
+                Flowable.just(
+                    RequestInput.builder().interruptId("ask_other").message("?").build()));
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, coordinator), new Edge(START, other)));
+    session.advance(go());
+    session.advance(userTurn("the second one"));
+
+    ImmutableList<Event> answer =
+        session.turn(
+            answer("ask_other", ImmutableMap.of("ok", true), RequestInput.FUNCTION_CALL_NAME));
+
+    // `other` finishes, while the task keeps its question and the workflow keeps waiting.
+    assertThat(
+            answer.stream()
+                .filter(event -> pathOf(event).equals("wf@1/other@1"))
+                .flatMap(event -> event.output().stream()))
+        .containsExactly(ImmutableMap.of("ok", true));
+    assertThat(workerModel.getRequests()).hasSize(2);
+    assertNoEndOfAgent(answer, "wf");
+  }
+
+  private static ImmutableList<String> responseNames(Event event) {
+    return event.functionResponses().stream()
+        .flatMap(response -> response.name().stream())
+        .collect(toImmutableList());
+  }
+
+  @Test
+  public void confirmationAnsweredBeforeTheOtherOpenCall_runsTheConfirmedTool() {
+    TestLlm model =
+        TestLlm.create(
+            calls(
+                FunctionCall.builder()
+                    .id("c1")
+                    .name("echoTool")
+                    .args(ImmutableMap.of("message", "hi"))
+                    .build(),
+                pendingCall("a1")),
+            createTextLlmResponse("all done"));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), confirmingEchoFunctionTool())
+            .subAgents(task("worker", asksThenFinishes()))
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, coordinator)));
+    FunctionCall confirmation =
+        session.turn(go()).stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(onlyElement());
+
+    ImmutableList<Event> confirmed =
+        session.turn(
+            answer(
+                confirmation.id().orElseThrow(),
+                ImmutableMap.of("confirmed", true),
+                Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+    int requestsAfterConfirming = model.getRequests().size();
+    ImmutableList<Event> answered = session.turn(approval());
+
+    // The confirmed tool runs on the confirmation, while the model and checkpoint wait for a1.
+    assertThat(
+            confirmed.stream()
+                .flatMap(event -> event.functionResponses().stream())
+                .filter(response -> response.id().filter("c1"::equals).isPresent())
+                .map(response -> response.response().orElse(ImmutableMap.of())))
+        .containsExactly(ImmutableMap.of("message", "hi"));
+    assertThat(requestsAfterConfirming).isEqualTo(1);
+    assertNoEndOfAgent(confirmed, "coordinator");
+    assertThat(responsesIn(model.getLastRequest())).contains(ImmutableMap.of("message", "hi"));
+    assertThat(texts(answered)).contains("all done");
+  }
+
+  @Test
+  public void chatNodeWithOneOfTwoOpenCallsAnswered_keepsItsCheckpointBack() {
+    TestLlm model =
+        TestLlm.create(
+            calls(
+                pendingCall("p1"),
+                pendingCall("p2"),
+                FunctionCall.builder()
+                    .id("e1")
+                    .name("echo_tool")
+                    .args(ImmutableMap.of("x", 1))
+                    .build()),
+            createTextLlmResponse("all done"));
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(model)
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool(), new EchoTool())
+            .build();
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, coordinator)));
+    session.advance(go());
+
+    ImmutableList<Event> first =
+        session.turn(answer("p1", ImmutableMap.of("status", "approved"), "pendingTool"));
+    int requestsAfterFirst = model.getRequests().size();
+    ImmutableList<Event> second =
+        session.turn(answer("p2", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    // The e1 response leaves no call in the last two events, so only the open p2 holds it back.
+    assertNoEndOfAgent(first, "coordinator");
+    assertThat(requestsAfterFirst).isEqualTo(1);
+    assertThat(texts(second)).contains("all done");
   }
 
   private static Content approval() {

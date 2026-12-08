@@ -602,7 +602,7 @@ public final class TaskContinuationTest {
   }
 
   @Test
-  public void replyToADelegatedTask_reachesItOnceTheCoordinatorsOtherCallIsAnswered() {
+  public void replyToADelegatedTask_reachesItWhileTheCoordinatorsOtherCallIsOpen() {
     TestLlm workerModel =
         TestLlm.create(createTextLlmResponse("Which day?"), finishTask("Booked."));
     Content callAndDelegate =
@@ -641,8 +641,8 @@ public final class TaskContinuationTest {
     ImmutableList<Event> answered =
         session.turn(answer("p1", ImmutableMap.of("status", "approved"), "pendingTool"));
 
-    // The coordinator still waits on p1, so the task gets the reply once p1 is answered.
-    assertThat(workerCallsWhileWaiting).isEqualTo(1);
+    // The task gets the reply while the coordinator still waits on p1.
+    assertThat(workerCallsWhileWaiting).isEqualTo(2);
     assertThat(workerModel.getRequests()).hasSize(2);
     assertThat(workerModel.getLastRequest().contents()).contains(userText("Friday"));
     assertThat(answered.stream().map(Event::stringifyContent)).contains("Done.");

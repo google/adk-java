@@ -124,9 +124,10 @@ final class ResumeScan {
    *
    * <ol>
    *   <li>A node with unanswered interrupts waits on them, unless it reruns on resume and has
-   *       answers: then it replays a handoff whose target alone still waits, and reruns otherwise,
-   *       without waiting on a call its own tool answered. An agent left with no open call that ran
-   *       since its last answer or reply goes on to the rules below instead.
+   *       answers or a reply to one of its tasks: then it replays a handoff whose target alone
+   *       still waits, and reruns otherwise, without waiting on a call its own tool answered. An
+   *       agent left with no open call that ran since its last answer or reply goes on to the rules
+   *       below instead.
    *   <li>A node that failed, in {@code recovered} or {@code failedThisTurn}, reruns.
    *   <li>A recorded output or route replays, and so does a recorded transfer, unless the node is
    *       single-turn or got a reply to one of its tasks after handing off inline.
@@ -179,7 +180,10 @@ final class ResumeScan {
     ImmutableSet<String> unresolved = recovered.unresolved();
 
     if (!unresolved.isEmpty()) {
-      if (rerunOnResume && !resolved.isEmpty()) {
+      // A reply to a task the node delegated reruns the node, so the task gets the reply; a
+      // message in the node's own scope waits for its open calls, as in Kotlin.
+      boolean progressed = !resolved.isEmpty() || recovered.repliedToNestedTask;
+      if (rerunOnResume && progressed) {
         // As in Kotlin, a handoff whose target alone still waits replays, so the target resumes.
         if (transfer != null
             && handsOff
@@ -387,6 +391,18 @@ final class ResumeScan {
     final Set<String> taskScopes = new HashSet<>();
 
     /**
+     * The scopes of descendants' events, which may include the node's own scope through a
+     * single-turn helper that shares it.
+     */
+    final Set<String> nestedTaskScopes = new HashSet<>();
+
+    /**
+     * Whether {@link #repliedTo} came from a reply in one of {@link #nestedTaskScopes} other than
+     * the node's own scope, so a task the node delegated owns it.
+     */
+    boolean repliedToNestedTask;
+
+    /**
      * Whether a plain reply in one of {@link #taskScopes} came after the latest event of the node
      * or its descendants.
      */
@@ -548,8 +564,15 @@ final class ResumeScan {
       boolean isDirect = eventPath.equals(ownerPath);
       RecoveredNode node = recovered.computeIfAbsent(key, unused -> new RecoveredNode());
       event.isolationScope().filter(scope -> !scope.isEmpty()).ifPresent(node.taskScopes::add);
+      if (!isDirect) {
+        event
+            .isolationScope()
+            .filter(scope -> !scope.isEmpty())
+            .ifPresent(node.nestedTaskScopes::add);
+      }
       // Any event of the node or a descendant after a reply shows the node already ran for it.
       node.repliedTo = false;
+      node.repliedToNestedTask = false;
       if (isDirect) {
         event
             .isolationScope()
@@ -602,6 +625,8 @@ final class ResumeScan {
           node.finishedAfterResume = false;
           node.ranSinceAnswers = false;
           node.repliedTo = true;
+          node.repliedToNestedTask |=
+              node.nestedTaskScopes.contains(scope) && !scope.equals(node.isolationScope);
         }
       }
     }
