@@ -48,14 +48,19 @@ import io.a2a.spec.TextPart;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.ExternalResource;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.slf4j.event.Level;
 
 @RunWith(JUnit4.class)
 public class PartConverterTest {
 
   private static final String PEER_SECRET = "PEER-SECRET-5d2c";
+
+  @Rule public final ExternalResource logs = RecordingLogs.rule();
 
   @Test
   public void toGenaiPart_withNullPart_throwsException() {
@@ -905,6 +910,25 @@ public class PartConverterTest {
     assertThat(dataPart.getData()).containsExactly("key", "value");
     assertThat(dataPart.getMetadata())
         .containsExactly("metaKey", "metaValue", "partMetaKey", "partMetaValue");
+  }
+
+  @Test
+  public void toGenaiPart_withFunctionCallArgsJsonString_logsOnlyTheExceptionType() {
+    DataPart dataPart =
+        new DataPart(
+            ImmutableMap.of("name", "lookup", "id", "1", "args", "\"" + PEER_SECRET + "\""),
+            functionCallMetadata());
+
+    Part result = PartConverter.toGenaiPart(dataPart);
+
+    assertThat(result.functionCall().get().args())
+        .hasValue(ImmutableMap.of("value", "\"" + PEER_SECRET + "\""));
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN,
+                "Failed to parse map from string payload (MismatchedInputException)",
+                null));
   }
 
   @Test
