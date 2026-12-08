@@ -238,13 +238,12 @@ public abstract class LangChain4j extends BaseLlm {
                         LlmResponse.Builder response;
                         try {
                           AiMessage aiMessage = chatResponse.aiMessage();
-                          List<Part> parts = new ArrayList<>();
-                          if (aiMessage.text() != null && !aiMessage.text().isEmpty()) {
-                            parts.add(Part.fromText(aiMessage.text()));
-                          }
-                          if (aiMessage.hasToolExecutionRequests()) {
-                            parts.addAll(toParts(aiMessage));
-                          }
+                          // A streamed turn with no calls and an empty text has no parts.
+                          List<Part> parts =
+                              aiMessage.hasToolExecutionRequests()
+                                      || (aiMessage.text() != null && !aiMessage.text().isEmpty())
+                                  ? toParts(aiMessage)
+                                  : List.of();
                           response =
                               LlmResponse.builder()
                                   .content(Content.builder().role("model").parts(parts).build());
@@ -763,6 +762,10 @@ public abstract class LangChain4j extends BaseLlm {
   private List<Part> toParts(AiMessage aiMessage) {
     if (aiMessage.hasToolExecutionRequests()) {
       List<Part> parts = new ArrayList<>();
+      String text = aiMessage.text();
+      if (text != null && !text.isEmpty()) {
+        parts.add(Part.fromText(text));
+      }
       aiMessage
           .toolExecutionRequests()
           .forEach(
