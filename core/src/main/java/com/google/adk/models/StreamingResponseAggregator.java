@@ -16,6 +16,7 @@
 
 package com.google.adk.models;
 
+import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import com.google.genai.types.Content;
@@ -42,11 +43,13 @@ import org.jspecify.annotations.Nullable;
  * Aggregates the chunks of one streamed model turn into partial responses and one final response
  * holding the whole turn.
  *
- * <p>Pass each chunk to {@link #processRawResponse}, or to {@link #processResponse} once converted
- * to an {@link LlmResponse}, then call {@link #aggregate} once the stream ends. An instance handles
- * a single stream and is not thread-safe.
+ * <p>Pass each chunk to {@link #processResponse}, then call {@link #aggregate} once the stream
+ * ends. An instance handles a single stream and is not thread-safe.
+ *
+ * <p>This class is only for use by Agent Development Kit.
  */
-final class StreamingResponseAggregator {
+@Experimental
+public final class StreamingResponseAggregator {
   /** The largest list index a streamed argument path may set, as in ADK Python. */
   private static final int MAX_ARRAY_INDEX = 10_000;
 
@@ -98,30 +101,22 @@ final class StreamingResponseAggregator {
   private int currentFcIndex = -1;
 
   /**
-   * Processes {@code response} as {@link #processResponse} does, and also keeps the finish message
-   * of the candidate that sets the finish reason, so the final response can carry it as the error
-   * message.
-   */
-  Optional<LlmResponse> processRawResponse(GenerateContentResponse response) {
-    response
-        .candidates()
-        .flatMap(candidates -> candidates.stream().findFirst())
-        .filter(candidate -> candidate.finishReason().isPresent())
-        .ifPresent(candidate -> finishMessage = candidate.finishMessage().orElse(null));
-    return processResponse(LlmResponse.create(response));
-  }
-
-  /**
    * Accumulates {@code response} and returns it as a partial response in which every function call
    * carries an ID: its own model-provided ID, or else the ID of the call it belongs to. A call
    * without a name also gets an ID, though it is left out of the final response. Returns empty if
-   * the chunk carries no content, such as a metadata-only chunk. Unlike {@link
-   * #processRawResponse}, it does not keep the finish message.
+   * the chunk carries no content, such as a metadata-only chunk. A chunk with a finish reason also
+   * gives the final response its error message.
    */
-  Optional<LlmResponse> processResponse(LlmResponse response) {
+  public Optional<LlmResponse> processResponse(LlmResponse response) {
+    Objects.requireNonNull(response);
     lastResponse = response;
     response.usageMetadata().ifPresent(usage -> usageMetadata = usage);
-    response.finishReason().ifPresent(reason -> finishReason = reason);
+    response
+        .finishReason()
+        .ifPresent(reason -> {
+          finishReason = reason;
+          finishMessage = response.errorMessage().orElse(null);
+        });
     response.groundingMetadata().ifPresent(grounding -> groundingMetadata = grounding);
     List<Part> parts = response.content().flatMap(Content::parts).orElse(ImmutableList.of());
     // Only terminators: a dropped part, such as a nameless function call, must not reach the final.
@@ -141,10 +136,11 @@ final class StreamingResponseAggregator {
    * repeat a model-provided ID, or else the latest content made only of stream terminators, with
    * the latest usage, finish reason and grounding metadata; other fields come from the last chunk.
    * Once a finish reason is seen, the error code is that reason unless it is STOP, and the error
-   * message is the finish message kept by {@link #processRawResponse} for an error, or else
-   * cleared. Returns empty only if no chunk was processed.
+   * message is the message of the chunk that set it for an error, or else cleared. Merged plain
+   * text carries {@code thought=false}, where ADK Python leaves the flag unset. Returns empty only
+   * if no chunk was processed.
    */
-  Optional<LlmResponse> aggregate() {
+  public Optional<LlmResponse> aggregate() {
     if (lastResponse == null) {
       return Optional.empty();
     }
@@ -178,6 +174,21 @@ final class StreamingResponseAggregator {
                         .parts(deduplicateFunctionCalls(accumulatedSequence))
                         .build())
             .build());
+  }
+
+  /**
+   * Processes {@code response} as {@code processResponse(LlmResponse.create(response))} does, but
+   * takes the finish message from the candidate that sets the finish reason, which {@link
+   * LlmResponse#create} keeps only for a candidate without parts.
+   */
+  Optional<LlmResponse> processRawResponse(GenerateContentResponse response) {
+    Optional<LlmResponse> partial = processResponse(LlmResponse.create(response));
+    response
+        .candidates()
+        .flatMap(candidates -> candidates.stream().findFirst())
+        .filter(candidate -> candidate.finishReason().isPresent())
+        .ifPresent(candidate -> finishMessage = candidate.finishMessage().orElse(null));
+    return partial;
   }
 
   /**
