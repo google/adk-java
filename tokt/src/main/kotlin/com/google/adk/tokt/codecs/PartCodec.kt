@@ -23,6 +23,7 @@ import com.google.adk.kt.types.ExecutableCode as KtExecutableCode
 import com.google.adk.kt.types.FileData as KtFileData
 import com.google.adk.kt.types.FunctionCall as KtFunctionCall
 import com.google.adk.kt.types.FunctionResponse as KtFunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling as KtFunctionResponseScheduling
 import com.google.adk.kt.types.Language as KtLanguage
 import com.google.adk.kt.types.Outcome as KtOutcome
 import com.google.adk.kt.types.Part as KtPart
@@ -303,18 +304,24 @@ internal object PartCodec {
     return builder.build()
   }
 
-  // genai FunctionResponse.willContinue/scheduling/parts have no Kotlin counterpart and are
-  // dropped.
+  // genai FunctionResponse.willContinue/parts have no Kotlin counterpart and are dropped.
   private fun functionResponseFromJava(response: GenaiFunctionResponse): KtFunctionResponse =
     KtFunctionResponse(
       name = response.name().getOrNull() ?: "",
       response = response.response().getOrNull().orEmpty(),
       id = response.id().getOrNull(),
+      // genai reads unknown values as FUNCTION_RESPONSE_SCHEDULING_UNSPECIFIED, which Kotlin lacks.
+      scheduling =
+        response.scheduling().getOrNull()?.let {
+          enumByNameOrNull<KtFunctionResponseScheduling>(it.knownEnum()?.name)
+            ?: KtFunctionResponseScheduling.SCHEDULING_UNSPECIFIED
+        },
     )
 
   private fun functionResponseToJava(response: KtFunctionResponse): GenaiFunctionResponse {
     val builder = GenaiFunctionResponse.builder().name(response.name).response(response.response)
     response.id?.let { builder.id(it) }
+    response.scheduling?.let { builder.scheduling(it.name) }
     return builder.build()
   }
 

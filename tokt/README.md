@@ -54,8 +54,7 @@ List<Event> events =
 
 ## Run a live conversation
 
-Live runs are experimental: they build on the ADK Kotlin live API, which may
-change without notice.
+Live runs are experimental and may change without notice.
 
 `runLive` runs a live (bidirectional) conversation on the Kotlin engine, fed
 from an ADK Java `LiveRequestQueue`. The agent's model must support live

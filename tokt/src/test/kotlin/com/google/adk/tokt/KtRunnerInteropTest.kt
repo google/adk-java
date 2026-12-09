@@ -61,6 +61,7 @@ import com.google.adk.kt.sessions.SessionKey as KtSessionKey
 import com.google.adk.kt.sessions.SessionService as KtSessionService
 import com.google.adk.kt.sessions.State as KtState
 import com.google.adk.kt.tools.BaseTool as KtBaseTool
+import com.google.adk.kt.tools.BuiltInCodeExecutionTool as KtBuiltInCodeExecutionTool
 import com.google.adk.kt.tools.ToolContext as KtToolContext
 import com.google.adk.kt.types.ActivityHandling as KtActivityHandling
 import com.google.adk.kt.types.AudioTranscriptionConfig as KtAudioTranscriptionConfig
@@ -82,6 +83,7 @@ import com.google.adk.kt.types.FunctionCallingConfig as KtFunctionCallingConfig
 import com.google.adk.kt.types.FunctionCallingConfigMode as KtFunctionCallingConfigMode
 import com.google.adk.kt.types.FunctionDeclaration as KtFunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse as KtFunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling as KtFunctionResponseScheduling
 import com.google.adk.kt.types.GenerateContentConfig as KtConfig
 import com.google.adk.kt.types.GenerationConfigRoutingConfig as KtRoutingConfig
 import com.google.adk.kt.types.GenerationConfigRoutingConfigManualRoutingMode as KtManualRoutingMode
@@ -117,6 +119,7 @@ import com.google.adk.kt.types.StartSensitivity as KtStartSensitivity
 import com.google.adk.kt.types.ThinkingConfig as KtThinkingConfig
 import com.google.adk.kt.types.ThinkingLevel as KtThinkingLevel
 import com.google.adk.kt.types.Tool as KtTool
+import com.google.adk.kt.types.ToolCodeExecution as KtToolCodeExecution
 import com.google.adk.kt.types.ToolConfig as KtToolConfig
 import com.google.adk.kt.types.Transcription as KtTranscription
 import com.google.adk.kt.types.TranslationConfig as KtTranslationConfig
@@ -184,6 +187,7 @@ import com.google.adk.tokt.codecs.unsupportedFields
 import com.google.adk.tools.Annotations.Schema
 import com.google.adk.tools.BaseTool as JavaBaseTool
 import com.google.adk.tools.BaseToolset as JavaBaseToolset
+import com.google.adk.tools.BuiltInCodeExecutionTool as JavaBuiltInCodeExecutionTool
 import com.google.adk.tools.FunctionTool as JavaFunctionTool
 import com.google.adk.tools.ToolContext as JavaToolContext
 import com.google.adk.workflow.NodeInfo as JavaNodeInfo
@@ -247,6 +251,7 @@ import com.google.genai.types.StartSensitivity as GenaiStartSensitivity
 import com.google.genai.types.ThinkingConfig as GenaiThinkingConfig
 import com.google.genai.types.Tool as GenaiTool
 import com.google.genai.types.ToolCall as GenaiToolCall
+import com.google.genai.types.ToolCodeExecution as GenaiToolCodeExecution
 import com.google.genai.types.ToolConfig as GenaiToolConfig
 import com.google.genai.types.ToolResponse as GenaiToolResponse
 import com.google.genai.types.TrafficType as GenaiTrafficType
@@ -919,6 +924,19 @@ class KtRunnerInteropTest {
 
     override fun connect(llmRequest: JavaLlmRequest): JavaBaseLlmConnection =
       throw UnsupportedOperationException()
+  }
+
+  /** A Kotlin model that records each request and answers "done". */
+  private class RecordingKtModel : KtModel {
+    override val name = "recording-model"
+
+    val requests = CopyOnWriteArrayList<KtLlmRequest>()
+
+    override fun generateContent(request: KtLlmRequest, stream: Boolean): Flow<KtLlmResponse> =
+      flow {
+        requests += request
+        emit(KtLlmResponse(content = KtContent.fromText("model", "done")))
+      }
   }
 
   /** A Kotlin runner that records whether [close] was called, delegating everything else. */
@@ -3785,6 +3803,7 @@ class KtRunnerInteropTest {
             KtTool(googleSearch = KtGoogleSearch(excludeDomains = listOf("example.com"))),
             KtTool(googleMaps = KtGoogleMaps(enableWidget = true)),
             KtTool(urlContext = KtUrlContext()),
+            KtTool(codeExecution = KtToolCodeExecution()),
             KtTool(
               retrieval =
                 KtRetrieval(
@@ -3918,7 +3937,7 @@ class KtRunnerInteropTest {
     assertEquals(128, thinking.thinkingBudget().getOrNull(), "thinkingBudget")
     assertEquals("MEDIUM", thinking.thinkingLevel().getOrNull()?.toString(), "thinkingLevel")
 
-    // The five built-in tool kinds: toolToJava / retrievalToJava / vertexRagStoreToJava.
+    // The six built-in tool kinds: toolToJava / retrievalToJava / vertexRagStoreToJava.
     val javaTools = assertNotNull(javaConfig.tools().getOrNull(), "tools")
     assertEquals(
       listOf("example.com"),
@@ -3936,6 +3955,11 @@ class KtRunnerInteropTest {
     assertTrue(
       javaTools.any { it.urlContext().getOrNull() != null },
       "urlContext should cross as a tool",
+    )
+    assertEquals(
+      1,
+      javaTools.count { it.codeExecution().isPresent },
+      "codeExecution should cross as exactly one tool",
     )
     val vertexSearch =
       assertNotNull(
@@ -6606,6 +6630,146 @@ class KtRunnerInteropTest {
 
     assertContentEquals(token, javaConfig.continuationToken().getOrNull(), "toJava")
     assertContentEquals(token, ktConfig.continuationToken, "fromJava")
+  }
+
+  @Test
+  fun generateContentConfigCodec_carriesCodeExecutionTool() {
+    // A code-execution tool must not cross as an empty tool, which Gemini rejects.
+    val javaConfig =
+      GenerateContentConfigCodec.toJava(
+        KtConfig(tools = listOf(KtTool(codeExecution = KtToolCodeExecution())))
+      )
+    val ktConfig =
+      GenerateContentConfigCodec.fromJava(
+        GenaiGenerateContentConfig.builder()
+          .tools(
+            listOf(
+              GenaiTool.builder().codeExecution(GenaiToolCodeExecution.builder().build()).build()
+            )
+          )
+          .build()
+      )
+
+    assertTrue(
+      javaConfig.tools().getOrNull()?.singleOrNull()?.codeExecution()?.isPresent == true,
+      "toJava",
+    )
+    assertNotNull(ktConfig.tools?.singleOrNull()?.codeExecution, "fromJava")
+  }
+
+  @Test
+  fun partCodec_functionResponseScheduling_crossesBothWays() {
+    for (scheduling in KtFunctionResponseScheduling.entries) {
+      val javaPart =
+        GenaiPart.builder()
+          .functionResponse(
+            GenaiFunctionResponse.builder().name("f").scheduling(scheduling.name).build()
+          )
+          .build()
+      val ktPart =
+        KtPart(functionResponse = KtFunctionResponse(name = "f", scheduling = scheduling))
+
+      assertEquals(
+        scheduling,
+        PartCodec.fromJavaOrThrow(javaPart).functionResponse?.scheduling,
+        "fromJava $scheduling",
+      )
+      assertEquals(
+        scheduling.name,
+        PartCodec.toJavaOrThrow(ktPart)
+          .functionResponse()
+          .getOrNull()
+          ?.scheduling()
+          ?.getOrNull()
+          ?.toString(),
+        "toJava $scheduling",
+      )
+    }
+    val unscheduled =
+      GenaiPart.builder()
+        .functionResponse(GenaiFunctionResponse.builder().name("f").build())
+        .build()
+    assertNull(PartCodec.fromJavaOrThrow(unscheduled).functionResponse?.scheduling, "absent")
+  }
+
+  @Test
+  fun partCodec_functionResponseScheduling_unknownValue_mapsToUnspecified() {
+    val part =
+      GenaiPart.builder()
+        .functionResponse(
+          GenaiFunctionResponse.builder().name("f").scheduling("SOMETHING_NEW").build()
+        )
+        .build()
+
+    assertEquals(
+      KtFunctionResponseScheduling.SCHEDULING_UNSPECIFIED,
+      PartCodec.fromJavaOrThrow(part).functionResponse?.scheduling,
+    )
+  }
+
+  @Test
+  fun ktRunner_javaBuiltInCodeExecutionTool_reachesTheKotlinModel(): Unit = runBlocking {
+    // ADK Java's BuiltInCodeExecutionTool adds its tool in processLlmRequest, which must reach the
+    // Kotlin model's request.
+    val model = RecordingKtModel()
+    val agent =
+      KtLlmAgent(
+        name = "a",
+        model = model,
+        tools = listOf(JavaAdkToKt.asKtTool(JavaBuiltInCodeExecutionTool())),
+      )
+
+    KtInMemoryRunner(app = KtApp(appName = "app", rootAgent = agent)).turn()
+
+    val tools = assertNotNull(model.requests.firstOrNull()?.config?.tools, "the request's tools")
+    assertNotNull(tools.singleOrNull()?.codeExecution, "the code-execution tool")
+  }
+
+  @Test
+  fun ktRunner_kotlinCodeExecutionTool_survivesABridgedJavaPlugin(): Unit = runBlocking {
+    // Every bridged Java plugin re-reads the request after beforeModelCallback, so the round trip
+    // must keep the Kotlin code-execution tool.
+    val model = RecordingKtModel()
+    val agent = KtLlmAgent(name = "a", model = model, tools = listOf(KtBuiltInCodeExecutionTool()))
+    val app =
+      KtApp(
+        appName = "app",
+        rootAgent = agent,
+        plugins = listOf(JavaAdkToKt.asKtPlugin(CountingJavaPlugin())),
+      )
+
+    KtInMemoryRunner(app = app).turn()
+
+    val tools = assertNotNull(model.requests.firstOrNull()?.config?.tools, "the request's tools")
+    assertNotNull(tools.singleOrNull()?.codeExecution, "the code-execution tool")
+  }
+
+  @Test
+  fun ktRunner_nativeToolResponseScheduling_reachesTheJavaModel() = runBlocking {
+    val tool =
+      object : KtBaseTool("scheduled", "answers silently") {
+        override val responseScheduling = KtFunctionResponseScheduling.SILENT
+
+        override fun declaration() = KtFunctionDeclaration(name = name, description = description)
+
+        override suspend fun run(context: KtToolContext, args: Map<String, Any?>): Any =
+          mapOf("ok" to true)
+      }
+    val model =
+      SequentialJavaModel(listOf(modelFunctionCall("scheduled", emptyMap()), modelText("done")))
+    val agent = KtLlmAgent(name = "a", model = JavaAdkToKt.asKtModel(model), tools = listOf(tool))
+
+    KtInMemoryRunner(app = KtApp(appName = "app", rootAgent = agent)).turn()
+
+    val response =
+      assertNotNull(
+        model.requests
+          .flatMap { it.contents() }
+          .flatMap { it.parts().getOrNull().orEmpty() }
+          .firstNotNullOfOrNull { it.functionResponse().getOrNull() },
+        "the tool's function response in a later request",
+      )
+    assertEquals("SILENT", response.scheduling().getOrNull()?.toString())
   }
 
   @Test

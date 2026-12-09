@@ -179,8 +179,8 @@ internal class KtRunnerToJava(
   }
 
   /**
-   * Returns [events], first checking that the session exists unless [runConfig] auto-creates it:
-   * the Kotlin engine always creates a missing session, while the Java Runner errors unless told
+   * Returns [events], first checking that the session exists unless [runConfig] auto-creates it: a
+   * Kotlin runner creates a missing session by default, while the Java Runner errors unless told
    * otherwise.
    */
   private fun honoringAutoCreate(

@@ -111,9 +111,6 @@
           <jvmTarget>${java.version}</jvmTarget>
           <args>
             <arg>-opt-in=kotlin.time.ExperimentalTime</arg>
-            <!-- Required by adk-kotlin.version before 2.0, which removes these markers. -->
-            <arg>-opt-in=com.google.adk.kt.annotations.ExperimentalLiveApi</arg>
-            <arg>-opt-in=com.google.adk.kt.annotations.ExperimentalWorkflowApi</arg>
           </args>
         </configuration>
         <executions>

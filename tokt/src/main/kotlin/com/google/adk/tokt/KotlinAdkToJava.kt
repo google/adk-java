@@ -23,9 +23,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 /**
  * Reverse interop entry point: [asJavaRunner] wraps an ADK Kotlin-engine `Runner` in a real ADK
  * Java `Runner`, so it can be injected into code written against the Java runner. The wrapper's
- * `runAsync` and `runLive` stream `Event`s backed by the Kotlin engine; `runLive` is experimental,
- * as the ADK Kotlin live API it builds on may change without notice. The forward direction (Java
- * components onto the Kotlin engine) lives in [com.google.adk.tokt.JavaAdkToKt].
+ * `runAsync` and `runLive` stream `Event`s backed by the Kotlin engine; `runLive` is experimental
+ * and may change without notice. The forward direction (Java components onto the Kotlin engine)
+ * lives in [com.google.adk.tokt.JavaAdkToKt].
  */
 object KotlinAdkToJava {
 

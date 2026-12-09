@@ -35,6 +35,7 @@ import com.google.adk.kt.types.ServiceTier as KtServiceTier
 import com.google.adk.kt.types.ThinkingConfig as KtThinkingConfig
 import com.google.adk.kt.types.ThinkingLevel as KtThinkingLevel
 import com.google.adk.kt.types.Tool as KtTool
+import com.google.adk.kt.types.ToolCodeExecution as KtToolCodeExecution
 import com.google.adk.kt.types.ToolConfig as KtToolConfig
 import com.google.adk.kt.types.UrlContext as KtUrlContext
 import com.google.adk.kt.types.VertexAISearch as KtVertexAISearch
@@ -59,6 +60,7 @@ import com.google.genai.types.ServiceTier as GenaiServiceTier
 import com.google.genai.types.ThinkingConfig as GenaiThinkingConfig
 import com.google.genai.types.ThinkingLevel as GenaiThinkingLevel
 import com.google.genai.types.Tool as GenaiTool
+import com.google.genai.types.ToolCodeExecution as GenaiToolCodeExecution
 import com.google.genai.types.ToolConfig as GenaiToolConfig
 import com.google.genai.types.UrlContext as GenaiUrlContext
 import com.google.genai.types.VertexAISearch as GenaiVertexAISearch
@@ -72,10 +74,10 @@ import kotlin.jvm.optionals.getOrNull
  * an ADK Java `BaseLlm` consumes ([LlmRequestCodec]), in both directions.
  *
  * Carries the system instruction, cached content name, tools (function declarations, Google Search,
- * Google Maps, and both the Vertex AI Search and Vertex RAG store retrieval kinds), the common
- * generation parameters (including seed and response modalities), thinking config, model routing
- * config, tool config (with the function-calling mode), safety settings (with the block method),
- * and the continuation token that resumes a paused generation.
+ * Google Maps, code execution, and both the Vertex AI Search and Vertex RAG store retrieval kinds),
+ * the common generation parameters (including seed and response modalities), thinking config, model
+ * routing config, tool config (with the function-calling mode), safety settings (with the block
+ * method), and the continuation token that resumes a paused generation.
  */
 internal object GenerateContentConfigCodec {
 
@@ -160,6 +162,7 @@ internal object GenerateContentConfigCodec {
     tool.googleMaps?.let { builder.googleMaps(googleMapsToJava(it)) }
     tool.retrieval?.let { builder.retrieval(retrievalToJava(it)) }
     tool.urlContext?.let { builder.urlContext(GenaiUrlContext.builder().build()) }
+    tool.codeExecution?.let { builder.codeExecution(GenaiToolCodeExecution.builder().build()) }
     return builder.build()
   }
 
@@ -171,6 +174,7 @@ internal object GenerateContentConfigCodec {
       googleMaps = tool.googleMaps().getOrNull()?.let { googleMapsFromJava(it) },
       retrieval = tool.retrieval().getOrNull()?.let { retrievalFromJava(it) },
       urlContext = tool.urlContext().getOrNull()?.let { KtUrlContext() },
+      codeExecution = tool.codeExecution().getOrNull()?.let { KtToolCodeExecution() },
     )
 
   private fun googleSearchToJava(search: KtGoogleSearch): GenaiGoogleSearch {
