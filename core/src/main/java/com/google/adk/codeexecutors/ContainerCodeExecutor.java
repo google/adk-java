@@ -32,40 +32,30 @@ import com.google.adk.codeexecutors.CodeExecutionUtils.CodeExecutionResult;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A code executor that runs code in a Docker container.
- *
- * <p>Code is run via {@code docker exec} (as in ADK Python), so the image only needs {@code
- * python3} on its PATH; any image {@code ENTRYPOINT} is bypassed. By default a single container is
- * created on first use and reused for every {@link #executeCode} call, as in ADK Python. With the
- * strict sandbox enabled, each execution instead runs in a fresh container that is force-removed
- * afterwards, so one execution cannot observe or affect another's environment.
- *
- * <p><b>Sandboxing is opt-in.</b> By default the execution container is unrestricted (network
- * enabled, writable filesystem, no resource or time limits), matching the previous behavior so
- * existing callers are not broken; a warning is logged when it is used this way. Call {@link
- * #setStrictSandbox(boolean) setStrictSandbox(true)} to harden each container: no network (unless
- * re-enabled via {@link #setNetworkEnabled(boolean)}), all Linux capabilities dropped, no privilege
- * escalation, a read-only root filesystem with a small writable {@code /tmp} tmpfs, memory/PID
- * limits, and a wall-clock execution timeout. Strict sandboxing becomes the default in ADK 2.0.
- *
- * <p>The execution timeout and memory limit used by the strict sandbox are configurable via {@link
- * #setExecutionTimeoutSeconds(long)} and {@link #setMemoryLimitBytes(long)}.
- *
- * <p>This executor holds a {@link DockerClient}; call {@link #close()} (or rely on the registered
- * JVM shutdown hook) to release its connections and threads. As with ADK Python, an abrupt JVM
- * termination (e.g. SIGKILL) during an execution may leave a container behind.
+ * A code executor that runs code in a Docker container via {@code docker exec}, so the image needs
+ * only {@code python3} on {@code PATH} and any {@code ENTRYPOINT} is bypassed. Strict sandboxing is
+ * enabled by default, running each execution in a fresh, force-removed hardened container with no
+ * network, a read-only root filesystem, and resource limits. Call {@link #setStrictSandbox(boolean)
+ * setStrictSandbox(false)} to opt out and reuse a single unrestricted container, and call {@link
+ * #close()} to release the {@link DockerClient}.
  */
 public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoCloseable {
   private static final Logger logger = LoggerFactory.getLogger(ContainerCodeExecutor.class);
@@ -91,15 +81,26 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
   private long executionTimeoutSeconds = DEFAULT_EXECUTION_TIMEOUT_SECONDS;
   private long memoryLimitBytes = DEFAULT_MEMORY_LIMIT_BYTES;
 
-  // Off by default so this executor does not change behavior for existing callers; a warning is
-  // logged while it is disabled, and it becomes the default in ADK 2.0.
-  private boolean strictSandbox = false;
+  // Enabled by default; opting out via setStrictSandbox(false) logs a warning.
+  private boolean strictSandbox = true;
   private final AtomicBoolean strictSandboxWarningLogged = new AtomicBoolean(false);
 
-  // Container reused across executions while the strict sandbox is off, preserving the previous
-  // behavior (and matching ADK Python). Created on first use and removed by close(); the strict
-  // sandbox uses a fresh, hardened container per execution instead.
+  // Held for create/remove only so close() drains them without waiting on execs.
+  private final ReentrantReadWriteLock clientLifecycleLock = new ReentrantReadWriteLock();
+  private final Object closeLock = new Object();
+  private final Object sharedContainerLock = new Object();
+  private final Object stateLock = new Object();
+
+  // Reused across executions only when strictSandbox is disabled; removed by close().
+  @GuardedBy("stateLock")
   private String sharedContainerId;
+
+  // In-flight per-execution containers, tracked so close() can force-remove them.
+  @GuardedBy("stateLock")
+  private final Set<String> activeContainerIds = new LinkedHashSet<>();
+
+  @GuardedBy("stateLock")
+  private boolean closed = false;
 
   /**
    * Creates a ContainerCodeExecutor from an image.
@@ -176,11 +177,11 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
   }
 
   /**
-   * Enables or disables container networking when the strict sandbox is on. In strict mode
-   * networking is disabled by default so executed code cannot reach the network (including the
-   * cloud metadata endpoint); pass {@code true} to allow it. Has no effect unless {@link
-   * #setStrictSandbox(boolean)} is enabled — without the sandbox the container always has network
-   * access.
+   * Enables or disables container networking when the strict sandbox is active (the default).
+   * Networking is disabled by default so executed code cannot reach the network (including the
+   * cloud metadata endpoint); pass {@code true} to allow it. Has no effect when {@link
+   * #setStrictSandbox(boolean) setStrictSandbox(false)} is set, since unrestricted containers
+   * always have network access.
    */
   public ContainerCodeExecutor setNetworkEnabled(boolean networkEnabled) {
     this.networkEnabled = networkEnabled;
@@ -188,9 +189,9 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
   }
 
   /**
-   * Sets the maximum wall-clock time (in seconds) a single execution may run, in the strict
-   * sandbox, before its container is force-removed (killed). Defaults to 60 seconds. Has no effect
-   * unless {@link #setStrictSandbox(boolean)} is enabled.
+   * Sets the maximum wall-clock time (in seconds) a single execution may run before its container
+   * is force-removed (killed). Defaults to 60 seconds. Has no effect when {@link
+   * #setStrictSandbox(boolean) setStrictSandbox(false)} is set.
    */
   public ContainerCodeExecutor setExecutionTimeoutSeconds(long executionTimeoutSeconds) {
     this.executionTimeoutSeconds = executionTimeoutSeconds;
@@ -199,7 +200,8 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
 
   /**
    * Sets the per-execution container memory limit, in bytes, used by the strict sandbox. Defaults
-   * to 512 MiB. Has no effect unless {@link #setStrictSandbox(boolean)} is enabled.
+   * to 512 MiB. Has no effect when {@link #setStrictSandbox(boolean) setStrictSandbox(false)} is
+   * set.
    */
   public ContainerCodeExecutor setMemoryLimitBytes(long memoryLimitBytes) {
     this.memoryLimitBytes = memoryLimitBytes;
@@ -207,16 +209,11 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
   }
 
   /**
-   * Enables the strict sandbox. When enabled, each execution runs in its own fresh container
-   * (force-removed afterwards) that is hardened: no network (unless re-enabled via {@link
-   * #setNetworkEnabled(boolean)}), all Linux capabilities dropped, no privilege escalation, a
-   * read-only root filesystem (writable {@code /tmp} only), memory/PID limits, and a wall-clock
-   * timeout. While disabled, a single unrestricted container is reused across executions, as
-   * before.
-   *
-   * <p>Disabled by default so enabling the sandbox is not a breaking change for existing callers.
-   * While it is disabled a warning is logged, because running untrusted, model-generated code
-   * without the sandbox is dangerous. Strict sandboxing becomes the default in ADK 2.0.
+   * Enables or disables the strict sandbox (enabled by default). When enabled, each execution runs
+   * in a fresh, force-removed container with no network (unless {@link #setNetworkEnabled(boolean)}
+   * is set), all Linux capabilities dropped, no privilege escalation, a read-only root filesystem
+   * (writable {@code /tmp} only), memory/PID limits, and a wall-clock timeout. Passing {@code
+   * false} opts out to reuse a single unrestricted container and logs a warning.
    */
   public ContainerCodeExecutor setStrictSandbox(boolean strictSandbox) {
     this.strictSandbox = strictSandbox;
@@ -241,14 +238,9 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
     ByteArrayOutputStream stdout = new ByteArrayOutputStream();
     ByteArrayOutputStream stderr = new ByteArrayOutputStream();
 
-    // The strict sandbox gives each execution its own hardened container, force-removed afterwards,
-    // so one run cannot observe or affect another's environment. Without it a single unrestricted
-    // container is created on first use and reused, preserving the previous behavior (and matching
-    // ADK Python). Code is run via `docker exec`, which needs only `python3` on the image and
-    // bypasses any ENTRYPOINT.
     boolean perExecutionContainer = strictSandbox;
     String containerId =
-        perExecutionContainer ? createAndStartContainer(/* hardened= */ true) : sharedContainer();
+        perExecutionContainer ? createAndStartPerExecutionContainer() : sharedContainer();
     try {
       ExecCreateCmdResponse execCreateCmdResponse =
           dockerClient
@@ -265,7 +257,6 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
         if (strictSandbox) {
           completed = callback.awaitCompletion(executionTimeoutSeconds, TimeUnit.SECONDS);
         } else {
-          // No execution timeout unless the strict sandbox is enabled, matching prior behavior.
           callback.awaitCompletion();
           completed = true;
         }
@@ -295,36 +286,103 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
       throw new RuntimeException("Code execution was interrupted.", e);
     } finally {
       if (perExecutionContainer) {
-        removeContainerQuietly(containerId);
+        removeActiveContainerQuietly(containerId);
       }
     }
+  }
+
+  private String createAndStartPerExecutionContainer() {
+    String containerId;
+    clientLifecycleLock.readLock().lock();
+    try {
+      synchronized (stateLock) {
+        if (closed) {
+          throw new IllegalStateException("ContainerCodeExecutor is closed.");
+        }
+      }
+      containerId = createContainer(/* hardened= */ true);
+      boolean alreadyClosed;
+      synchronized (stateLock) {
+        alreadyClosed = closed;
+        if (!alreadyClosed) {
+          activeContainerIds.add(containerId);
+        }
+      }
+      if (alreadyClosed) {
+        removeContainerQuietly(containerId);
+        throw new IllegalStateException("ContainerCodeExecutor is closed.");
+      }
+    } finally {
+      clientLifecycleLock.readLock().unlock();
+    }
+    try {
+      dockerClient.startContainerCmd(containerId).exec();
+    } catch (RuntimeException | Error e) {
+      removeActiveContainerQuietly(containerId);
+      throw e;
+    }
+    return containerId;
   }
 
   /**
    * Returns the container shared by all executions while the strict sandbox is off, creating and
    * starting it on first use.
    */
-  private synchronized String sharedContainer() {
-    if (sharedContainerId == null) {
-      sharedContainerId = createAndStartContainer(/* hardened= */ false);
+  private String sharedContainer() {
+    clientLifecycleLock.readLock().lock();
+    try {
+      synchronized (sharedContainerLock) {
+        synchronized (stateLock) {
+          if (closed) {
+            throw new IllegalStateException("ContainerCodeExecutor is closed.");
+          }
+          if (sharedContainerId != null) {
+            return sharedContainerId;
+          }
+        }
+        String containerId = createContainer(/* hardened= */ false);
+        boolean alreadyClosed;
+        synchronized (stateLock) {
+          alreadyClosed = closed;
+          if (!alreadyClosed) {
+            sharedContainerId = containerId;
+          }
+        }
+        if (alreadyClosed) {
+          removeContainerQuietly(containerId);
+          throw new IllegalStateException("ContainerCodeExecutor is closed.");
+        }
+        try {
+          dockerClient.startContainerCmd(containerId).exec();
+        } catch (RuntimeException | Error e) {
+          boolean shouldRemove;
+          synchronized (stateLock) {
+            shouldRemove = containerId.equals(sharedContainerId);
+            if (shouldRemove) {
+              sharedContainerId = null;
+            }
+          }
+          if (shouldRemove) {
+            removeContainerQuietly(containerId);
+          }
+          throw e;
+        }
+        return containerId;
+      }
+    } finally {
+      clientLifecycleLock.readLock().unlock();
     }
-    return sharedContainerId;
   }
 
-  /**
-   * Creates and starts a container, applying the hardened {@link HostConfig} when {@code hardened}
-   * is set. Returns its id.
-   */
-  private String createAndStartContainer(boolean hardened) {
+  /** Creates a container, applying the hardened {@link HostConfig} when {@code hardened} is set. */
+  private String createContainer(boolean hardened) {
     var createContainerCmd =
         dockerClient.createContainerCmd(image).withTty(true).withAttachStdin(true);
     if (hardened) {
       createContainerCmd.withHostConfig(sandboxHostConfig());
     }
     CreateContainerResponse createContainerResponse = createContainerCmd.exec();
-    String containerId = createContainerResponse.getId();
-    dockerClient.startContainerCmd(containerId).exec();
-    return containerId;
+    return createContainerResponse.getId();
   }
 
   /**
@@ -359,22 +417,36 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
   }
 
   /**
-   * Logs a warning, at most once per executor, if the strict sandbox is disabled. Returns whether
-   * the warning was logged.
+   * Logs a warning, at most once per executor, when the strict sandbox is disabled via {@link
+   * #setStrictSandbox(boolean) setStrictSandbox(false)}. Returns whether the warning was logged.
    */
   @VisibleForTesting
   boolean warnIfStrictSandboxDisabled() {
     if (!strictSandbox && strictSandboxWarningLogged.compareAndSet(false, true)) {
       logger.warn(
-          "ContainerCodeExecutor is running with the strict sandbox disabled (the current default):"
-              + " executions share one container, which has network access (including the cloud"
-              + " metadata endpoint), a writable filesystem, and no memory, PID or time limits. If"
-              + " the code being run is untrusted or model-generated, call setStrictSandbox(true)"
-              + " to give each execution its own locked-down container. This becomes the default in"
-              + " ADK 2.0.");
+          "ContainerCodeExecutor is running with the strict sandbox disabled via"
+              + " setStrictSandbox(false): executions share one container, which has network"
+              + " access (including the cloud metadata endpoint), a writable filesystem, and no"
+              + " memory, PID or time limits. Remove setStrictSandbox(false) (or pass true) to"
+              + " give each execution its own locked-down container.");
       return true;
     }
     return false;
+  }
+
+  private void removeActiveContainerQuietly(String containerId) {
+    clientLifecycleLock.readLock().lock();
+    try {
+      boolean shouldRemove;
+      synchronized (stateLock) {
+        shouldRemove = activeContainerIds.remove(containerId);
+      }
+      if (shouldRemove) {
+        removeContainerQuietly(containerId);
+      }
+    } finally {
+      clientLifecycleLock.readLock().unlock();
+    }
   }
 
   private void removeContainerQuietly(String containerId) {
@@ -386,24 +458,43 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
   }
 
   /**
-   * Removes the shared container, if one was created, and closes the underlying Docker client,
+   * Force-removes any active or shared containers and closes the underlying Docker client,
    * releasing its connections and threads.
    */
   @Override
-  public synchronized void close() {
-    if (sharedContainerId != null) {
-      removeContainerQuietly(sharedContainerId);
-      sharedContainerId = null;
+  public void close() {
+    synchronized (closeLock) {
+      List<String> containersToRemove = new ArrayList<>();
+      synchronized (stateLock) {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        if (sharedContainerId != null) {
+          containersToRemove.add(sharedContainerId);
+          sharedContainerId = null;
+        }
+        containersToRemove.addAll(activeContainerIds);
+        activeContainerIds.clear();
+      }
+      for (String containerId : containersToRemove) {
+        removeContainerQuietly(containerId);
+      }
+      clientLifecycleLock.writeLock().lock();
+      try {
+        try {
+          // Unregister the shutdown hook so a closed executor is not retained by the JVM. Throws
+          // IllegalStateException if the JVM is already shutting down (e.g. close() invoked from
+          // the hook itself), in which case there is nothing to remove.
+          Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        } catch (IllegalStateException e) {
+          // JVM shutdown already in progress; the hook cannot (and need not) be removed.
+        }
+        closeDockerClientQuietly();
+      } finally {
+        clientLifecycleLock.writeLock().unlock();
+      }
     }
-    try {
-      // Unregister the shutdown hook so a closed executor is not retained by the JVM. Throws
-      // IllegalStateException if the JVM is already shutting down (e.g. close() invoked from the
-      // hook itself), in which case there is nothing to remove.
-      Runtime.getRuntime().removeShutdownHook(shutdownHook);
-    } catch (IllegalStateException e) {
-      // JVM shutdown already in progress; the hook cannot (and need not) be removed.
-    }
-    closeDockerClientQuietly();
   }
 
   private void closeDockerClientQuietly() {
