@@ -1082,6 +1082,69 @@ public class PartConverterTest {
   }
 
   @Test
+  public void fromGenaiPart_typedPartReadFromPeer_isSentOnAgain() {
+    ImmutableList<DataPart> received =
+        ImmutableList.of(
+            new DataPart(
+                ImmutableMap.of("name", "fn", "id", "c1", "args", ImmutableMap.of("q", "x")),
+                ImmutableMap.of("adk_type", "function_call")),
+            new DataPart(
+                ImmutableMap.of("name", "fn", "id", "c1", "response", ImmutableMap.of("r", 1)),
+                ImmutableMap.of("adk_type", "function_response")),
+            new DataPart(
+                ImmutableMap.of("code", "print(1)", "language", "PYTHON"),
+                ImmutableMap.of("adk_type", "executable_code")),
+            new DataPart(
+                ImmutableMap.of("outcome", "OUTCOME_OK", "output", "1"),
+                ImmutableMap.of("adk_type", "code_execution_result")));
+
+    for (DataPart dataPart : received) {
+      // The part read back carries the peer's adk_type in its part metadata.
+      DataPart result =
+          (DataPart) PartConverter.fromGenaiPart(PartConverter.toGenaiPart(dataPart), false);
+
+      assertThat(result.getMetadata()).isEqualTo(dataPart.getMetadata());
+      assertThat(result.getData()).isEqualTo(dataPart.getData());
+    }
+  }
+
+  @Test
+  public void fromGenaiPart_partialFileAndDataPartsReadFromPeer_areSentOnAsPartial() {
+    ImmutableMap<String, Object> peerMetadata = ImmutableMap.of("adk_partial", true);
+    // As a peer's parts arrive: an admitted file URI, file bytes, and a data part, each keeping the
+    // peer's adk_partial in its part metadata.
+    ImmutableList<Part> received =
+        ImmutableList.of(
+            Part.builder()
+                .fileData(
+                    FileData.builder().fileUri("gs://bucket/cat.png").mimeType("image/png").build())
+                .partMetadata(peerMetadata)
+                .build(),
+            PartConverter.toGenaiPart(
+                new FilePart(new FileWithBytes("image/png", "cat.png", "AQID"), peerMetadata)),
+            PartConverter.toGenaiPart(new DataPart(ImmutableMap.of("key", "value"), peerMetadata)));
+
+    for (Part part : received) {
+      assertThat(PartConverter.fromGenaiPart(part, true).getMetadata())
+          .containsEntry("adk_partial", true);
+    }
+  }
+
+  @Test
+  public void fromGenaiPart_partialPartReadFromPeer_keepsCallersPartialFlag() {
+    DataPart received =
+        new DataPart(
+            ImmutableMap.of("name", "fn", "id", "c1", "args", ImmutableMap.of("q", "x")),
+            ImmutableMap.of("adk_type", "function_call", "adk_partial", false, "extra", "kept"));
+
+    DataPart result =
+        (DataPart) PartConverter.fromGenaiPart(PartConverter.toGenaiPart(received), true);
+
+    assertThat(result.getMetadata())
+        .containsExactly("adk_type", "function_call", "adk_partial", true, "extra", "kept");
+  }
+
+  @Test
   public void fromGenaiPart_withUnsupportedPart_keepsPartOutOfException() {
     Part part = Part.builder().partMetadata(ImmutableMap.of("note", PEER_SECRET)).build();
 

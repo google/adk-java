@@ -440,7 +440,7 @@ public final class PartConverter {
 
     metadata.put(A2AMetadataKey.TYPE.getType(), A2ADataPartMetadataType.FUNCTION_CALL.getType());
 
-    return new DataPart(data.buildOrThrow(), metadata.buildOrThrow());
+    return new DataPart(data.buildOrThrow(), metadata.buildKeepingLast());
   }
 
   private static void addValueIfPresent(
@@ -467,7 +467,7 @@ public final class PartConverter {
     metadata.put(
         A2AMetadataKey.TYPE.getType(), A2ADataPartMetadataType.FUNCTION_RESPONSE.getType());
 
-    return new DataPart(data.buildOrThrow(), metadata.buildOrThrow());
+    return new DataPart(data.buildOrThrow(), metadata.buildKeepingLast());
   }
 
   /**
@@ -537,7 +537,7 @@ public final class PartConverter {
     metadata.put(
         A2AMetadataKey.TYPE.getType(), A2ADataPartMetadataType.CODE_EXECUTION_RESULT.getType());
 
-    return new DataPart(data.buildOrThrow(), metadata.buildOrThrow());
+    return new DataPart(data.buildOrThrow(), metadata.buildKeepingLast());
   }
 
   /**
@@ -559,7 +559,7 @@ public final class PartConverter {
 
     metadata.put(A2AMetadataKey.TYPE.getType(), A2ADataPartMetadataType.EXECUTABLE_CODE.getType());
 
-    return new DataPart(data.buildOrThrow(), metadata.buildOrThrow());
+    return new DataPart(data.buildOrThrow(), metadata.buildKeepingLast());
   }
 
   /**
@@ -621,10 +621,11 @@ public final class PartConverter {
       throw new GenAiFieldMissingException("GenAI part cannot be null");
     }
     ImmutableMap.Builder<String, Object> metadata = ImmutableMap.builder();
+    // Copied first, so the keys this converter puts win over a peer's copied ones.
+    part.partMetadata().ifPresent(metadata::putAll);
     if (isPartial) {
       metadata.put(A2AMetadataKey.PARTIAL.getType(), true);
     }
-    part.partMetadata().ifPresent(metadata::putAll);
 
     if (part.text().isPresent()) {
       addValueIfPresent(metadata, "thought", part.thought());
@@ -632,7 +633,7 @@ public final class PartConverter {
     }
 
     if (part.inlineData().isPresent() && isDataPartInlineData(part.inlineData().get())) {
-      return inlineDataToA2ADataPart(part.inlineData().get(), metadata.buildOrThrow());
+      return inlineDataToA2ADataPart(part.inlineData().get(), metadata.buildKeepingLast());
     }
 
     if (part.fileData().isPresent() || part.inlineData().isPresent()) {
@@ -669,7 +670,7 @@ public final class PartConverter {
       String uri = fileData.fileUri().orElse(null);
       String mime = fileData.mimeType().orElse(null);
       String name = fileData.displayName().orElse(null);
-      return new FilePart(new FileWithUri(mime, name, uri), metadata.buildOrThrow());
+      return new FilePart(new FileWithUri(mime, name, uri), metadata.buildKeepingLast());
     }
     Blob blob = part.inlineData().get();
     byte[] bytes = blob.data().orElse(null);
@@ -677,7 +678,7 @@ public final class PartConverter {
     addValueIfPresent(metadata, "video_metadata", part.videoMetadata());
     return new FilePart(
         new FileWithBytes(blob.mimeType().orElse(null), blob.displayName().orElse(null), encoded),
-        metadata.buildOrThrow());
+        metadata.buildKeepingLast());
   }
 
   /**
