@@ -17,6 +17,7 @@
 package com.google.adk.a2a.converters;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
@@ -1142,6 +1143,138 @@ public class PartConverterTest {
 
     assertThat(result.getMetadata())
         .containsExactly("adk_type", "function_call", "adk_partial", true, "extra", "kept");
+  }
+
+  @Test
+  public void fromGenaiPart_typedPartsWithThoughtSignature_sendItInBase64() {
+    byte[] signature = {(byte) 0xfb, (byte) 0xff};
+    ImmutableMap<String, Part> parts =
+        ImmutableMap.of(
+            "function_call",
+            Part.builder()
+                .functionCall(FunctionCall.builder().name("fn").id("c1").build())
+                .thoughtSignature(signature)
+                .build(),
+            "function_response",
+            Part.builder()
+                .functionResponse(FunctionResponse.builder().name("fn").id("c1").build())
+                .thoughtSignature(signature)
+                .build(),
+            "executable_code",
+            Part.builder()
+                .executableCode(ExecutableCode.builder().code("print(1)").build())
+                .thoughtSignature(signature)
+                .build(),
+            "code_execution_result",
+            Part.builder()
+                .codeExecutionResult(CodeExecutionResult.builder().output("1").build())
+                .thoughtSignature(signature)
+                .build(),
+            "tool_call",
+            Part.builder()
+                .toolCall(ToolCall.builder().id("t1").build())
+                .thoughtSignature(signature)
+                .build(),
+            "tool_response",
+            Part.builder()
+                .toolResponse(ToolResponse.builder().id("t1").build())
+                .thoughtSignature(signature)
+                .build());
+
+    parts.forEach((type, part) ->
+        assertThat(PartConverter.fromGenaiPart(part, false).getMetadata())
+            .containsExactly("adk_type", type, "adk_thought_signature", "+/8="));
+  }
+
+  @Test
+  public void toGenaiPart_typedPartsWithThoughtSignature_restoreIt() {
+    ImmutableList<DataPart> received =
+        ImmutableList.of(
+            new DataPart(
+                ImmutableMap.of("name", "fn", "id", "c1"),
+                ImmutableMap.of("adk_type", "function_call", "adk_thought_signature", "+/8=")),
+            new DataPart(
+                ImmutableMap.of("name", "fn", "id", "c1", "response", ImmutableMap.of()),
+                ImmutableMap.of("adk_type", "function_response", "adk_thought_signature", "+/8=")),
+            new DataPart(
+                ImmutableMap.of("code", "print(1)", "language", "PYTHON"),
+                ImmutableMap.of("adk_type", "executable_code", "adk_thought_signature", "+/8=")),
+            new DataPart(
+                ImmutableMap.of("outcome", "OUTCOME_OK", "output", "1"),
+                ImmutableMap.of(
+                    "adk_type", "code_execution_result", "adk_thought_signature", "+/8=")),
+            new DataPart(
+                ImmutableMap.of("id", "t1"),
+                ImmutableMap.of("adk_type", "tool_call", "adk_thought_signature", "+/8=")),
+            new DataPart(
+                ImmutableMap.of("id", "t1", "response", ImmutableMap.of()),
+                ImmutableMap.of("adk_type", "tool_response", "adk_thought_signature", "+/8=")));
+
+    for (DataPart dataPart : received) {
+      Part result = PartConverter.toGenaiPart(dataPart);
+
+      Object type = dataPart.getMetadata().get("adk_type");
+      assertWithMessage("%s", type)
+          .that(result.thoughtSignature())
+          .hasValue(new byte[] {(byte) 0xfb, (byte) 0xff});
+      assertWithMessage("%s", type)
+          .that(result.partMetadata())
+          .hasValue(ImmutableMap.of("adk_type", type));
+      // Sent on, the part carries the signature once.
+      assertWithMessage("%s", type)
+          .that(PartConverter.fromGenaiPart(result, false).getMetadata())
+          .containsEntry("adk_thought_signature", "+/8=");
+    }
+  }
+
+  @Test
+  public void toGenaiPart_withInvalidThoughtSignature_dropsItAndLogsNoPeerData() {
+    DataPart dataPart =
+        new DataPart(
+            ImmutableMap.of("name", "fn", "id", "c1"),
+            ImmutableMap.of(
+                "adk_type",
+                "function_call",
+                "adk_thought_signature",
+                "not base64! " + PEER_SECRET));
+
+    Part result = PartConverter.toGenaiPart(dataPart);
+
+    assertThat(result.functionCall()).isPresent();
+    assertThat(result.thoughtSignature()).isEmpty();
+    // Not sent on either.
+    assertThat(PartConverter.fromGenaiPart(result, false).getMetadata())
+        .doesNotContainKey("adk_thought_signature");
+    assertThat(RecordingLogs.entries())
+        .containsExactly(
+            new RecordingLogs.Entry(
+                Level.WARN, "Ignoring a thought signature that is not valid base64", null));
+  }
+
+  @Test
+  public void toGenaiPart_withNonStringThoughtSignature_dropsIt() {
+    DataPart dataPart =
+        new DataPart(
+            ImmutableMap.of("name", "fn", "id", "c1"),
+            ImmutableMap.of("adk_type", "function_call", "adk_thought_signature", 42));
+
+    Part result = PartConverter.toGenaiPart(dataPart);
+
+    assertThat(result.thoughtSignature()).isEmpty();
+    assertThat(PartConverter.fromGenaiPart(result, false).getMetadata())
+        .doesNotContainKey("adk_thought_signature");
+  }
+
+  @Test
+  public void toGenaiPart_untypedDataPartWithThoughtSignature_ignoresIt() {
+    DataPart dataPart =
+        new DataPart(
+            ImmutableMap.of("key", "value"), ImmutableMap.of("adk_thought_signature", "+/8="));
+
+    Part result = PartConverter.toGenaiPart(dataPart);
+
+    assertThat(result.inlineData()).isPresent();
+    assertThat(result.thoughtSignature()).isEmpty();
   }
 
   @Test

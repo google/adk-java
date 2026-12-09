@@ -82,6 +82,7 @@ public final class PartConverter {
   public static final String A2A_DATA_PART_END_TAG = "</a2a_datapart_json>";
   public static final String A2A_DATA_PART_TEXT_MIME_TYPE = "text/plain";
 
+  private static final String THOUGHT_SIGNATURE_KEY = "adk_thought_signature";
   private static final int MAX_PLACEHOLDER_VALUE_LENGTH = 128;
   private static final ImmutableSet<String> LOGGED_URI_SCHEMES =
       ImmutableSet.of("gs", "https", "http", "file", "data", "ftp", "s3");
@@ -285,10 +286,7 @@ public final class PartConverter {
           com.google.genai.types.Part.builder()
               .functionCall(
                   FunctionCall.builder().name(functionName).id(functionId).args(args).build());
-      if (!metadata.isEmpty()) {
-        builder.partMetadata(metadata);
-      }
-      return builder.build();
+      return withSignatureAndMetadata(builder, metadata);
     }
 
     if (metadataType.equals(A2ADataPartMetadataType.FUNCTION_RESPONSE.getType())) {
@@ -303,10 +301,7 @@ public final class PartConverter {
                       .id(functionId)
                       .response(response)
                       .build());
-      if (!metadata.isEmpty()) {
-        builder.partMetadata(metadata);
-      }
-      return builder.build();
+      return withSignatureAndMetadata(builder, metadata);
     }
 
     if (metadataType.equals(A2ADataPartMetadataType.EXECUTABLE_CODE.getType())) {
@@ -318,10 +313,7 @@ public final class PartConverter {
           com.google.genai.types.Part.builder()
               .executableCode(
                   ExecutableCode.builder().code(code).language(new Language(language)).build());
-      if (!metadata.isEmpty()) {
-        builder.partMetadata(metadata);
-      }
-      return builder.build();
+      return withSignatureAndMetadata(builder, metadata);
     }
 
     if (metadataType.equals(A2ADataPartMetadataType.CODE_EXECUTION_RESULT.getType())) {
@@ -335,24 +327,17 @@ public final class PartConverter {
                       .outcome(new Outcome(outcome))
                       .output(output)
                       .build());
-      if (!metadata.isEmpty()) {
-        builder.partMetadata(metadata);
-      }
-      return builder.build();
+      return withSignatureAndMetadata(builder, metadata);
     }
 
     if (metadataType.equals(A2ADataPartMetadataType.TOOL_CALL.getType())) {
-      return Part.builder()
-          .toolCall(decodeData(data, ToolCall.class))
-          .partMetadata(metadata)
-          .build();
+      return withSignatureAndMetadata(
+          Part.builder().toolCall(decodeData(data, ToolCall.class)), metadata);
     }
 
     if (metadataType.equals(A2ADataPartMetadataType.TOOL_RESPONSE.getType())) {
-      return Part.builder()
-          .toolResponse(decodeData(data, ToolResponse.class))
-          .partMetadata(metadata)
-          .build();
+      return withSignatureAndMetadata(
+          Part.builder().toolResponse(decodeData(data, ToolResponse.class)), metadata);
     }
 
     logIfUnlabelledControlPayload(data, metadataType);
@@ -373,6 +358,34 @@ public final class PartConverter {
       // The exception can quote the payload, so only its type is kept.
       throw new IllegalArgumentException(
           "Failed to serialize DataPart payload (" + e.getClass().getSimpleName() + ")");
+    }
+  }
+
+  /**
+   * Builds a typed part after moving any valid thought signature from {@code metadata} onto the
+   * part and attaching the remaining entries as part metadata.
+   */
+  private static Part withSignatureAndMetadata(Part.Builder builder, Map<String, Object> metadata) {
+    removeThoughtSignature(metadata).ifPresent(builder::thoughtSignature);
+    if (!metadata.isEmpty()) {
+      builder.partMetadata(metadata);
+    }
+    return builder.build();
+  }
+
+  /**
+   * Removes the base64 thought signature from {@code metadata} and decodes it, if it is valid. An
+   * invalid one is dropped, so it is not sent on.
+   */
+  private static Optional<byte[]> removeThoughtSignature(Map<String, Object> metadata) {
+    if (!(metadata.remove(THOUGHT_SIGNATURE_KEY) instanceof String encoded)) {
+      return Optional.empty();
+    }
+    try {
+      return Optional.of(Base64.getDecoder().decode(encoded));
+    } catch (IllegalArgumentException e) {
+      logger.warn("Ignoring a thought signature that is not valid base64");
+      return Optional.empty();
     }
   }
 
@@ -640,6 +653,10 @@ public final class PartConverter {
       return filePartToA2A(part, metadata);
     }
 
+    // A typed data part carries the part's thought signature, as in ADK Python and Kotlin.
+    part.thoughtSignature()
+        .ifPresent(signature ->
+            metadata.put(THOUGHT_SIGNATURE_KEY, Base64.getEncoder().encodeToString(signature)));
     if (part.functionCall().isPresent()) {
       return createDataPartFromFunctionCall(part.functionCall().get(), metadata);
     }
