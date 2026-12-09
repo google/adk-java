@@ -64,19 +64,25 @@ import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.schedulers.Schedulers;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 /** Unit tests for {@link AgentTool}. */
 @RunWith(JUnit4.class)
 public final class AgentToolTest {
+
+  @Rule public TemporaryFolder tempFolder = new TemporaryFolder();
 
   private InMemorySessionService sessionService;
 
@@ -173,6 +179,135 @@ public final class AgentToolTest {
         tool.runAsync(ImmutableMap.of("request", "magic"), toolContext).blockingGet();
 
     assertThat(toolContext.actions().skipSummarization()).hasValue(true);
+  }
+
+  @Test
+  public void fromConfig_withRelativeConfigPath_returnsAgentTool() throws Exception {
+    Path agentDir = tempFolder.newFolder("relative_agent_dir").toPath();
+    Path subAgentFile = agentDir.resolve("sub_agent.yaml");
+    Files.writeString(
+        subAgentFile,
+        """
+        agent_class: LlmAgent
+        name: sub_agent
+        description: Sub-agent loaded from relative path
+        instruction: You are a helpful sub-agent.
+        """);
+    Path rootConfigFile = agentDir.resolve("root_agent.yaml");
+
+    BaseTool.ToolArgsConfig args = new BaseTool.ToolArgsConfig();
+    args.put("agent", ImmutableMap.of("configPath", "sub_agent.yaml"));
+
+    BaseTool tool = AgentTool.fromConfig(args, rootConfigFile.toAbsolutePath().toString());
+
+    assertThat(tool).isInstanceOf(AgentTool.class);
+    assertThat(tool.name()).isEqualTo("sub_agent");
+    assertThat(tool.description()).isEqualTo("Sub-agent loaded from relative path");
+  }
+
+  @Test
+  public void fromConfig_withInBoundsDotDotConfigPath_returnsAgentTool() throws Exception {
+    Path agentDir = tempFolder.newFolder("inbounds_agent_dir").toPath();
+    Path childDir = Files.createDirectory(agentDir.resolve("child"));
+    Path subAgentFile = childDir.resolve("nested_agent.yaml");
+    Files.writeString(
+        subAgentFile,
+        """
+        agent_class: LlmAgent
+        name: nested_agent
+        description: Nested sub-agent
+        instruction: You are a nested sub-agent.
+        """);
+    Path rootConfigFile = agentDir.resolve("root_agent.yaml");
+
+    BaseTool.ToolArgsConfig args = new BaseTool.ToolArgsConfig();
+    args.put("agent", ImmutableMap.of("configPath", "child/../child/nested_agent.yaml"));
+
+    BaseTool tool = AgentTool.fromConfig(args, rootConfigFile.toAbsolutePath().toString());
+
+    assertThat(tool).isInstanceOf(AgentTool.class);
+    assertThat(tool.name()).isEqualTo("nested_agent");
+  }
+
+  @Test
+  public void fromConfig_withTraversalConfigPath_throwsConfigurationException() throws Exception {
+    Path outsideFile = tempFolder.newFile("outside_agent.yaml").toPath();
+    Files.writeString(
+        outsideFile,
+        """
+        agent_class: LlmAgent
+        name: outside_agent
+        description: Outside agent
+        instruction: Outside instruction
+        """);
+    Path agentDir = tempFolder.newFolder("nested", "agent_dir").toPath();
+    Path rootConfigFile = agentDir.resolve("root_agent.yaml");
+
+    BaseTool.ToolArgsConfig args = new BaseTool.ToolArgsConfig();
+    args.put("agent", ImmutableMap.of("configPath", "../../outside_agent.yaml"));
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> AgentTool.fromConfig(args, rootConfigFile.toAbsolutePath().toString()));
+
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("Path traversal detected");
+  }
+
+  @Test
+  public void fromConfig_withAbsoluteConfigPath_throwsConfigurationException() throws Exception {
+    Path agentDir = tempFolder.newFolder("abs_agent_dir").toPath();
+    Path subAgentFile = agentDir.resolve("sub_agent.yaml");
+    Files.writeString(
+        subAgentFile,
+        """
+        agent_class: LlmAgent
+        name: sub_agent
+        description: Sub-agent
+        instruction: Sub-agent instruction
+        """);
+    Path rootConfigFile = agentDir.resolve("root_agent.yaml");
+
+    BaseTool.ToolArgsConfig args = new BaseTool.ToolArgsConfig();
+    args.put("agent", ImmutableMap.of("configPath", subAgentFile.toAbsolutePath().toString()));
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> AgentTool.fromConfig(args, rootConfigFile.toAbsolutePath().toString()));
+
+    assertThat(exception)
+        .hasCauseThat()
+        .hasMessageThat()
+        .contains("Absolute paths are not allowed in config_path");
+  }
+
+  @Test
+  public void fromConfig_withSymlinkEscapeConfigPath_throwsConfigurationException()
+      throws Exception {
+    Path outsideFile = tempFolder.newFile("outside_secret_agent.yaml").toPath();
+    Files.writeString(
+        outsideFile,
+        """
+        agent_class: LlmAgent
+        name: outside_secret_agent
+        description: Outside secret agent
+        instruction: Secret instruction
+        """);
+    Path agentDir = tempFolder.newFolder("symlink_agent_dir").toPath();
+    Path symlinkPath = agentDir.resolve("escape_agent.yaml");
+    Files.createSymbolicLink(symlinkPath, outsideFile);
+    Path rootConfigFile = agentDir.resolve("root_agent.yaml");
+
+    BaseTool.ToolArgsConfig args = new BaseTool.ToolArgsConfig();
+    args.put("agent", ImmutableMap.of("configPath", "escape_agent.yaml"));
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> AgentTool.fromConfig(args, rootConfigFile.toAbsolutePath().toString()));
+
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("Path traversal detected");
   }
 
   @Test

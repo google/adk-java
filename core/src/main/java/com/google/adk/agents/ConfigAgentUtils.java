@@ -29,10 +29,16 @@ import com.google.common.collect.ImmutableMap;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemLoopException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
@@ -56,6 +62,8 @@ public final class ConfigAgentUtils {
               ParallelAgent.class, ParallelAgentConfig.class,
               LoopAgent.class, LoopAgentConfig.class);
 
+  private static final int MAX_SYMLINK_DEPTH = 40;
+
   private ConfigAgentUtils() {}
 
   /**
@@ -63,11 +71,13 @@ public final class ConfigAgentUtils {
    *
    * @param builder The agent builder.
    * @param config The agent configuration.
-   * @param configAbsPath The absolute path to the config file (for resolving relative paths).
-   * @throws ConfigurationException if the configuration is invalid.
+   * @param configAbsPath The path to the parent config file, which may be null only when no
+   *     subagent uses {@code config_path}.
+   * @throws ConfigurationException if the configuration is invalid, including absolute or
+   *     out-of-directory {@code config_path} values.
    */
   public static void resolveAndSetCommonAgentFields(
-      BaseAgent.Builder<?> builder, BaseAgentConfig config, String configAbsPath)
+      BaseAgent.Builder<?> builder, BaseAgentConfig config, @Nullable String configAbsPath)
       throws ConfigurationException {
     if (config.name() == null || config.name().trim().isEmpty()) {
       throw new ConfigurationException("Agent name is required");
@@ -182,13 +192,16 @@ public final class ConfigAgentUtils {
    * Resolves subagent configurations into actual BaseAgent instances. This method is used by
    * concrete agent implementations to resolve their subagents.
    *
-   * @param subAgentConfigs The list of subagent configurations
-   * @param configAbsPath The absolute path to the parent config file for resolving relative paths
-   * @return A list of resolved BaseAgent instances
-   * @throws ConfigurationException if any subagent fails to resolve
+   * @param subAgentConfigs The list of subagent configurations.
+   * @param configAbsPath The path to the parent config file, which may be null only when no
+   *     subagent uses {@code config_path}.
+   * @return A list of resolved BaseAgent instances.
+   * @throws ConfigurationException if any subagent fails to resolve, including absolute or
+   *     out-of-directory {@code config_path} values.
    */
   public static ImmutableList<BaseAgent> resolveSubAgents(
-      List<BaseAgentConfig.AgentRefConfig> subAgentConfigs, String configAbsPath)
+      @Nullable List<BaseAgentConfig.AgentRefConfig> subAgentConfigs,
+      @Nullable String configAbsPath)
       throws ConfigurationException {
 
     if (subAgentConfigs == null || subAgentConfigs.isEmpty()) {
@@ -196,11 +209,9 @@ public final class ConfigAgentUtils {
     }
 
     List<BaseAgent> resolvedSubAgents = new ArrayList<>();
-    Path configDir = Paths.get(configAbsPath).getParent();
-
     for (BaseAgentConfig.AgentRefConfig subAgentConfig : subAgentConfigs) {
       try {
-        BaseAgent subAgent = resolveSubAgent(subAgentConfig, configDir);
+        BaseAgent subAgent = resolveSubAgent(subAgentConfig, configAbsPath);
         resolvedSubAgents.add(subAgent);
         logger.debug("Successfully resolved subagent: {}", subAgent.name());
       } catch (Exception e) {
@@ -216,16 +227,17 @@ public final class ConfigAgentUtils {
   /**
    * Resolves a single subagent configuration into a BaseAgent instance.
    *
-   * @param subAgentConfig The subagent configuration
-   * @param configDir The directory containing the parent config file
-   * @return The resolved BaseAgent instance
-   * @throws ConfigurationException if the subagent cannot be resolved
+   * @param subAgentConfig The subagent configuration.
+   * @param configAbsPath The path to the parent config file, if available.
+   * @return The resolved BaseAgent instance.
+   * @throws ConfigurationException if the subagent cannot be resolved.
    */
   private static BaseAgent resolveSubAgent(
-      BaseAgentConfig.AgentRefConfig subAgentConfig, Path configDir) throws ConfigurationException {
+      BaseAgentConfig.AgentRefConfig subAgentConfig, @Nullable String configAbsPath)
+      throws ConfigurationException {
 
     if (subAgentConfig.configPath() != null && !subAgentConfig.configPath().trim().isEmpty()) {
-      return resolveSubAgentFromConfigPath(subAgentConfig, configDir);
+      return resolveSubAgentFromConfigPath(subAgentConfig, configAbsPath);
     }
 
     // Check for programmatic references (only 'code' is supported)
@@ -244,40 +256,134 @@ public final class ConfigAgentUtils {
 
   /** Resolves a subagent from a configuration file path. */
   private static BaseAgent resolveSubAgentFromConfigPath(
-      BaseAgentConfig.AgentRefConfig subAgentConfig, Path configDir) throws ConfigurationException {
-
+      BaseAgentConfig.AgentRefConfig subAgentConfig, @Nullable String configAbsPath)
+      throws ConfigurationException {
+    Path configDir = parseParentConfigDir(configAbsPath);
     String configPath = subAgentConfig.configPath().trim();
-    Path subAgentConfigPath;
+    Path rawConfigPath = parseRelativeConfigPath(configPath);
+    Path realBaseDir = resolveRealBaseDir(configDir, rawConfigPath, configPath);
+    Path realConfigPath = resolveContainedRealConfigPath(realBaseDir, rawConfigPath, configPath);
+    return fromConfig(realConfigPath.toString());
+  }
 
-    if (Path.of(configPath).isAbsolute()) {
-      subAgentConfigPath = Path.of(configPath);
-    } else {
-      subAgentConfigPath = configDir.resolve(configPath);
-    }
-
-    // Warn when the resolved config path escapes the agent's base directory. For backward
-    // compatibility this is still allowed, but the behavior is deprecated and will be disallowed
-    // in a future release.
-    Path resolvedConfigPath = subAgentConfigPath.normalize().toAbsolutePath();
-    Path baseDir = configDir.normalize().toAbsolutePath();
-    if (!resolvedConfigPath.startsWith(baseDir)) {
-      logger.warn(
-          "AgentTool config_path '{}' accesses a path outside the agent base directory; this"
-              + " behavior is deprecated and will be disallowed in a future release.",
-          configPath);
-    }
-
-    if (!Files.exists(subAgentConfigPath)) {
-      throw new ConfigurationException("Subagent config file not found: " + subAgentConfigPath);
-    }
-
-    try {
-      // Recursive call to load the subagent from its config file
-      return fromConfig(subAgentConfigPath.toString());
-    } catch (Exception e) {
+  private static Path parseParentConfigDir(@Nullable String configAbsPath)
+      throws ConfigurationException {
+    if (configAbsPath == null || configAbsPath.isBlank()) {
       throw new ConfigurationException(
-          "Failed to load subagent from config: " + subAgentConfigPath, e);
+          "Cannot resolve config_path without a valid parent config directory");
     }
+    Path configDir;
+    try {
+      configDir = Path.of(configAbsPath).getParent();
+    } catch (InvalidPathException e) {
+      throw new ConfigurationException("Invalid parent config path", e);
+    }
+    if (configDir == null) {
+      throw new ConfigurationException(
+          "Cannot resolve config_path without a valid parent config directory");
+    }
+    return configDir;
+  }
+
+  private static Path parseRelativeConfigPath(String configPath) throws ConfigurationException {
+    Path rawConfigPath;
+    try {
+      rawConfigPath = Path.of(configPath);
+    } catch (InvalidPathException e) {
+      throw new ConfigurationException("Invalid config_path: " + configPath, e);
+    }
+    if (rawConfigPath.isAbsolute() || rawConfigPath.getRoot() != null) {
+      throw new ConfigurationException(
+          "Absolute paths are not allowed in config_path: " + configPath);
+    }
+    return rawConfigPath;
+  }
+
+  private static Path resolveRealBaseDir(Path configDir, Path rawConfigPath, String configPath)
+      throws ConfigurationException {
+    try {
+      return configDir.toRealPath();
+    } catch (NoSuchFileException e) {
+      Path baseDir = configDir.toAbsolutePath().normalize();
+      Path normalizedTarget = configDir.resolve(rawConfigPath).toAbsolutePath().normalize();
+      if (!normalizedTarget.startsWith(baseDir)) {
+        throw pathTraversalException(configPath);
+      }
+      throw new ConfigurationException("Config file not found for config_path: " + configPath, e);
+    } catch (IOException e) {
+      throw new ConfigurationException("Failed to resolve config_path: " + configPath, e);
+    }
+  }
+
+  private static Path resolveContainedRealConfigPath(
+      Path realBaseDir, Path rawConfigPath, String configPath) throws ConfigurationException {
+    Path subAgentConfigPath = realBaseDir.resolve(rawConfigPath);
+    Path realConfigPath;
+    try {
+      realConfigPath = subAgentConfigPath.toRealPath();
+    } catch (FileSystemLoopException e) {
+      throw new ConfigurationException("Failed to resolve config_path: " + configPath, e);
+    } catch (IOException e) {
+      // Resolve through symlinks on failure too so errors do not reveal outside paths.
+      Path canonicalPath;
+      try {
+        canonicalPath = resolveCanonicalPathForMissingTarget(subAgentConfigPath, configPath);
+      } catch (IOException resolveError) {
+        throw new ConfigurationException(
+            "Failed to resolve config_path: " + configPath, resolveError);
+      }
+      if (!canonicalPath.startsWith(realBaseDir)) {
+        throw pathTraversalException(configPath);
+      }
+      if (e instanceof NoSuchFileException) {
+        throw new ConfigurationException("Config file not found for config_path: " + configPath, e);
+      }
+      throw new ConfigurationException("Failed to resolve config_path: " + configPath, e);
+    }
+    if (!realConfigPath.startsWith(realBaseDir)) {
+      throw pathTraversalException(configPath);
+    }
+    return realConfigPath;
+  }
+
+  private static Path resolveCanonicalPathForMissingTarget(Path target, String configPath)
+      throws IOException, ConfigurationException {
+    Path cur = target.toAbsolutePath();
+    for (int depth = 0; depth < MAX_SYMLINK_DEPTH; depth++) {
+      Deque<Path> missingSegments = new ArrayDeque<>();
+      while (cur != null && !Files.exists(cur, LinkOption.NOFOLLOW_LINKS)) {
+        Path fileName = cur.getFileName();
+        if (fileName != null) {
+          missingSegments.addFirst(fileName);
+        }
+        cur = cur.getParent();
+      }
+      if (cur == null) {
+        throw new IOException("No existing ancestor for config_path: " + configPath);
+      }
+      if (Files.isSymbolicLink(cur)) {
+        Path linkTarget = Files.readSymbolicLink(cur);
+        Path parent = cur.getParent();
+        Path resolved = parent != null ? parent.toRealPath().resolve(linkTarget) : linkTarget;
+        for (Path segment : missingSegments) {
+          resolved = resolved.resolve(segment);
+        }
+        cur = resolved.toAbsolutePath();
+        continue;
+      }
+      Path canonical = cur.toRealPath();
+      for (Path segment : missingSegments) {
+        canonical = canonical.resolve(segment);
+      }
+      return canonical.normalize();
+    }
+    throw new ConfigurationException(
+        "Failed to resolve config_path (too many levels of symbolic links): " + configPath);
+  }
+
+  private static ConfigurationException pathTraversalException(String configPath) {
+    return new ConfigurationException(
+        "Path traversal detected: config_path resolves outside the agent directory: " + configPath);
   }
 
   /**

@@ -36,6 +36,7 @@ import io.reactivex.rxjava3.core.Maybe;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.Rule;
@@ -1382,10 +1383,8 @@ public final class ConfigAgentUtilsTest {
   }
 
   @Test
-  public void resolveSubAgents_withAbsoluteConfigPath_resolvesSuccessfully()
-      throws IOException, ConfigurationException {
-    // For backward compatibility an absolute config_path is still honored (it now logs a
-    // deprecation warning rather than being rejected).
+  public void resolveSubAgents_withAbsoluteConfigPath_throwsConfigurationException()
+      throws IOException {
     File subAgentFile = tempFolder.newFile("absolute_sub_agent.yaml");
     Files.writeString(
         subAgentFile.toPath(),
@@ -1397,7 +1396,8 @@ public final class ConfigAgentUtilsTest {
         """);
     String absoluteConfigPath = subAgentFile.getAbsolutePath();
 
-    File mainAgentFile = tempFolder.newFile("main_agent_absolute.yaml");
+    File agentDir = tempFolder.newFolder("abs_outside_agent_dir");
+    File mainAgentFile = new File(agentDir, "main_agent_absolute.yaml");
     Files.writeString(
         mainAgentFile.toPath(),
         String.format(
@@ -1412,19 +1412,56 @@ public final class ConfigAgentUtilsTest {
             """,
             absoluteConfigPath));
 
-    BaseAgent mainAgent = ConfigAgentUtils.fromConfig(mainAgentFile.getAbsolutePath());
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.fromConfig(mainAgentFile.getAbsolutePath()));
 
-    assertThat(mainAgent.name()).isEqualTo("main_agent");
-    assertThat(mainAgent.subAgents()).hasSize(1);
-    assertThat(mainAgent.subAgents().get(0).name()).isEqualTo("absolute_sub_agent");
+    assertThat(collectMessages(exception))
+        .contains("Absolute paths are not allowed in config_path");
   }
 
   @Test
-  public void resolveSubAgents_withTraversalConfigPath_resolvesSuccessfully()
-      throws IOException, ConfigurationException {
-    // For backward compatibility a config_path that escapes the agent directory via "../../" is
-    // still honored (it now logs a deprecation warning rather than being rejected). The agent
-    // config lives in a nested subdirectory so that "../../" escapes the agent directory.
+  public void resolveSubAgents_withAbsoluteConfigPathInsideBaseDir_throwsConfigurationException()
+      throws IOException {
+    File agentDir = tempFolder.newFolder("agent_dir");
+    File subAgentFile = new File(agentDir, "sub_agent.yaml");
+    Files.writeString(
+        subAgentFile.toPath(),
+        """
+        agent_class: LlmAgent
+        name: sub_agent
+        description: A subagent inside baseDir referenced by an absolute path
+        instruction: You are a helpful subagent
+        """);
+
+    File mainAgentFile = new File(agentDir, "main_agent.yaml");
+    Files.writeString(
+        mainAgentFile.toPath(),
+        String.format(
+            """
+            agent_class: LlmAgent
+            name: main_agent
+            description: Main agent referencing an absolute config_path inside baseDir
+            instruction: You are a main agent
+            sub_agents:
+              - name: sub_agent
+                config_path: %s
+            """,
+            subAgentFile.getAbsolutePath()));
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.fromConfig(mainAgentFile.getAbsolutePath()));
+
+    assertThat(collectMessages(exception))
+        .contains("Absolute paths are not allowed in config_path");
+  }
+
+  @Test
+  public void resolveSubAgents_withTraversalConfigPath_throwsConfigurationException()
+      throws IOException {
     File subAgentFile = tempFolder.newFile("outside_sub_agent.yaml");
     Files.writeString(
         subAgentFile.toPath(),
@@ -1449,11 +1486,623 @@ public final class ConfigAgentUtilsTest {
             config_path: ../../outside_sub_agent.yaml
         """);
 
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.fromConfig(mainAgentFile.getAbsolutePath()));
+
+    assertThat(collectMessages(exception)).contains("Path traversal detected");
+
+    // Sibling folder sharing baseDir's name prefix must also be rejected.
+    Path siblingDir = Files.createDirectory(agentDir.toPath().resolveSibling("agents_sibling"));
+    Files.writeString(siblingDir.resolve("secret.yaml"), "agent_class: LlmAgent\nname: secret\n");
+    BaseAgentConfig.AgentRefConfig siblingRef = new BaseAgentConfig.AgentRefConfig();
+    siblingRef.setConfigPath("../agents_sibling/secret.yaml");
+    ConfigurationException siblingEx =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.resolveSubAgents(
+                    ImmutableList.of(siblingRef), mainAgentFile.getAbsolutePath()));
+    assertThat(collectMessages(siblingEx)).contains("Path traversal detected");
+  }
+
+  @Test
+  public void resolveSubAgents_withNonExistentTraversalConfigPath_throwsTraversalError()
+      throws IOException {
+    File agentDir = tempFolder.newFolder("nested_missing", "agents");
+    File mainAgentFile = new File(agentDir, "main_agent_missing_traversal.yaml");
+    Files.writeString(
+        mainAgentFile.toPath(),
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent referencing a non-existent traversal config_path
+        instruction: You are a main agent
+        sub_agents:
+          - name: missing_outside
+            config_path: ../../does_not_exist.yaml
+        """);
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.fromConfig(mainAgentFile.getAbsolutePath()));
+
+    String messages = collectMessages(exception);
+    assertThat(messages).contains("Path traversal detected");
+    assertThat(messages).doesNotContain("not found");
+  }
+
+  @Test
+  public void resolveSubAgents_withSymlinkOutsideBaseDir_throwsConfigurationException()
+      throws IOException {
+    File outsideFile = tempFolder.newFile("outside_secret.yaml");
+    Files.writeString(
+        outsideFile.toPath(),
+        """
+        agent_class: LlmAgent
+        name: outside_secret
+        description: Secret agent outside baseDir
+        instruction: You are a secret agent
+        """);
+
+    File agentDir = tempFolder.newFolder("symlink_escape_dir");
+    Path symlinkPath = agentDir.toPath().resolve("escape_link.yaml");
+    Files.createSymbolicLink(symlinkPath, outsideFile.toPath());
+
+    File mainAgentFile = new File(agentDir, "main_agent.yaml");
+    Files.writeString(
+        mainAgentFile.toPath(),
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent referencing a symlink pointing outside baseDir
+        instruction: You are a main agent
+        sub_agents:
+          - name: outside_secret
+            config_path: escape_link.yaml
+        """);
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.fromConfig(mainAgentFile.getAbsolutePath()));
+
+    assertThat(collectMessages(exception)).contains("Path traversal detected");
+  }
+
+  @Test
+  public void resolveSubAgents_withSymlinkInsideBaseDir_resolvesSuccessfully()
+      throws IOException, ConfigurationException {
+    File agentDir = tempFolder.newFolder("symlink_inside_dir");
+    File realSubAgent = new File(agentDir, "real_sub_agent.yaml");
+    Files.writeString(
+        realSubAgent.toPath(),
+        """
+        agent_class: LlmAgent
+        name: real_sub_agent
+        description: A subagent inside baseDir
+        instruction: You are a helpful subagent
+        """);
+
+    Path symlinkPath = agentDir.toPath().resolve("alias_sub_agent.yaml");
+    Files.createSymbolicLink(symlinkPath, realSubAgent.toPath());
+
+    File mainAgentFile = new File(agentDir, "main_agent.yaml");
+    Files.writeString(
+        mainAgentFile.toPath(),
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent referencing an in-bounds symlink
+        instruction: You are a main agent
+        sub_agents:
+          - name: real_sub_agent
+            config_path: alias_sub_agent.yaml
+        """);
+
     BaseAgent mainAgent = ConfigAgentUtils.fromConfig(mainAgentFile.getAbsolutePath());
 
-    assertThat(mainAgent.name()).isEqualTo("main_agent");
     assertThat(mainAgent.subAgents()).hasSize(1);
-    assertThat(mainAgent.subAgents().get(0).name()).isEqualTo("outside_sub_agent");
+    assertThat(mainAgent.subAgents().get(0).name()).isEqualTo("real_sub_agent");
+  }
+
+  @Test
+  public void resolveSubAgents_withSymlinkDirAndDotDotInsideBaseDir_loadsSymlinkRelativeTarget()
+      throws IOException, ConfigurationException {
+    Path agentDir = tempFolder.newFolder("symlink_dir_inbounds").toPath();
+    Path subDir = Files.createDirectory(agentDir.resolve("sub"));
+    Path deepDir = Files.createDirectory(subDir.resolve("deep"));
+    Files.createSymbolicLink(agentDir.resolve("shortcut"), deepDir);
+
+    Files.writeString(
+        agentDir.resolve("target.yaml"),
+        """
+        agent_class: LlmAgent
+        name: decoy_root_target
+        description: Decoy at baseDir root
+        instruction: Decoy
+        """);
+    Files.writeString(
+        subDir.resolve("target.yaml"),
+        """
+        agent_class: LlmAgent
+        name: real_sub_target
+        description: Real target inside sub
+        instruction: Real
+        """);
+    Path mainAgentFile = agentDir.resolve("main_agent.yaml");
+    Files.writeString(
+        mainAgentFile,
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent
+        instruction: Main
+        sub_agents:
+          - name: target
+            config_path: shortcut/../target.yaml
+        """);
+
+    BaseAgent mainAgent = ConfigAgentUtils.fromConfig(mainAgentFile.toString());
+
+    assertThat(mainAgent.subAgents()).hasSize(1);
+    assertThat(mainAgent.subAgents().get(0).name()).isEqualTo("real_sub_target");
+  }
+
+  @Test
+  public void resolveSubAgents_withSymlinkDirAndDotDotEscapingBaseDir_throwsTraversalError()
+      throws IOException {
+    Path outsideDir = tempFolder.newFolder("outside_nested_root").toPath();
+    Path outsideNestedDir = Files.createDirectory(outsideDir.resolve("nested"));
+    Files.writeString(
+        outsideDir.resolve("secret.yaml"),
+        """
+        agent_class: LlmAgent
+        name: outside_secret
+        description: Outside secret
+        instruction: Secret
+        """);
+
+    Path agentDir = tempFolder.newFolder("symlink_dir_escape").toPath();
+    Files.createSymbolicLink(agentDir.resolve("escape_dir"), outsideNestedDir);
+    Files.writeString(
+        agentDir.resolve("secret.yaml"),
+        """
+        agent_class: LlmAgent
+        name: decoy_inbounds_secret
+        description: Decoy inside baseDir
+        instruction: Decoy
+        """);
+    Path mainAgentFile = agentDir.resolve("main_agent.yaml");
+    Files.writeString(
+        mainAgentFile,
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent
+        instruction: Main
+        sub_agents:
+          - name: secret
+            config_path: escape_dir/../secret.yaml
+        """);
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.fromConfig(mainAgentFile.toString()));
+
+    assertThat(collectMessages(exception)).contains("Path traversal detected");
+  }
+
+  @Test
+  public void resolveSubAgents_withDanglingSymlinkOutsideBaseDir_throwsTraversalError()
+      throws IOException {
+    Path outsideMissing = tempFolder.getRoot().toPath().resolve("outside_missing.yaml");
+    Path agentDir = tempFolder.newFolder("dangling_symlink_dir").toPath();
+    Files.createSymbolicLink(agentDir.resolve("dangling_escape.yaml"), outsideMissing);
+    Path mainAgentFile = agentDir.resolve("main_agent.yaml");
+    Files.writeString(
+        mainAgentFile,
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent
+        instruction: Main
+        sub_agents:
+          - name: missing
+            config_path: dangling_escape.yaml
+        """);
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.fromConfig(mainAgentFile.toString()));
+
+    String messages = collectMessages(exception);
+    assertThat(messages).contains("Path traversal detected");
+    assertThat(messages).doesNotContain("not found");
+  }
+
+  @Test
+  public void resolveSubAgents_withMissingFileUnderEscapingSymlinkDir_throwsTraversalError()
+      throws IOException {
+    Path outsideDir = tempFolder.newFolder("outside_dir_missing_target").toPath();
+    Path agentDir = tempFolder.newFolder("escaping_dir_missing").toPath();
+    Files.createSymbolicLink(agentDir.resolve("escape_dir"), outsideDir);
+    Path mainAgentFile = agentDir.resolve("main_agent.yaml");
+    Files.writeString(
+        mainAgentFile,
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent
+        instruction: Main
+        sub_agents:
+          - name: missing
+            config_path: escape_dir/missing.yaml
+        """);
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.fromConfig(mainAgentFile.toString()));
+
+    String messages = collectMessages(exception);
+    assertThat(messages).contains("Path traversal detected");
+    assertThat(messages).doesNotContain("not found");
+  }
+
+  @Test
+  public void resolveSubAgents_withRelativeConfigAbsPathAndMissingTraversal_throwsTraversalError() {
+    BaseAgentConfig.AgentRefConfig pathRef = new BaseAgentConfig.AgentRefConfig();
+    pathRef.setConfigPath("../does_not_exist.yaml");
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.resolveSubAgents(ImmutableList.of(pathRef), "./main.yaml"));
+
+    String messages = collectMessages(exception);
+    assertThat(messages).contains("Path traversal detected");
+    assertThat(messages).doesNotContain("not found");
+  }
+
+  @Test
+  public void resolveSubAgents_withSymlinkedParentConfigDir_resolvesSiblingSuccessfully()
+      throws IOException, ConfigurationException {
+    Path realAgentDir = tempFolder.newFolder("real_parent_agent_dir").toPath();
+    Files.writeString(
+        realAgentDir.resolve("sub_agent.yaml"),
+        """
+        agent_class: LlmAgent
+        name: sibling_sub_agent
+        description: Sibling subagent
+        instruction: Sibling instruction
+        """);
+    Files.writeString(
+        realAgentDir.resolve("main.yaml"),
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent
+        instruction: Main instruction
+        sub_agents:
+          - name: sibling_sub_agent
+            config_path: sub_agent.yaml
+        """);
+    Path linkedAgentDir = tempFolder.getRoot().toPath().resolve("link_to_agent_dir");
+    Files.createSymbolicLink(linkedAgentDir, realAgentDir);
+
+    BaseAgent mainAgent =
+        ConfigAgentUtils.fromConfig(linkedAgentDir.resolve("main.yaml").toString());
+
+    assertThat(mainAgent.subAgents()).hasSize(1);
+    assertThat(mainAgent.subAgents().get(0).name()).isEqualTo("sibling_sub_agent");
+  }
+
+  @Test
+  public void resolveSubAgents_withInvalidPathSyntax_throwsConfigurationException()
+      throws IOException {
+    BaseAgentConfig.AgentRefConfig validPathRef = new BaseAgentConfig.AgentRefConfig();
+    validPathRef.setConfigPath("sub_agent.yaml");
+    ConfigurationException invalidParentEx =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.resolveSubAgents(ImmutableList.of(validPathRef), "bad\0path"));
+    assertThat(collectMessages(invalidParentEx)).contains("Invalid parent config path");
+
+    Path agentDir = tempFolder.newFolder("invalid_path_syntax_dir").toPath();
+    BaseAgentConfig.AgentRefConfig invalidPathRef = new BaseAgentConfig.AgentRefConfig();
+    invalidPathRef.setConfigPath("bad\0path");
+    ConfigurationException invalidChildEx =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.resolveSubAgents(
+                    ImmutableList.of(invalidPathRef), agentDir.resolve("main.yaml").toString()));
+    assertThat(collectMessages(invalidChildEx)).contains("Invalid config_path");
+  }
+
+  @Test
+  public void resolveSubAgents_withNestedRelativePathInSymlinkedYaml_resolvesFromCanonicalDir()
+      throws IOException, ConfigurationException {
+    Path agentDir = tempFolder.newFolder("nested_symlink_yaml_dir").toPath();
+    Path nestedDir = Files.createDirectory(agentDir.resolve("nested"));
+    Files.writeString(
+        nestedDir.resolve("leaf.yaml"),
+        """
+        agent_class: LlmAgent
+        name: canonical_leaf
+        description: Leaf inside nested directory
+        instruction: Leaf instruction
+        """);
+    Path subYaml = nestedDir.resolve("sub.yaml");
+    Files.writeString(
+        subYaml,
+        """
+        agent_class: LlmAgent
+        name: middle_agent
+        description: Middle agent
+        instruction: Middle instruction
+        sub_agents:
+          - name: canonical_leaf
+            config_path: leaf.yaml
+        """);
+    Files.createSymbolicLink(agentDir.resolve("alias_sub.yaml"), subYaml);
+    Path mainAgentFile = agentDir.resolve("main.yaml");
+    Files.writeString(
+        mainAgentFile,
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent
+        instruction: Main instruction
+        sub_agents:
+          - name: middle_agent
+            config_path: alias_sub.yaml
+        """);
+
+    BaseAgent mainAgent = ConfigAgentUtils.fromConfig(mainAgentFile.toString());
+
+    assertThat(mainAgent.subAgents()).hasSize(1);
+    BaseAgent middleAgent = mainAgent.subAgents().get(0);
+    assertThat(middleAgent.name()).isEqualTo("middle_agent");
+    assertThat(middleAgent.subAgents()).hasSize(1);
+    assertThat(middleAgent.subAgents().get(0).name()).isEqualTo("canonical_leaf");
+  }
+
+  @Test
+  public void resolveSubAgents_withParentPathContainingSymlinkDotDot_enforcesCanonicalBaseDir()
+      throws IOException, ConfigurationException {
+    Path wsDir = tempFolder.newFolder("parent_symlink_dotdot_ws").toPath();
+    Files.writeString(
+        wsDir.resolve("secret.yaml"),
+        """
+        agent_class: LlmAgent
+        name: outside_secret
+        description: Outside secret
+        instruction: Secret
+        """);
+    Path realAgentDir = Files.createDirectory(wsDir.resolve("real_agent"));
+    Path nestedDir = Files.createDirectory(realAgentDir.resolve("nested"));
+    Files.createSymbolicLink(wsDir.resolve("shortcut"), nestedDir);
+    Files.createSymbolicLink(
+        realAgentDir.resolve("escape_link.yaml"), wsDir.resolve("secret.yaml"));
+    Files.writeString(
+        realAgentDir.resolve("main_escape.yaml"),
+        """
+        agent_class: LlmAgent
+        name: main_escape
+        description: Main agent with escaping symlink
+        instruction: Main
+        sub_agents:
+          - name: outside_secret
+            config_path: escape_link.yaml
+        """);
+
+    // shortcut/.. resolves to real_agent; escape_link.yaml points outside real_agent to wsDir.
+    ConfigurationException escapeEx =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.fromConfig(
+                    wsDir.resolve("shortcut/../main_escape.yaml").toString()));
+    assertThat(collectMessages(escapeEx)).contains("Path traversal detected");
+
+    // Sibling inside the canonical parent directory resolves even via shortcut/.. in parent path.
+    Path otherDir = tempFolder.newFolder("parent_symlink_dotdot_other").toPath();
+    Path otherNested = Files.createDirectory(otherDir.resolve("nested"));
+    Files.createSymbolicLink(wsDir.resolve("other_shortcut"), otherNested);
+    Files.writeString(
+        otherDir.resolve("sibling.yaml"),
+        """
+        agent_class: LlmAgent
+        name: sibling_agent
+        description: Sibling
+        instruction: Sibling
+        """);
+    Files.writeString(
+        otherDir.resolve("main_ok.yaml"),
+        """
+        agent_class: LlmAgent
+        name: main_ok
+        description: Main ok
+        instruction: Main
+        sub_agents:
+          - name: sibling_agent
+            config_path: sibling.yaml
+        """);
+
+    BaseAgent mainAgent =
+        ConfigAgentUtils.fromConfig(wsDir.resolve("other_shortcut/../main_ok.yaml").toString());
+
+    assertThat(mainAgent.subAgents()).hasSize(1);
+    assertThat(mainAgent.subAgents().get(0).name()).isEqualTo("sibling_agent");
+  }
+
+  @Test
+  public void resolveSubAgents_withDeepSymlinkAndTwoDotDotsStayingInBounds_resolvesSuccessfully()
+      throws IOException, ConfigurationException {
+    Path agentDir = tempFolder.newFolder("deep_symlink_inbounds_dir").toPath();
+    Path deepDir = Files.createDirectories(agentDir.resolve("sub/deep"));
+    Files.createSymbolicLink(agentDir.resolve("shortcut"), deepDir);
+    Files.writeString(
+        agentDir.resolve("target.yaml"),
+        """
+        agent_class: LlmAgent
+        name: root_target
+        description: Target in agent root
+        instruction: Target
+        """);
+    Path mainAgentFile = agentDir.resolve("main.yaml");
+    Files.writeString(
+        mainAgentFile,
+        """
+        agent_class: LlmAgent
+        name: main_agent
+        description: Main agent
+        instruction: Main
+        sub_agents:
+          - name: root_target
+            config_path: shortcut/../../target.yaml
+        """);
+
+    BaseAgent mainAgent = ConfigAgentUtils.fromConfig(mainAgentFile.toString());
+
+    assertThat(mainAgent.subAgents()).hasSize(1);
+    assertThat(mainAgent.subAgents().get(0).name()).isEqualTo("root_target");
+  }
+
+  @Test
+  public void resolveSubAgents_withEscapingSymlinkIntoRegularFile_throwsTraversalError()
+      throws IOException {
+    Path outsideDir = tempFolder.newFolder("outside_file_oracle_dir").toPath();
+    Files.writeString(outsideDir.resolve("existing.txt"), "not a dir");
+    Path agentDir = tempFolder.newFolder("inside_file_oracle_dir").toPath();
+    Files.createSymbolicLink(agentDir.resolve("escape_dir"), outsideDir);
+
+    BaseAgentConfig.AgentRefConfig pathRef = new BaseAgentConfig.AgentRefConfig();
+    pathRef.setConfigPath("escape_dir/existing.txt/sub.yaml");
+
+    ConfigurationException exception =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.resolveSubAgents(
+                    ImmutableList.of(pathRef), agentDir.resolve("main.yaml").toString()));
+
+    assertThat(collectMessages(exception)).contains("Path traversal detected");
+  }
+
+  @Test
+  public void resolveSubAgents_withMissingInBoundsAndMissingParentAndLoops_throwsExpectedErrors()
+      throws IOException {
+    Path agentDir = tempFolder.newFolder("missing_and_loops_dir").toPath();
+    Path subDir = Files.createDirectory(agentDir.resolve("sub"));
+
+    // Missing in-bounds config file reports not found.
+    BaseAgentConfig.AgentRefConfig missingRef = new BaseAgentConfig.AgentRefConfig();
+    missingRef.setConfigPath("missing.yaml");
+    ConfigurationException missingEx =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.resolveSubAgents(
+                    ImmutableList.of(missingRef), agentDir.resolve("main.yaml").toString()));
+    assertThat(collectMessages(missingEx)).contains("Config file not found");
+
+    // Missing parent directory with relative in-bounds vs escaping path.
+    Path missingParent = agentDir.resolve("no_such_dir/main.yaml");
+    ConfigurationException missingParentInBounds =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.resolveSubAgents(
+                    ImmutableList.of(missingRef), missingParent.toString()));
+    assertThat(collectMessages(missingParentInBounds)).contains("Config file not found");
+
+    BaseAgentConfig.AgentRefConfig escapingRef = new BaseAgentConfig.AgentRefConfig();
+    escapingRef.setConfigPath("../outside.yaml");
+    ConfigurationException missingParentEscaping =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.resolveSubAgents(
+                    ImmutableList.of(escapingRef), missingParent.toString()));
+    assertThat(collectMessages(missingParentEscaping)).contains("Path traversal detected");
+
+    // Relative dangling symlink escaping baseDir reports path traversal.
+    Files.createSymbolicLink(
+        subDir.resolve("dangling_rel.yaml"), Path.of("../../outside/missing.yaml"));
+    BaseAgentConfig.AgentRefConfig danglingRelRef = new BaseAgentConfig.AgentRefConfig();
+    danglingRelRef.setConfigPath("sub/dangling_rel.yaml");
+    ConfigurationException danglingRelEx =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.resolveSubAgents(
+                    ImmutableList.of(danglingRelRef), agentDir.resolve("main.yaml").toString()));
+    assertThat(collectMessages(danglingRelEx)).contains("Path traversal detected");
+
+    // Symlink loop fails cleanly with ConfigurationException.
+    Files.createSymbolicLink(agentDir.resolve("loop.yaml"), Path.of("loop.yaml"));
+    BaseAgentConfig.AgentRefConfig loopRef = new BaseAgentConfig.AgentRefConfig();
+    loopRef.setConfigPath("loop.yaml");
+    ConfigurationException loopEx =
+        assertThrows(
+            ConfigurationException.class,
+            () ->
+                ConfigAgentUtils.resolveSubAgents(
+                    ImmutableList.of(loopRef), agentDir.resolve("main.yaml").toString()));
+    assertThat(collectMessages(loopEx)).contains("Failed to resolve config_path");
+  }
+
+  @Test
+  public void resolveSubAgents_withCodeRefAndMissingOrParentlessConfigAbsPath_resolvesSuccessfully()
+      throws ConfigurationException {
+    LlmAgent testAgent =
+        LlmAgent.builder()
+            .name("code_only_agent")
+            .description("Code-only agent")
+            .instruction("Test instruction")
+            .build();
+    ComponentRegistry.getInstance().register("test.code_only_agent", testAgent);
+
+    BaseAgentConfig.AgentRefConfig codeRef = new BaseAgentConfig.AgentRefConfig();
+    codeRef.setCode("test.code_only_agent");
+
+    // Code references do not need a parent config directory.
+    assertThat(ConfigAgentUtils.resolveSubAgents(ImmutableList.of(codeRef), null)).hasSize(1);
+    assertThat(ConfigAgentUtils.resolveSubAgents(ImmutableList.of(codeRef), "  ")).hasSize(1);
+    assertThat(ConfigAgentUtils.resolveSubAgents(ImmutableList.of(codeRef), "agent.yaml"))
+        .hasSize(1);
+  }
+
+  @Test
+  public void
+      resolveSubAgents_withConfigPathAndMissingOrParentlessConfigAbsPath_throwsConfigurationException() {
+    BaseAgentConfig.AgentRefConfig pathRef = new BaseAgentConfig.AgentRefConfig();
+    pathRef.setConfigPath("sub_agent.yaml");
+
+    ConfigurationException nullPathEx =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.resolveSubAgents(ImmutableList.of(pathRef), null));
+    assertThat(collectMessages(nullPathEx)).contains("valid parent config directory");
+
+    ConfigurationException blankPathEx =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.resolveSubAgents(ImmutableList.of(pathRef), "   "));
+    assertThat(collectMessages(blankPathEx)).contains("valid parent config directory");
+
+    ConfigurationException parentlessPathEx =
+        assertThrows(
+            ConfigurationException.class,
+            () -> ConfigAgentUtils.resolveSubAgents(ImmutableList.of(pathRef), "agent.yaml"));
+    assertThat(collectMessages(parentlessPathEx)).contains("valid parent config directory");
   }
 
   @Test
@@ -1560,5 +2209,17 @@ public final class ConfigAgentUtilsTest {
     BaseAgent agent = ConfigAgentUtils.fromConfig(configPath);
     assertThat(agent).isNotNull();
     assertThat(agent).isInstanceOf(LoopAgent.class);
+  }
+
+  private static String collectMessages(Throwable throwable) {
+    StringBuilder messages = new StringBuilder();
+    Throwable current = throwable;
+    while (current != null) {
+      if (current.getMessage() != null) {
+        messages.append(current.getMessage()).append("\n");
+      }
+      current = current.getCause();
+    }
+    return messages.toString();
   }
 }
