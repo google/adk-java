@@ -582,7 +582,7 @@ public class TraceManagerTest {
     assertTrue(
         traceManager
             .captureLlmResponseSpan(root, /* isLive= */ true, /* isPartial= */ true)
-            .firstTokenTime()
+            .timeToFirstToken()
             .isPresent());
     assertFalse(
         traceManager
@@ -597,6 +597,51 @@ public class TraceManagerTest {
             root, /* eventBranch= */ null, /* isBareInterrupted= */ true);
     assertTrue(popped.isPresent());
     assertEquals(llmSpan, popped.get().spanId());
+    assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
+  }
+
+  @Test
+  public void popLiveLlmRequestSpan_turnEndOnReopenedSpan_closesSpanBeforeOutput() {
+    InvocationContext root = branchContext("inv", null);
+    traceManager.ensureInvocationSpan(root);
+    String agentSpan = traceManager.pushSpan(root, "agent:root");
+    String reopenedSpan =
+        traceManager.ensureLiveLlmRequestSpan(root, /* eventBranch= */ null).spanId();
+
+    // A silent post-tool turn ends on one turn_complete, which must not leave the span open.
+    Optional<TraceManager.RecordData> popped =
+        traceManager.popLiveLlmRequestSpan(
+            root, /* eventBranch= */ null, /* isBareInterrupted= */ false);
+
+    assertTrue(popped.isPresent());
+    assertEquals(reopenedSpan, popped.get().spanId());
+    assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
+  }
+
+  @Test
+  public void popLiveLlmRequestSpan_turnEndOnReusedSyntheticSpan_closesSpanBeforeOutput() {
+    InvocationContext root = branchContext("inv", null);
+    traceManager.ensureInvocationSpan(root);
+    String agentSpan = traceManager.pushSpan(root, "agent:root");
+
+    // The reply's first chunk can open the span before the tool response event is processed.
+    String outputSpan =
+        traceManager
+            .captureLlmResponseSpan(root, /* isLive= */ true, /* isPartial= */ true)
+            .spanId()
+            .orElseThrow();
+    TraceManager.SpanRecord reused =
+        traceManager.ensureLiveLlmRequestSpan(root, /* eventBranch= */ null);
+    assertEquals(outputSpan, reused.spanId());
+    assertTrue(reused.hasSyntheticStartTime());
+
+    // A tool response that finds the span open must not make it outlive the next turn end.
+    Optional<TraceManager.RecordData> popped =
+        traceManager.popLiveLlmRequestSpan(
+            root, /* eventBranch= */ null, /* isBareInterrupted= */ false);
+
+    assertTrue(popped.isPresent());
+    assertEquals(outputSpan, popped.get().spanId());
     assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
   }
 
@@ -697,19 +742,29 @@ public class TraceManagerTest {
   @Test
   public void replaceTopSpanRecord_nonLiveAfterPartialChunk_preservesNextTurnFirstTokenTime() {
     InvocationContext root = branchContext("inv", null);
+    setNow(root, 100L);
     traceManager.ensureInvocationSpan(root);
     traceManager.pushSpan(root, "agent:root");
     TraceManager.SpanRecord step1 =
         traceManager.replaceTopSpanRecord(root, "llm_request", "evt-step-1");
-    traceManager.recordFirstToken(step1.spanId());
+    setNow(root, 120L);
+    assertEquals(
+        Optional.of(Duration.ofMillis(20L)),
+        traceManager
+            .captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ true)
+            .timeToFirstToken());
 
+    // Step 1 never got a final response, so step 2 replaces it and times its own first token.
+    setNow(root, 200L);
     TraceManager.SpanRecord step2 =
         traceManager.replaceTopSpanRecord(root, "llm_request", "evt-step-2");
     assertNotEquals(step1.spanId(), step2.spanId());
-    assertTrue(traceManager.getFirstTokenTime(step2.spanId()).isEmpty());
-    traceManager.recordFirstToken(step2.spanId());
+    setNow(root, 250L);
+    TraceManager.LlmResponseSpanSnapshot step2Chunk =
+        traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ true);
 
-    assertTrue(traceManager.getFirstTokenTime(step2.spanId()).isPresent());
+    assertEquals(step2.spanId(), step2Chunk.spanId().orElse(null));
+    assertEquals(Optional.of(Duration.ofMillis(50L)), step2Chunk.timeToFirstToken());
   }
 
   @Test
@@ -779,16 +834,39 @@ public class TraceManagerTest {
       getCurrentAgentOrInvocationSpanAndParent_skipsActiveLlmAndToolSpansAndPrefersAuthor() {
     InvocationContext root = branchContext("inv", null);
     String invocationSpan = traceManager.pushSpan(root, "invocation");
-    String agentSpan = traceManager.pushSpan(root, "agent:root");
+    String rootAgentSpan = traceManager.pushSpan(root, "agent:root");
+    String workerAgentSpan = traceManager.pushSpan(root, "agent:worker");
     traceManager.pushToolSpanRecord(root, "fc-running");
     traceManager.replaceTopSpanRecord(root, "llm_request", "evt-turn-1");
 
-    TraceManager.SpanIds nonLlm =
+    // A matching author wins over the newer agent span of a sub-agent that has already started.
+    TraceManager.SpanIds authored =
         traceManager.getCurrentAgentOrInvocationSpanAndParent(
             root, /* eventBranch= */ null, "root");
+    assertEquals(rootAgentSpan, authored.spanId().orElse(null));
+    assertEquals(invocationSpan, authored.parentSpanId().orElse(null));
 
-    assertEquals(agentSpan, nonLlm.spanId().orElse(null));
-    assertEquals(invocationSpan, nonLlm.parentSpanId().orElse(null));
+    // Without a matching agent span, the newest span that is no model or tool span is used.
+    TraceManager.SpanIds unauthored =
+        traceManager.getCurrentAgentOrInvocationSpanAndParent(
+            root, /* eventBranch= */ null, /* author= */ null);
+    assertEquals(workerAgentSpan, unauthored.spanId().orElse(null));
+    assertEquals(rootAgentSpan, unauthored.parentSpanId().orElse(null));
+    TraceManager.SpanIds unmatched =
+        traceManager.getCurrentAgentOrInvocationSpanAndParent(
+            root, /* eventBranch= */ null, "unmatched");
+    assertEquals(workerAgentSpan, unmatched.spanId().orElse(null));
+    assertEquals(rootAgentSpan, unmatched.parentSpanId().orElse(null));
+
+    // With no agent span at all, that fallback is the invocation span.
+    traceManager.clearStack();
+    String loneInvocationSpan = traceManager.pushSpan(root, "invocation");
+    traceManager.replaceTopSpanRecord(root, "llm_request", "evt-turn-2");
+    TraceManager.SpanIds invocationOnly =
+        traceManager.getCurrentAgentOrInvocationSpanAndParent(
+            root, /* eventBranch= */ null, "unmatched");
+    assertEquals(loneInvocationSpan, invocationOnly.spanId().orElse(null));
+    assertTrue(invocationOnly.parentSpanId().isEmpty());
   }
 
   @Test
@@ -805,24 +883,23 @@ public class TraceManagerTest {
         traceManager.captureLlmResponseSpan(root, /* isLive= */ true, /* isPartial= */ true);
     assertEquals(llmSpan.spanId(), firstPartial.spanId().orElse(null));
     assertEquals(agentSpan, firstPartial.parentSpanId().orElse(null));
-    assertEquals(Instant.ofEpochMilli(100L), firstPartial.startTime().orElse(null));
-    assertEquals(Instant.ofEpochMilli(150L), firstPartial.firstTokenTime().orElse(null));
-    assertEquals(Duration.ofMillis(50L), firstPartial.duration());
+    assertEquals(Optional.of(Duration.ofMillis(50L)), firstPartial.timeToFirstToken());
+    assertEquals(Optional.of(Duration.ofMillis(50L)), firstPartial.duration());
     assertEquals(llmSpan.spanId(), traceManager.getCurrentSpanId(root).orElse(null));
 
     setNow(root, 220L);
     TraceManager.LlmResponseSpanSnapshot secondPartial =
         traceManager.captureLlmResponseSpan(root, /* isLive= */ true, /* isPartial= */ true);
-    assertEquals(Instant.ofEpochMilli(150L), secondPartial.firstTokenTime().orElse(null));
-    assertEquals(Duration.ofMillis(120L), secondPartial.duration());
+    assertEquals(Optional.of(Duration.ofMillis(50L)), secondPartial.timeToFirstToken());
+    assertEquals(Optional.of(Duration.ofMillis(120L)), secondPartial.duration());
 
     setNow(root, 300L);
     TraceManager.LlmResponseSpanSnapshot finalResponse =
         traceManager.captureLlmResponseSpan(root, /* isLive= */ true, /* isPartial= */ false);
     assertEquals(llmSpan.spanId(), finalResponse.spanId().orElse(null));
     assertEquals(agentSpan, finalResponse.parentSpanId().orElse(null));
-    assertEquals(Instant.ofEpochMilli(150L), finalResponse.firstTokenTime().orElse(null));
-    assertEquals(Duration.ofMillis(200L), finalResponse.duration());
+    assertEquals(Optional.of(Duration.ofMillis(50L)), finalResponse.timeToFirstToken());
+    assertEquals(Optional.of(Duration.ofMillis(200L)), finalResponse.duration());
     assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
   }
 
@@ -839,18 +916,16 @@ public class TraceManagerTest {
         traceManager.captureLlmResponseSpan(root, /* isLive= */ true, /* isPartial= */ true);
     assertTrue(partial.spanId().isPresent());
     assertEquals(agentSpan, partial.parentSpanId().orElse(null));
-    assertTrue(partial.startTime().isEmpty());
-    assertTrue(partial.firstTokenTime().isEmpty());
-    assertTrue(partial.duration().isZero());
+    assertTrue(partial.duration().isEmpty());
+    assertTrue(partial.timeToFirstToken().isEmpty());
 
     setNow(root, 250L);
     TraceManager.LlmResponseSpanSnapshot finalResponse =
         traceManager.captureLlmResponseSpan(root, /* isLive= */ true, /* isPartial= */ false);
     assertEquals(partial.spanId(), finalResponse.spanId());
     assertEquals(agentSpan, finalResponse.parentSpanId().orElse(null));
-    assertTrue(finalResponse.startTime().isEmpty());
-    assertTrue(finalResponse.firstTokenTime().isEmpty());
-    assertTrue(finalResponse.duration().isZero());
+    assertTrue(finalResponse.duration().isEmpty());
+    assertTrue(finalResponse.timeToFirstToken().isEmpty());
   }
 
   @Test
@@ -866,9 +941,8 @@ public class TraceManagerTest {
     TraceManager.LlmResponseSpanSnapshot partial =
         traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ true);
     assertEquals(llmSpan.spanId(), partial.spanId().orElse(null));
-    assertEquals(Instant.ofEpochMilli(100L), partial.startTime().orElse(null));
-    assertEquals(Instant.ofEpochMilli(130L), partial.firstTokenTime().orElse(null));
-    assertEquals(Duration.ofMillis(30L), partial.duration());
+    assertEquals(Optional.of(Duration.ofMillis(30L)), partial.timeToFirstToken());
+    assertEquals(Optional.of(Duration.ofMillis(30L)), partial.duration());
     assertEquals(llmSpan.spanId(), traceManager.getCurrentSpanId(root).orElse(null));
 
     setNow(root, 200L);
@@ -876,9 +950,81 @@ public class TraceManagerTest {
         traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ false);
     assertEquals(llmSpan.spanId(), finalResponse.spanId().orElse(null));
     assertEquals(agentSpan, finalResponse.parentSpanId().orElse(null));
-    assertEquals(Instant.ofEpochMilli(130L), finalResponse.firstTokenTime().orElse(null));
-    assertEquals(Duration.ofMillis(100L), finalResponse.duration());
+    assertEquals(Optional.of(Duration.ofMillis(30L)), finalResponse.timeToFirstToken());
+    assertEquals(Optional.of(Duration.ofMillis(100L)), finalResponse.duration());
     assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
+  }
+
+  @Test
+  public void captureLlmResponseSpan_zeroElapsedTime_preservesZeroDurationAndTtft() {
+    InvocationContext root = branchContext("inv", null);
+    setNow(root, 100L);
+    traceManager.ensureInvocationSpan(root);
+    traceManager.pushSpan(root, "agent:root");
+    traceManager.replaceTopSpanRecord(root, "llm_request", "evt-1");
+
+    // No time has passed since the request, which is a measured zero and not a missing latency.
+    TraceManager.LlmResponseSpanSnapshot partial =
+        traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ true);
+    assertEquals(Optional.of(Duration.ZERO), partial.duration());
+    assertEquals(Optional.of(Duration.ZERO), partial.timeToFirstToken());
+
+    TraceManager.LlmResponseSpanSnapshot finalResponse =
+        traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ false);
+    assertEquals(Optional.of(Duration.ZERO), finalResponse.duration());
+    assertEquals(Optional.of(Duration.ZERO), finalResponse.timeToFirstToken());
+  }
+
+  @Test
+  public void captureLlmResponseSpan_nonLiveEmptyStack_returnsEmptySnapshotWithoutThrowing() {
+    InvocationContext root = branchContext("inv", null);
+    TraceManager.LlmResponseSpanSnapshot empty =
+        TraceManager.LlmResponseSpanSnapshot.create(
+            /* spanId= */ null,
+            /* parentSpanId= */ null,
+            /* duration= */ null,
+            /* timeToFirstToken= */ null);
+
+    // The branch has no stack yet.
+    assertEquals(
+        empty,
+        traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ true));
+    assertEquals(
+        empty,
+        traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ false));
+
+    // The branch's stack exists but has been drained.
+    traceManager.pushSpan(root, "agent:root");
+    assertTrue(traceManager.popSpan(root, "agent:").isPresent());
+    assertEquals(
+        empty,
+        traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ true));
+    assertEquals(
+        empty,
+        traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ false));
+  }
+
+  @Test
+  public void
+      captureLlmResponseSpan_nonLiveChildBranchWithAncestorLlmRequest_usesAncestorAgentNoTiming() {
+    InvocationContext coordinator = branchContext("inv", "par.coord");
+    traceManager.ensureInvocationSpan(coordinator);
+    String invocationSpan = traceManager.getCurrentSpanId(coordinator).orElseThrow();
+    String coordinatorSpan = traceManager.pushSpan(coordinator, "agent:coord");
+    String coordinatorLlmSpan =
+        traceManager.replaceTopSpanRecord(coordinator, "llm_request", "evt-coord").spanId();
+    InvocationContext worker = branchContext("inv", "par.coord.worker");
+
+    // The worker has no span of its own, and the coordinator's model call is not the worker's.
+    TraceManager.LlmResponseSpanSnapshot snapshot =
+        traceManager.captureLlmResponseSpan(worker, /* isLive= */ false, /* isPartial= */ false);
+
+    assertEquals(coordinatorSpan, snapshot.spanId().orElse(null));
+    assertEquals(invocationSpan, snapshot.parentSpanId().orElse(null));
+    assertTrue(snapshot.duration().isEmpty());
+    assertTrue(snapshot.timeToFirstToken().isEmpty());
+    assertTrue(traceManager.getFirstTokenTime(coordinatorLlmSpan).isEmpty());
+    assertEquals(coordinatorLlmSpan, traceManager.getCurrentSpanId(coordinator).orElse(null));
   }
 
   @Test
@@ -895,9 +1041,8 @@ public class TraceManagerTest {
         traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ true);
     assertEquals(agentSpan, partial.spanId().orElse(null));
     assertEquals(invocationSpan, partial.parentSpanId().orElse(null));
-    assertTrue(partial.startTime().isEmpty());
-    assertTrue(partial.firstTokenTime().isEmpty());
-    assertEquals(Duration.ZERO, partial.duration());
+    assertTrue(partial.duration().isEmpty());
+    assertTrue(partial.timeToFirstToken().isEmpty());
     assertTrue(traceManager.getFirstTokenTime(agentSpan).isEmpty());
     assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
 
@@ -906,9 +1051,8 @@ public class TraceManagerTest {
         traceManager.captureLlmResponseSpan(root, /* isLive= */ false, /* isPartial= */ false);
     assertEquals(agentSpan, finalResponse.spanId().orElse(null));
     assertEquals(invocationSpan, finalResponse.parentSpanId().orElse(null));
-    assertTrue(finalResponse.startTime().isEmpty());
-    assertTrue(finalResponse.firstTokenTime().isEmpty());
-    assertEquals(Duration.ZERO, finalResponse.duration());
+    assertTrue(finalResponse.duration().isEmpty());
+    assertTrue(finalResponse.timeToFirstToken().isEmpty());
     assertTrue(traceManager.getFirstTokenTime(agentSpan).isEmpty());
     assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
   }
@@ -941,21 +1085,123 @@ public class TraceManagerTest {
         TraceManager.LlmResponseSpanSnapshot snapshot = captureFuture.get(10, SECONDS);
         if (snapshot.spanId().isEmpty()
             || !agentSpan.equals(snapshot.parentSpanId().orElse(null))
-            || snapshot.startTime().isEmpty()
-            || snapshot.firstTokenTime().isEmpty()
-            || snapshot.duration().isNegative()) {
+            || snapshot.duration().isEmpty()
+            || snapshot.timeToFirstToken().isEmpty()
+            || snapshot.duration().get().isNegative()
+            || snapshot.timeToFirstToken().get().compareTo(snapshot.duration().get()) > 0) {
           inconsistent++;
-        } else {
-          Duration ttft =
-              Duration.between(snapshot.startTime().get(), snapshot.firstTokenTime().get());
-          if (ttft.compareTo(snapshot.duration()) > 0) {
-            inconsistent++;
-          }
         }
       }
     } finally {
       executor.shutdownNow();
     }
     assertEquals("Iterations with inconsistent live response snapshots", 0, inconsistent);
+  }
+
+  @Test
+  public void captureLlmErrorSpan_openLlmRequestSpan_popsSpanWithDuration() {
+    InvocationContext root = branchContext("inv", null);
+    setNow(root, 100L);
+    traceManager.ensureInvocationSpan(root);
+    String agentSpan = traceManager.pushSpan(root, "agent:root");
+    String llmSpan = traceManager.replaceTopSpanRecord(root, "llm_request", "evt-1").spanId();
+
+    setNow(root, 180L);
+    TraceManager.LlmResponseSpanSnapshot snapshot = traceManager.captureLlmErrorSpan(root);
+
+    assertEquals(llmSpan, snapshot.spanId().orElse(null));
+    assertEquals(agentSpan, snapshot.parentSpanId().orElse(null));
+    assertEquals(Optional.of(Duration.ofMillis(80L)), snapshot.duration());
+    assertTrue(snapshot.timeToFirstToken().isEmpty());
+    assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
+  }
+
+  @Test
+  public void captureLlmErrorSpan_zeroElapsedTime_preservesZeroDuration() {
+    InvocationContext root = branchContext("inv", null);
+    setNow(root, 100L);
+    traceManager.ensureInvocationSpan(root);
+    traceManager.pushSpan(root, "agent:root");
+    traceManager.replaceTopSpanRecord(root, "llm_request", "evt-1");
+
+    // No time has passed since the request, which is a measured zero and not a missing latency.
+    assertEquals(Optional.of(Duration.ZERO), traceManager.captureLlmErrorSpan(root).duration());
+  }
+
+  @Test
+  public void captureLlmErrorSpan_syntheticLlmRequestSpan_popsSpanWithoutDuration() {
+    InvocationContext root = branchContext("inv", null);
+    setNow(root, 100L);
+    traceManager.ensureInvocationSpan(root);
+    String agentSpan = traceManager.pushSpan(root, "agent:root");
+    // First live output opened the span, so it has no request start to measure from.
+    String outputSpan =
+        traceManager
+            .captureLlmResponseSpan(root, /* isLive= */ true, /* isPartial= */ true)
+            .spanId()
+            .orElseThrow();
+
+    setNow(root, 180L);
+    TraceManager.LlmResponseSpanSnapshot snapshot = traceManager.captureLlmErrorSpan(root);
+
+    assertEquals(outputSpan, snapshot.spanId().orElse(null));
+    assertEquals(agentSpan, snapshot.parentSpanId().orElse(null));
+    assertTrue(snapshot.duration().isEmpty());
+    assertEquals(agentSpan, traceManager.getCurrentSpanId(root).orElse(null));
+  }
+
+  @Test
+  public void captureLlmErrorSpan_childBranchWithAncestorLlmRequest_usesAncestorAgentSpan() {
+    InvocationContext coordinator = branchContext("inv", "par.coord");
+    traceManager.ensureInvocationSpan(coordinator);
+    String invocationSpan = traceManager.getCurrentSpanId(coordinator).orElseThrow();
+    String coordinatorSpan = traceManager.pushSpan(coordinator, "agent:coord");
+    String coordinatorLlmSpan =
+        traceManager.replaceTopSpanRecord(coordinator, "llm_request", "evt-coord").spanId();
+    InvocationContext worker = branchContext("inv", "par.coord.worker");
+
+    // The worker has no span of its own, and the coordinator's model call is not the worker's.
+    TraceManager.LlmResponseSpanSnapshot snapshot = traceManager.captureLlmErrorSpan(worker);
+
+    assertEquals(coordinatorSpan, snapshot.spanId().orElse(null));
+    assertEquals(invocationSpan, snapshot.parentSpanId().orElse(null));
+    assertTrue(snapshot.duration().isEmpty());
+    assertEquals(coordinatorLlmSpan, traceManager.getCurrentSpanId(coordinator).orElse(null));
+  }
+
+  @Test
+  public void captureLlmErrorSpan_runningToolWithoutLlmRequestSpan_usesEnclosingAgentSpan() {
+    InvocationContext root = branchContext("inv", null);
+    traceManager.ensureInvocationSpan(root);
+    String invocationSpan = traceManager.getCurrentSpanId(root).orElseThrow();
+    String agentSpan = traceManager.pushSpan(root, "agent:root");
+    traceManager.pushToolSpanRecord(root, "fc-running");
+
+    // The failed model call opened no span, and the tool that is still running is other work.
+    TraceManager.LlmResponseSpanSnapshot snapshot = traceManager.captureLlmErrorSpan(root);
+
+    assertEquals(agentSpan, snapshot.spanId().orElse(null));
+    assertEquals(invocationSpan, snapshot.parentSpanId().orElse(null));
+    assertTrue(snapshot.duration().isEmpty());
+    assertTrue(traceManager.popSpan(root, "tool", "fc-running").isPresent());
+  }
+
+  @Test
+  public void captureLlmErrorSpan_emptyStack_returnsEmptySnapshotWithoutThrowing() {
+    InvocationContext root = branchContext("inv", null);
+    TraceManager.LlmResponseSpanSnapshot empty =
+        TraceManager.LlmResponseSpanSnapshot.create(
+            /* spanId= */ null,
+            /* parentSpanId= */ null,
+            /* duration= */ null,
+            /* timeToFirstToken= */ null);
+
+    // The branch has no stack yet.
+    assertEquals(empty, traceManager.captureLlmErrorSpan(root));
+
+    // The branch's stack exists but has been drained.
+    traceManager.pushSpan(root, "agent:root");
+    assertTrue(traceManager.popSpan(root, "agent:").isPresent());
+    assertEquals(empty, traceManager.captureLlmErrorSpan(root));
   }
 }

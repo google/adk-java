@@ -384,6 +384,13 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
     assertEquals(llmRequests.get(0).get("span_id"), llmResponses.get(0).get("span_id"));
     assertEquals(llmRequests.get(1).get("span_id"), llmResponses.get(1).get("span_id"));
     assertEquals(agentStartings.get(1).get("span_id"), llmResponses.get(1).get("parent_span_id"));
+    // The coordinator's reply is logged with the worker's spans open, yet keeps its own span.
+    ImmutableList<Map<String, Object>> agentResponses = rowsOfType("AGENT_RESPONSE");
+    assertEquals(2, agentResponses.size());
+    assertTrue(((String) agentResponses.get(0).get("content")).contains("handing off"));
+    assertEquals(agentStartings.get(0).get("span_id"), agentResponses.get(0).get("span_id"));
+    assertTrue(((String) agentResponses.get(1).get("content")).contains("worker answer"));
+    assertEquals(agentStartings.get(1).get("span_id"), agentResponses.get(1).get("span_id"));
     assertEquals(2, rowsOfType("AGENT_COMPLETED").size());
     assertNotNull(
         "INVOCATION_COMPLETED should record latency",
@@ -614,7 +621,86 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
       assertEquals(postToolLlmSpanId, llmResponses.get(1).get("span_id"));
       assertEquals(agentSpanId, llmResponses.get(1).get("parent_span_id"));
       assertNotEquals(toolStarting.get("span_id"), llmResponses.get(1).get("span_id"));
+      // The tool response reopened the span, so the post-tool reply is timed from it.
+      assertNotNull(llmResponses.get(1).get("latency_ms"));
 
+      live.assertCleanFinalization(invocationSpanId, agentSpanId);
+    }
+  }
+
+  @Test
+  public void runLive_silentPostToolTurn_laterOutputOpensFreshSpanWithoutLatency()
+      throws Exception {
+    try (LiveTestHarness live = newLiveTestHarness()) {
+      FakeLiveModel model = new FakeLiveModel();
+      LlmAgent agent =
+          LlmAgent.builder()
+              .name("weather_agent")
+              .model(model)
+              .executor(Runnable::run)
+              .tools(new FixedTool("lookup_weather", ImmutableMap.of("temp_f", 72)))
+              .build();
+      Runner liveRunner =
+          Runner.builder().agent(agent).appName("test_app").plugins(live.plugin).build();
+      Session session = liveRunner.sessionService().createSession("test_app", "user").blockingGet();
+      LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+
+      TestSubscriber<Event> testSubscriber =
+          liveRunner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+      FakeLiveTransport transport = model.awaitConnection(0);
+
+      liveRequestQueue.content(Content.fromParts(Part.fromText("What is the weather?")));
+      await(
+          "initial typed request",
+          () ->
+              transport.clientContents.size() == 1
+                  && rowsOfType(live.rows, "LLM_REQUEST").size() == 1);
+      String invocationId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("invocation_id");
+      String invocationSpanId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("span_id");
+      String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
+
+      transport.push(toolCall("fc-weather", "lookup_weather"));
+      await(
+          "tool execution and forwarded function response",
+          () ->
+              transport.toolResponses.size() == 1
+                  && rowsOfType(live.rows, "TOOL_COMPLETED").size() == 1
+                  && testSubscriber.values().stream()
+                      .anyMatch(event -> !event.functionResponses().isEmpty()));
+      String postToolLlmSpanId = live.currentRootSpanId(invocationId).orElseThrow();
+      assertNotEquals(agentSpanId, postToolLlmSpanId);
+
+      // The model says nothing after the tool response, so the turn ends on one turn_complete.
+      transport.push(turnComplete());
+      await(
+          "silent post-tool turn complete",
+          () -> testSubscriber.values().stream().anyMatch(e -> e.turnComplete().orElse(false)));
+      assertEquals(agentSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      // The user then speaks, and realtime audio reaches the model without a model request.
+      liveRequestQueue.realtime(
+          Blob.builder().data(new byte[] {1, 2}).mimeType("audio/pcm").build());
+      await("realtime audio input", () -> transport.realtimeInputs.size() == 1);
+      transport.push(spoken("Anything else?"));
+      await("later speech", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
+      transport.push(turnComplete());
+      await(
+          "later turn complete",
+          () ->
+              testSubscriber.values().stream().filter(e -> e.turnComplete().orElse(false)).count()
+                  == 2);
+      assertEquals(agentSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      liveRequestQueue.close();
+      assertTrue(testSubscriber.await(5, SECONDS));
+      testSubscriber.assertComplete();
+
+      // The reply must not reuse the closed span, which would time it from the tool response.
+      assertEquals(1, rowsOfType(live.rows, "LLM_REQUEST").size());
+      Map<String, Object> llmResponse = onlyRow(live.rows, "LLM_RESPONSE");
+      assertNotEquals(postToolLlmSpanId, llmResponse.get("span_id"));
+      assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+      assertNull(llmResponse.get("latency_ms"));
       live.assertCleanFinalization(invocationSpanId, agentSpanId);
     }
   }
@@ -712,6 +798,138 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
     } finally {
       releaseFunctionCallAppend.complete(null);
       liveRequestQueue.close();
+    }
+  }
+
+  @Test
+  public void runLive_toolCallTurnEndsBeforeToolResponse_timesPostToolReplyOnReopenedSpan()
+      throws Exception {
+    CompletableFuture<Void> releaseTool = new CompletableFuture<>();
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    try (LiveTestHarness live = newLiveTestHarness()) {
+      FakeLiveModel model = new FakeLiveModel();
+      LlmAgent agent =
+          LlmAgent.builder()
+              .name("weather_agent")
+              .model(model)
+              .executor(Runnable::run)
+              .tools(new FixedTool("lookup_weather", ImmutableMap.of("temp_f", 72), releaseTool))
+              .build();
+      Runner liveRunner =
+          Runner.builder().agent(agent).appName("test_app").plugins(live.plugin).build();
+      Session session = liveRunner.sessionService().createSession("test_app", "user").blockingGet();
+
+      TestSubscriber<Event> testSubscriber =
+          liveRunner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+      FakeLiveTransport transport = model.awaitConnection(0);
+
+      liveRequestQueue.content(Content.fromParts(Part.fromText("What is the weather?")));
+      await(
+          "initial typed request",
+          () ->
+              transport.clientContents.size() == 1
+                  && rowsOfType(live.rows, "LLM_REQUEST").size() == 1);
+      String invocationId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("invocation_id");
+      String invocationSpanId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("span_id");
+      String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
+
+      // The server ends the tool-call turn while the tool is still running.
+      transport.push(toolCall("fc-weather", "lookup_weather"));
+      await("tool start", () -> rowsOfType(live.rows, "TOOL_STARTING").size() == 1);
+      transport.push(turnComplete());
+      await(
+          "tool-call turn complete",
+          () -> testSubscriber.values().stream().anyMatch(e -> e.turnComplete().orElse(false)));
+      assertTrue(rowsOfType(live.rows, "TOOL_COMPLETED").isEmpty());
+
+      releaseTool.complete(null);
+      await(
+          "tool completion and forwarded function response",
+          () ->
+              transport.toolResponses.size() == 1
+                  && rowsOfType(live.rows, "TOOL_COMPLETED").size() == 1
+                  && testSubscriber.values().stream()
+                      .anyMatch(event -> !event.functionResponses().isEmpty()));
+      String postToolLlmSpanId = live.currentRootSpanId(invocationId).orElseThrow();
+      assertNotEquals(agentSpanId, postToolLlmSpanId);
+
+      transport.push(spoken("It is 72 degrees."));
+      await("post-tool speech", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
+      transport.push(turnComplete());
+      await(
+          "post-tool turn complete",
+          () ->
+              testSubscriber.values().stream().filter(e -> e.turnComplete().orElse(false)).count()
+                  == 2);
+      assertEquals(agentSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      liveRequestQueue.close();
+      assertTrue(testSubscriber.await(5, SECONDS));
+      testSubscriber.assertComplete();
+
+      // The tool response reopened the span after that turn end, so the reply is timed from it.
+      Map<String, Object> llmResponse = onlyRow(live.rows, "LLM_RESPONSE");
+      assertEquals(postToolLlmSpanId, llmResponse.get("span_id"));
+      assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+      assertNotNull(llmResponse.get("latency_ms"));
+      live.assertCleanFinalization(invocationSpanId, agentSpanId);
+    } finally {
+      releaseTool.complete(null);
+      liveRequestQueue.close();
+    }
+  }
+
+  @Test
+  public void runLive_emptyOutputTranscriptionBeforeBareInterrupted_keepsLlmRequestSpanOpen()
+      throws Exception {
+    try (LiveTestHarness live = newLiveTestHarness()) {
+      FakeLiveModel model = new FakeLiveModel();
+      LlmAgent agent =
+          LlmAgent.builder().name("agent").model(model).executor(Runnable::run).build();
+      Runner liveRunner =
+          Runner.builder().agent(agent).appName("test_app").plugins(live.plugin).build();
+      Session session = liveRunner.sessionService().createSession("test_app", "user").blockingGet();
+      LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+
+      TestSubscriber<Event> testSubscriber =
+          liveRunner.runLive(session, liveRequestQueue, RunConfig.builder().build()).test();
+      FakeLiveTransport transport = model.awaitConnection(0);
+
+      liveRequestQueue.content(Content.fromParts(Part.fromText("Hello")));
+      await("initial request", () -> rowsOfType(live.rows, "LLM_REQUEST").size() == 1);
+      String invocationId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("invocation_id");
+      String invocationSpanId = (String) onlyRow(live.rows, "INVOCATION_STARTING").get("span_id");
+      String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
+      String llmSpanId = (String) onlyRow(live.rows, "LLM_REQUEST").get("span_id");
+
+      // An empty finished transcription is no output, so the bare interrupted stays an input ack.
+      transport.push(spokenFinished(""));
+      transport.push(interrupted());
+      await(
+          "empty transcription and bare interrupted",
+          () ->
+              testSubscriber.values().stream().anyMatch(e -> hasOutputTranscription(e, ""))
+                  && testSubscriber.values().stream().anyMatch(e -> e.interrupted().orElse(false)));
+      assertEquals(llmSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      transport.push(spoken("Hi there."));
+      await("speech", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
+      transport.push(turnComplete());
+      await(
+          "turn complete",
+          () -> testSubscriber.values().stream().anyMatch(e -> e.turnComplete().orElse(false)));
+      assertEquals(agentSpanId, live.currentRootSpanId(invocationId).orElse(null));
+
+      liveRequestQueue.close();
+      assertTrue(testSubscriber.await(5, SECONDS));
+      testSubscriber.assertComplete();
+
+      // The reply is still timed on the span that the request opened.
+      Map<String, Object> llmResponse = onlyRow(live.rows, "LLM_RESPONSE");
+      assertEquals(llmSpanId, llmResponse.get("span_id"));
+      assertEquals(agentSpanId, llmResponse.get("parent_span_id"));
+      assertNotNull(llmResponse.get("latency_ms"));
+      live.assertCleanFinalization(invocationSpanId, agentSpanId);
     }
   }
 
@@ -938,6 +1156,10 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
             part.inlineData().flatMap(Blob::mimeType).map("audio/pcm"::equals).orElse(false));
   }
 
+  private static boolean hasOutputTranscription(Event event, String text) {
+    return event.outputTranscription().flatMap(Transcription::text).map(text::equals).orElse(false);
+  }
+
   private static LiveServerMessage audioChunk(byte[] pcmBytes) {
     return LiveServerMessage.builder()
         .serverContent(
@@ -970,9 +1192,24 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
         .build();
   }
 
+  private static LiveServerMessage spokenFinished(String text) {
+    return LiveServerMessage.builder()
+        .serverContent(
+            LiveServerContent.builder()
+                .outputTranscription(Transcription.builder().text(text).finished(true).build())
+                .build())
+        .build();
+  }
+
   private static LiveServerMessage turnComplete() {
     return LiveServerMessage.builder()
         .serverContent(LiveServerContent.builder().turnComplete(true).build())
+        .build();
+  }
+
+  private static LiveServerMessage interrupted() {
+    return LiveServerMessage.builder()
+        .serverContent(LiveServerContent.builder().interrupted(true).build())
         .build();
   }
 
@@ -1157,13 +1394,22 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
     }
   }
 
-  /** A tool returning a fixed map result immediately. */
+  /** A tool returning a fixed map result, immediately or once {@code release} completes. */
   private static final class FixedTool extends BaseTool {
     private final ImmutableMap<String, Object> result;
+    private final @Nullable CompletableFuture<Void> release;
 
     FixedTool(String name, ImmutableMap<String, Object> result) {
+      this(name, result, /* release= */ null);
+    }
+
+    FixedTool(
+        String name,
+        ImmutableMap<String, Object> result,
+        @Nullable CompletableFuture<Void> release) {
       super(name, "Returns a fixed result.");
       this.result = result;
+      this.release = release;
     }
 
     @Override
@@ -1173,13 +1419,17 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
 
     @Override
     public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
-      return Single.just(result);
+      Single<Map<String, Object>> fixedResult = Single.just(result);
+      return release == null
+          ? fixedResult
+          : Completable.fromFuture(release).subscribeOn(Schedulers.io()).andThen(fixedResult);
     }
   }
 
   /** Records what the connection sends and lets the test push server messages. */
   private static final class FakeLiveTransport implements GeminiLiveTransport {
     final List<LiveSendClientContentParameters> clientContents = new CopyOnWriteArrayList<>();
+    final List<LiveSendRealtimeInputParameters> realtimeInputs = new CopyOnWriteArrayList<>();
     final List<LiveSendToolResponseParameters> toolResponses = new CopyOnWriteArrayList<>();
     final AtomicInteger closeCount = new AtomicInteger();
     final CompletableFuture<Consumer<LiveServerMessage>> receiver = new CompletableFuture<>();
@@ -1196,6 +1446,7 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
 
     @Override
     public CompletableFuture<Void> sendRealtimeInput(LiveSendRealtimeInputParameters params) {
+      realtimeInputs.add(params);
       return CompletableFuture.completedFuture(null);
     }
 

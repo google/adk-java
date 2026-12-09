@@ -162,24 +162,25 @@ public final class TraceManager {
 
     abstract Optional<String> parentSpanId();
 
-    abstract Optional<Instant> startTime();
+    /** Time since the model request started, absent when no request start was recorded. */
+    abstract Optional<Duration> duration();
 
-    abstract Optional<Instant> firstTokenTime();
-
-    abstract Duration duration();
+    /**
+     * Time from the model request start to its first response. Absent when the duration is, and for
+     * an error, which reports no first response.
+     */
+    abstract Optional<Duration> timeToFirstToken();
 
     static LlmResponseSpanSnapshot create(
         @Nullable String spanId,
         @Nullable String parentSpanId,
-        @Nullable Instant startTime,
-        @Nullable Instant firstTokenTime,
-        Duration duration) {
+        @Nullable Duration duration,
+        @Nullable Duration timeToFirstToken) {
       return new AutoValue_TraceManager_LlmResponseSpanSnapshot(
           Optional.ofNullable(spanId),
           Optional.ofNullable(parentSpanId),
-          Optional.ofNullable(startTime),
-          Optional.ofNullable(firstTokenTime),
-          duration);
+          Optional.ofNullable(duration),
+          Optional.ofNullable(timeToFirstToken));
     }
   }
 
@@ -413,43 +414,64 @@ public final class TraceManager {
       InvocationContext context, boolean isLive, boolean isPartial) {
     String branch = branchKey(context);
     Instant now = instantOrSystemNow(context);
+    // Without a span of its own, a non-live response must not borrow an ancestor's llm_request.
     SpanRecord current =
         isLive
             ? ensureLiveLlmRequestSpanOnBranch(branch, /* hasSyntheticStartTime= */ true, now)
-            : newestRecord(branch, (key, record) -> true).orElse(null);
+            : newestRecord(
+                    branch,
+                    (key, record) -> key.equals(branch) || !record.kind().equals("llm_request"))
+                .orElse(null);
 
     String spanId = null;
     String parentSpanId = null;
-    Instant startTime = null;
-    Instant firstTokenTime = null;
+    Duration duration = null;
+    Duration timeToFirstToken = null;
     if (current != null) {
       spanId = current.spanId();
       parentSpanId = current.parentSpanId();
       if (current.kind().equals("llm_request")) {
         current.firstTokenTime().compareAndSet(null, now);
         if (!current.hasSyntheticStartTime()) {
-          startTime = current.startTime();
-          firstTokenTime = current.firstTokenTime().get();
+          duration = Duration.between(current.startTime(), now);
+          timeToFirstToken = Duration.between(current.startTime(), current.firstTokenTime().get());
         }
       }
     }
 
-    Duration duration = Duration.ZERO;
-    if (isPartial) {
-      if (startTime != null) {
-        duration = Duration.between(startTime, now);
-      }
-    } else {
+    if (!isPartial) {
+      // The branch's open llm_request span, if any, is the record captured above.
       Deque<SpanRecord> stack = stacksByBranch.get(branch);
       if (stack != null && !stack.isEmpty() && stack.peekLast().kind().equals("llm_request")) {
-        RecordData popped = toRecordData(stack.removeLast(), now);
-        spanId = popped.spanId();
-        parentSpanId = popped.parentSpanId().orElse(null);
-        duration = popped.hasSyntheticStartTime() ? Duration.ZERO : popped.duration();
+        stack.removeLast();
       }
     }
+    return LlmResponseSpanSnapshot.create(spanId, parentSpanId, duration, timeToFirstToken);
+  }
+
+  /**
+   * Atomically captures span IDs and latency for an {@code LLM_ERROR} row, popping the calling
+   * branch's top {@code llm_request} span. With none open, the IDs are those of the enclosing agent
+   * or invocation span, skipping the model and tool spans of other work.
+   */
+  synchronized LlmResponseSpanSnapshot captureLlmErrorSpan(InvocationContext context) {
+    Deque<SpanRecord> stack = stacksByBranch.get(branchKey(context));
+    if (stack != null && !stack.isEmpty() && stack.peekLast().kind().equals("llm_request")) {
+      RecordData popped = toRecordData(stack.removeLast(), instantOrSystemNow(context));
+      return LlmResponseSpanSnapshot.create(
+          popped.spanId(),
+          popped.parentSpanId().orElse(null),
+          popped.hasSyntheticStartTime() ? null : popped.duration(),
+          /* timeToFirstToken= */ null);
+    }
+    SpanIds enclosing =
+        getCurrentAgentOrInvocationSpanAndParent(
+            context, /* eventBranch= */ null, /* author= */ null);
     return LlmResponseSpanSnapshot.create(
-        spanId, parentSpanId, startTime, firstTokenTime, duration);
+        enclosing.spanId().orElse(null),
+        enclosing.parentSpanId().orElse(null),
+        /* duration= */ null,
+        /* timeToFirstToken= */ null);
   }
 
   /**
