@@ -75,9 +75,9 @@ import org.springframework.stereotype.Service;
  * <ul>
  *   <li>To enable this loader: {@code adk.agents.loader=compiled}
  *   <li>To specify agent source directory: {@code adk.agents.source-dir=/path/to/agents}
- *   <li>Directory confinement (recommended, off by default): {@code
- *       adk.agents.confine-to-source-dir=true} restricts compiled classes to {@code source-dir}. A
- *       warning is logged while it is disabled.
+ *   <li>Directory confinement (on by default): {@code adk.agents.confine-to-source-dir=true}
+ *       restricts loaded class directories to {@code source-dir}. Set to {@code false} to opt out
+ *       (logs a warning).
  * </ul>
  */
 @Service("agentLoader")
@@ -100,10 +100,10 @@ public class CompiledAgentLoader implements AgentLoader {
     if (properties.getSourceDir() != null && !properties.getSourceDir().isEmpty()) {
       if (!properties.isConfineToSourceDir()) {
         logger.warn(
-            "Directory confinement is disabled (adk.agents.confine-to-source-dir=false); compiled"
+            "Directory confinement is disabled by adk.agents.confine-to-source-dir=false; compiled"
                 + " agents may be loaded from outside the configured source-dir via symlinks or"
-                + " build-output dirs. Set adk.agents.confine-to-source-dir=true to restrict"
-                + " loading to the source tree.");
+                + " build-output dirs. Remove this property or set it to true to restrict loading"
+                + " to the source tree.");
       }
       loadPathBasedAgents(allAgents);
     } else {
@@ -267,9 +267,10 @@ public class CompiledAgentLoader implements AgentLoader {
   }
 
   /**
-   * When confinement is enabled ({@code adk.agents.confine-to-source-dir=true}), returns true only
-   * if {@code classesDir}'s real path is inside {@code source-dir}, blocking a build-output dir or
-   * symlink from escaping the source tree. Off by default, so it is a no-op otherwise.
+   * Returns true only if {@code classesDir}'s real path is inside {@code source-dir}, blocking a
+   * build-output dir or symlink from escaping the source tree. Enabled by default ({@code
+   * adk.agents.confine-to-source-dir=true}); returns true unconditionally when set to {@code
+   * false}.
    */
   @VisibleForTesting
   boolean isDirWithinSourceRoot(Path classesDir) {
@@ -283,8 +284,8 @@ public class CompiledAgentLoader implements AgentLoader {
         return true;
       }
       logger.warn(
-          "Skipping directory outside the configured source-dir"
-              + " (adk.agents.confine-to-source-dir=true): {} is not within {}",
+          "Skipping directory outside source-dir: {} is not within {}. If intentional, set"
+              + " adk.agents.confine-to-source-dir=false.",
           real,
           root);
       return false;

@@ -85,3 +85,18 @@ The server also blocks pages that resolve their own domain to this machine. When
 `Origin`. Origins in `adk.web.cors.origins`, and their hosts, are exempt. A UI
 reached over loopback under another name, through a same-machine proxy or a
 hosts-file alias, therefore needs its origin listed. `*` turns both checks off.
+
+## Agent directory confinement
+
+By default (`adk.agents.confine-to-source-dir=true`), `CompiledAgentLoader`
+loads compiled agent classes only from directories whose real path is within
+`adk.agents.source-dir` (which defaults to `.`, the current working directory).
+Directories outside `source-dir`, including symlinks or out-of-tree
+`adk.agents.build-output-dirs` entries whose resolved path escapes `source-dir`,
+are skipped with a warning.
+
+To allow loading compiled agents from outside `source-dir`, set:
+
+```properties
+adk.agents.confine-to-source-dir=false
+```
