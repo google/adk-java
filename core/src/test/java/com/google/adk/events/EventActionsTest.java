@@ -27,6 +27,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -390,6 +391,67 @@ public final class EventActionsTest {
         .containsExactly("nested1", 10, "nested2", 22, "nested3", 30);
     assertThat(merged.stateDelta()).containsEntry("c", 100);
     assertThat(merged.stateDelta()).containsEntry("d", 200);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // the nested map is known to be Map<String, Object>
+  public void merge_deeplyMergesStateDeltaWithNestedNullValues() {
+    Map<String, Object> targetNested = new LinkedHashMap<>();
+    targetNested.put("keepNull", null);
+    targetNested.put("overwriteWithNull", "old");
+    targetNested.put("overwriteMapWithNull", ImmutableMap.of("k", "v"));
+    targetNested.put("overwriteWithMap", null);
+    Map<String, Object> targetDeep = new LinkedHashMap<>();
+    targetDeep.put("a", null);
+    targetDeep.put("b", 1);
+    targetNested.put("deep", targetDeep);
+
+    Map<String, Object> sourceNested = new LinkedHashMap<>();
+    sourceNested.put("overwriteWithNull", null);
+    sourceNested.put("overwriteMapWithNull", null);
+    sourceNested.put("newNull", null);
+    sourceNested.put("overwriteWithMap", ImmutableMap.of("x", 1));
+    Map<String, Object> sourceDeep = new LinkedHashMap<>();
+    sourceDeep.put("b", 2);
+    sourceDeep.put("c", null);
+    sourceNested.put("deep", sourceDeep);
+
+    EventActions eventActions1 = EventActions.builder().build();
+    eventActions1.stateDelta().put("profile", targetNested);
+    EventActions eventActions2 = EventActions.builder().build();
+    eventActions2.stateDelta().put("profile", sourceNested);
+
+    EventActions merged = eventActions1.toBuilder().merge(eventActions2).build();
+
+    Map<String, Object> mergedProfile = (Map<String, Object>) merged.stateDelta().get("profile");
+    assertThat(mergedProfile).hasSize(6);
+    assertThat(mergedProfile).containsEntry("keepNull", null);
+    assertThat(mergedProfile).containsEntry("overwriteWithNull", null);
+    assertThat(mergedProfile).containsEntry("overwriteMapWithNull", null);
+    assertThat(mergedProfile).containsEntry("newNull", null);
+    assertThat(mergedProfile).containsEntry("overwriteWithMap", ImmutableMap.of("x", 1));
+    assertThat((Map<String, Object>) mergedProfile.get("deep"))
+        .containsExactly("a", null, "b", 2, "c", null);
+    assertThat(targetNested).containsEntry("overwriteWithNull", "old");
+    assertThat(targetDeep).containsExactly("a", null, "b", 1);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // the nested map is known to be Map<String, Object>
+  public void merge_deeplyMergesImmutableTargetWithNullSourceValue() {
+    Map<String, Object> sourceNested = new LinkedHashMap<>();
+    sourceNested.put("existing", null);
+    sourceNested.put("added", null);
+
+    EventActions eventActions1 = EventActions.builder().build();
+    eventActions1.stateDelta().put("profile", ImmutableMap.of("existing", "value", "kept", 1));
+    EventActions eventActions2 = EventActions.builder().build();
+    eventActions2.stateDelta().put("profile", sourceNested);
+
+    EventActions merged = eventActions1.toBuilder().merge(eventActions2).build();
+
+    assertThat((Map<String, Object>) merged.stateDelta().get("profile"))
+        .containsExactly("existing", null, "kept", 1, "added", null);
   }
 
   @Test

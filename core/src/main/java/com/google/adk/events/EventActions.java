@@ -26,6 +26,7 @@ import com.google.adk.workflow.Route;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -524,7 +525,7 @@ public class EventActions extends JsonBaseModel {
       return this;
     }
 
-    private static Object deepMerge(Object target, Object source) {
+    private static @Nullable Object deepMerge(@Nullable Object target, @Nullable Object source) {
       if (!(target instanceof Map) || !(source instanceof Map)) {
         // If one of them is not a map, the source value overwrites the target.
         return source;
@@ -546,9 +547,12 @@ public class EventActions extends JsonBaseModel {
         }
       }
 
-      // Create a new map to prevent UnsupportedOperationException from immutable maps
-      Map<Object, Object> mergedMap = new ConcurrentHashMap<>(targetMap);
-      sourceMap.forEach((key, value) -> mergedMap.merge(key, value, Builder::deepMerge));
+      // LinkedHashMap and put() preserve nested nulls that ConcurrentHashMap/Map.merge() reject.
+      Map<Object, @Nullable Object> mergedMap = new LinkedHashMap<>(targetMap);
+      for (Map.Entry<?, ?> entry : sourceMap.entrySet()) {
+        Object key = entry.getKey();
+        mergedMap.put(key, deepMerge(mergedMap.get(key), entry.getValue()));
+      }
       return mergedMap;
     }
 
