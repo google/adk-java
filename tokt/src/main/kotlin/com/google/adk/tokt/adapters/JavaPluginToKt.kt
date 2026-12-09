@@ -145,9 +145,8 @@ internal class JavaPluginToKt(
     val override = onDispatcher { plugin.beforeModelCallback(javaContext, builder) }
     reconcileActionsToKt(javaContext.eventActions(), context.eventActions)
     return if (override != null) CallbackChoice.Break(LlmResponseCodec.fromJava(override))
-    // Re-apply onto the original request to preserve Kotlin-only fields (toolsDict, cache config);
-    // LlmRequestCodec.fromJava would build a fresh request and drop them, breaking agent transfer.
-    else CallbackChoice.Continue(reapplyJavaRequest(request, builder.build()))
+    // Re-apply onto request to keep Kotlin-only fields; tools added here apply to this step only.
+    else CallbackChoice.Continue(reapplyJavaRequest(request, builder.build(), dispatcher))
   }
 
   override suspend fun afterModel(

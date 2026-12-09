@@ -88,7 +88,7 @@ internal class JavaToolToKt(
     llmRequest: KtLlmRequest,
   ): KtLlmRequest {
     val javaToolContext = ktToolContextToJava(toolContext, dispatcher)
-    return bridgeProcessLlmRequest(llmRequest) { builder ->
+    return bridgeProcessLlmRequest(llmRequest, dispatcher, selfTool = this) { builder ->
       withContext(dispatcher) {
         javaTool.processLlmRequest(builder, javaToolContext).toFlowable<Any>().awaitFirstOrNull()
       }

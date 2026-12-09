@@ -36,8 +36,8 @@ import kotlinx.coroutines.withContext
  * [JavaToolToKt] on the same `dispatcher`.
  *
  * Both `getTools` (tool provisioning) and `processLlmRequest` are bridged; the latter lets the Java
- * toolset mutate the request's contents/config, which are re-applied to the Kotlin request while
- * preserving Kotlin-only fields (model, toolsDict).
+ * toolset mutate the request's contents, config, and tools, which are re-applied to the Kotlin
+ * request while preserving Kotlin-only fields (model, existing `toolsDict`).
  */
 internal class JavaToolsetToKt(
   internal val javaToolset: JavaBaseToolset,
@@ -67,7 +67,7 @@ internal class JavaToolsetToKt(
     llmRequest: KtLlmRequest,
   ): KtLlmRequest {
     val javaToolContext = ktToolContextToJava(toolContext, dispatcher)
-    return bridgeProcessLlmRequest(llmRequest) { builder ->
+    return bridgeProcessLlmRequest(llmRequest, dispatcher) { builder ->
       withContext(dispatcher) {
         javaToolset.processLlmRequest(builder, javaToolContext).toFlowable<Any>().awaitFirstOrNull()
       }

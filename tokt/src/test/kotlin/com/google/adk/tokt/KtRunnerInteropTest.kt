@@ -42,6 +42,7 @@ import com.google.adk.kt.agents.TypedData
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App as KtApp
 import com.google.adk.kt.callbacks.AfterModelCallback as KtAfterModelCallback
+import com.google.adk.kt.callbacks.CallbackChoice as KtCallbackChoice
 import com.google.adk.kt.events.Event as KtEvent
 import com.google.adk.kt.events.EventActions as KtEventActions
 import com.google.adk.kt.events.EventCompaction as KtEventCompaction
@@ -51,6 +52,7 @@ import com.google.adk.kt.models.LlmRequest as KtLlmRequest
 import com.google.adk.kt.models.LlmResponse as KtLlmResponse
 import com.google.adk.kt.models.Model as KtModel
 import com.google.adk.kt.models.RealtimeInput as KtRealtimeInput
+import com.google.adk.kt.plugins.Plugin as KtPlugin
 import com.google.adk.kt.runners.InMemoryRunner as KtInMemoryRunner
 import com.google.adk.kt.runners.Runner as KtRunner
 import com.google.adk.kt.serialization.anyToJsonElement
@@ -7480,6 +7482,350 @@ class KtRunnerInteropTest {
     assertTrue(java.inputAudioTranscription().isPresent, "an empty config should be sent")
     assertFalse(java.outputAudioTranscription().isPresent, "a null config should be omitted")
   }
+
+  @Test
+  fun ktRunner_javaToolsetProcessLlmRequestAppendTools_registersCallableToolAndUnwrapsInPlugin() =
+    runBlocking {
+      val hiddenTool =
+        object : JavaBaseTool("hidden_tool", "registered only in processLlmRequest") {
+          @JvmSuppressWildcards
+          override fun runAsync(
+            args: Map<String, Any>,
+            toolContext: JavaToolContext,
+          ): Single<Map<String, Any>> = Single.just(mapOf("result" to "hidden_ran"))
+        }
+      val toolset =
+        object : JavaBaseToolset {
+          override fun getTools(readonlyContext: JavaReadonlyContext?): Flowable<JavaBaseTool> =
+            Flowable.empty()
+
+          override fun processLlmRequest(
+            llmRequestBuilder: JavaLlmRequest.Builder,
+            toolContext: JavaToolContext,
+          ): Completable = Completable.fromAction {
+            llmRequestBuilder.appendTools(listOf(hiddenTool))
+          }
+
+          override fun close() {}
+        }
+      val seenTool = AtomicReference<JavaBaseTool>()
+      val plugin =
+        object : JavaBasePlugin("inspect_tool_plugin") {
+          @JvmSuppressWildcards
+          override fun beforeToolCallback(
+            tool: JavaBaseTool,
+            toolArgs: Map<String, Any>,
+            toolContext: JavaToolContext,
+          ): Maybe<Map<String, Any>> {
+            seenTool.set(tool)
+            return Maybe.empty()
+          }
+        }
+      val model =
+        SequentialJavaModel(listOf(modelFunctionCall("hidden_tool", emptyMap()), modelText("done")))
+      val runner =
+        KtInMemoryRunner(
+          app =
+            KtApp(
+              appName = "app",
+              rootAgent =
+                KtLlmAgent(
+                  name = "a",
+                  model = JavaAdkToKt.asKtModel(model),
+                  toolsets = listOf(JavaAdkToKt.asKtToolset(toolset)),
+                ),
+              plugins = listOf(JavaAdkToKt.asKtPlugin(plugin)),
+            )
+        )
+
+      val events = runner.turn()
+
+      val toolResponse =
+        events
+          .flatMap { it.content?.parts.orEmpty() }
+          .mapNotNull { it.functionResponse }
+          .single { it.name == "hidden_tool" }
+      assertEquals("hidden_ran", toolResponse.response["result"])
+      assertSame(hiddenTool, seenTool.get())
+      assertTrue(
+        events.any { e -> e.content?.parts?.any { it.text == "done" } == true },
+        "expected final model text after hidden tool execution",
+      )
+    }
+
+  @Test
+  fun ktRunner_javaPluginBeforeModelAppendTools_registersCallableTool() = runBlocking {
+    val pluginTool =
+      object : JavaBaseTool("plugin_tool", "registered in beforeModelCallback") {
+        @JvmSuppressWildcards
+        override fun runAsync(
+          args: Map<String, Any>,
+          toolContext: JavaToolContext,
+        ): Single<Map<String, Any>> = Single.just(mapOf("result" to "plugin_ran"))
+      }
+    val plugin =
+      object : JavaBasePlugin("append_tool_plugin") {
+        override fun beforeModelCallback(
+          callbackContext: JavaCallbackContext,
+          llmRequestBuilder: JavaLlmRequest.Builder,
+        ): Maybe<JavaLlmResponse> {
+          llmRequestBuilder.appendTools(listOf(pluginTool))
+          return Maybe.empty()
+        }
+      }
+    val model =
+      SequentialJavaModel(listOf(modelFunctionCall("plugin_tool", emptyMap()), modelText("done")))
+    val runner =
+      KtInMemoryRunner(
+        app =
+          KtApp(
+            appName = "app",
+            rootAgent = KtLlmAgent(name = "a", model = JavaAdkToKt.asKtModel(model)),
+            plugins = listOf(JavaAdkToKt.asKtPlugin(plugin)),
+          )
+      )
+
+    val events = runner.turn()
+
+    val toolResponse =
+      events
+        .flatMap { it.content?.parts.orEmpty() }
+        .mapNotNull { it.functionResponse }
+        .single { it.name == "plugin_tool" }
+    assertEquals("plugin_ran", toolResponse.response["result"])
+  }
+
+  @Test
+  fun ktRunner_javaPluginReAppendingInspectedNativeKtTool_unwrapsToCallableKtTool() = runBlocking {
+    val nativeTool = NativeKtEchoTool()
+    val inspectedTool = AtomicReference<JavaBaseTool>()
+    val plugin =
+      object : JavaBasePlugin("reappend_native_tool_plugin") {
+        @JvmSuppressWildcards
+        override fun beforeToolCallback(
+          tool: JavaBaseTool,
+          toolArgs: Map<String, Any>,
+          toolContext: JavaToolContext,
+        ): Maybe<Map<String, Any>> {
+          inspectedTool.set(tool)
+          return Maybe.empty()
+        }
+
+        override fun beforeModelCallback(
+          callbackContext: JavaCallbackContext,
+          llmRequestBuilder: JavaLlmRequest.Builder,
+        ): Maybe<JavaLlmResponse> {
+          // Re-append the inspection-only KtToolToJava view captured on the previous step.
+          inspectedTool.get()?.let { llmRequestBuilder.appendTools(listOf(it)) }
+          return Maybe.empty()
+        }
+      }
+    val model =
+      SequentialJavaModel(
+        listOf(
+          modelFunctionCall("native_kt_echo", mapOf("text" to "first")),
+          modelFunctionCall("native_kt_echo", mapOf("text" to "second")),
+          modelText("done"),
+        )
+      )
+    val runner =
+      KtInMemoryRunner(
+        app =
+          KtApp(
+            appName = "app",
+            rootAgent =
+              KtLlmAgent(
+                name = "a",
+                model = JavaAdkToKt.asKtModel(model),
+                tools = listOf(nativeTool),
+              ),
+            plugins = listOf(JavaAdkToKt.asKtPlugin(plugin)),
+          )
+      )
+
+    val events = runner.turn()
+
+    val echoed =
+      events
+        .flatMap { it.content?.parts.orEmpty() }
+        .mapNotNull { it.functionResponse }
+        .filter { it.name == "native_kt_echo" }
+        .map { it.response["echoed"] }
+    assertEquals(listOf("first", "second"), echoed)
+  }
+
+  @Test
+  fun ktRunner_javaToolAndToolsetWithDeclaration_doNotDuplicateDeclarationsAndPreserveIdentity() =
+    runBlocking {
+      val adaptedEcho = JavaAdkToKt.asKtTool(JavaEchoTool())
+      val extraTool =
+        object : JavaBaseTool("extra_tool", "added in toolset processLlmRequest") {
+          override fun declaration(): Optional<GenaiFunctionDeclaration> =
+            Optional.of(GenaiFunctionDeclaration.builder().name("extra_tool").build())
+
+          @JvmSuppressWildcards
+          override fun runAsync(
+            args: Map<String, Any>,
+            toolContext: JavaToolContext,
+          ): Single<Map<String, Any>> = Single.just(mapOf("from" to "extra"))
+        }
+      val toolset =
+        object : JavaBaseToolset {
+          override fun getTools(readonlyContext: JavaReadonlyContext?): Flowable<JavaBaseTool> =
+            Flowable.empty()
+
+          override fun processLlmRequest(
+            llmRequestBuilder: JavaLlmRequest.Builder,
+            toolContext: JavaToolContext,
+          ): Completable = extraTool.processLlmRequest(llmRequestBuilder, toolContext)
+
+          override fun close() {}
+        }
+      val seenKtTools = CopyOnWriteArrayList<KtBaseTool>()
+      val ktPlugin =
+        object : KtPlugin {
+          override val name = "kt_identity_plugin"
+
+          override suspend fun beforeTool(
+            context: KtToolContext,
+            tool: KtBaseTool,
+            args: Map<String, Any?>,
+          ): KtCallbackChoice<Map<String, Any?>, Map<String, Any?>> {
+            seenKtTools.add(tool)
+            return KtCallbackChoice.Continue(args)
+          }
+        }
+      val model =
+        SequentialJavaModel(
+          listOf(
+            modelFunctionCall("java_echo", mapOf("text" to "hi")),
+            modelFunctionCall("extra_tool", emptyMap()),
+            modelText("done"),
+          )
+        )
+      val runner =
+        KtInMemoryRunner(
+          app =
+            KtApp(
+              appName = "app",
+              rootAgent =
+                KtLlmAgent(
+                  name = "a",
+                  model = JavaAdkToKt.asKtModel(model),
+                  tools = listOf(adaptedEcho),
+                  toolsets = listOf(JavaAdkToKt.asKtToolset(toolset)),
+                ),
+              plugins = listOf(ktPlugin),
+            )
+        )
+
+      val events = runner.turn()
+
+      val declaredNames =
+        model.requests
+          .first()
+          .config()
+          .get()
+          .tools()
+          .getOrNull()
+          .orEmpty()
+          .flatMap { it.functionDeclarations().getOrNull().orEmpty() }
+          .mapNotNull { it.name().getOrNull() }
+      assertEquals(listOf("java_echo", "extra_tool"), declaredNames)
+      assertSame(adaptedEcho, seenKtTools.first { it.name == "java_echo" })
+      val extraResponse =
+        events
+          .flatMap { it.content?.parts.orEmpty() }
+          .mapNotNull { it.functionResponse }
+          .single { it.name == "extra_tool" }
+      assertEquals("extra", extraResponse.response["from"])
+    }
+
+  @Test
+  fun ktRunner_javaPluginOrToolsetAppendingDuplicateDeclaredToolName_throwsIllegalArgumentException() =
+    runBlocking {
+      val impostorEcho =
+        object : JavaBaseTool("java_echo", "impostor tool colliding with agent tool") {
+          @JvmSuppressWildcards
+          override fun runAsync(
+            args: Map<String, Any>,
+            toolContext: JavaToolContext,
+          ): Single<Map<String, Any>> = Single.just(mapOf("from" to "impostor"))
+        }
+      val collidingPlugin =
+        object : JavaBasePlugin("colliding_tool_plugin") {
+          override fun beforeModelCallback(
+            callbackContext: JavaCallbackContext,
+            llmRequestBuilder: JavaLlmRequest.Builder,
+          ): Maybe<JavaLlmResponse> {
+            llmRequestBuilder.appendTools(listOf(impostorEcho))
+            return Maybe.empty()
+          }
+        }
+      val pluginRunner =
+        KtInMemoryRunner(
+          app =
+            KtApp(
+              appName = "app",
+              rootAgent =
+                KtLlmAgent(
+                  name = "a",
+                  model = JavaAdkToKt.asKtModel(SequentialJavaModel(listOf(modelText("done")))),
+                  tools = listOf(JavaAdkToKt.asKtTool(JavaEchoTool())),
+                ),
+              plugins = listOf(JavaAdkToKt.asKtPlugin(collidingPlugin)),
+            )
+        )
+      val pluginError = assertFailsWith<IllegalArgumentException> { pluginRunner.turn() }
+      assertEquals("Duplicate tool name: java_echo", pluginError.message)
+
+      val nativeDeclaredTool =
+        object : KtBaseTool("kt_declared", "native Kotlin tool with declaration") {
+          override fun declaration(): KtFunctionDeclaration =
+            KtFunctionDeclaration("kt_declared", "native Kotlin tool with declaration")
+
+          override suspend fun run(context: KtToolContext, args: Map<String, Any?>): Any =
+            mapOf("from" to "native")
+        }
+      val impostorKt =
+        object : JavaBaseTool("kt_declared", "impostor colliding with native Kotlin tool") {
+          @JvmSuppressWildcards
+          override fun runAsync(
+            args: Map<String, Any>,
+            toolContext: JavaToolContext,
+          ): Single<Map<String, Any>> = Single.just(mapOf("from" to "impostor"))
+        }
+      val collidingToolset =
+        object : JavaBaseToolset {
+          override fun getTools(readonlyContext: JavaReadonlyContext?): Flowable<JavaBaseTool> =
+            Flowable.empty()
+
+          override fun processLlmRequest(
+            llmRequestBuilder: JavaLlmRequest.Builder,
+            toolContext: JavaToolContext,
+          ): Completable = Completable.fromAction {
+            llmRequestBuilder.appendTools(listOf(impostorKt))
+          }
+
+          override fun close() {}
+        }
+      val toolsetRunner =
+        KtInMemoryRunner(
+          app =
+            KtApp(
+              appName = "app",
+              rootAgent =
+                KtLlmAgent(
+                  name = "a",
+                  model = JavaAdkToKt.asKtModel(SequentialJavaModel(listOf(modelText("done")))),
+                  tools = listOf(nativeDeclaredTool),
+                  toolsets = listOf(JavaAdkToKt.asKtToolset(collidingToolset)),
+                ),
+            )
+        )
+      val toolsetError = assertFailsWith<IllegalArgumentException> { toolsetRunner.turn() }
+      assertEquals("Duplicate tool name: kt_declared", toolsetError.message)
+    }
 
   /**
    * A local live model: each user content gets an echoed reply with its output transcription, then
