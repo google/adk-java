@@ -35,8 +35,10 @@ import io.modelcontextprotocol.client.transport.ServerParameters;
 import io.modelcontextprotocol.spec.McpSchema.ListToolsResult;
 import io.reactivex.rxjava3.core.Flowable;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,6 +65,7 @@ public class McpToolset implements BaseToolset {
   private final ObjectMapper objectMapper;
   private final @Nullable Object toolFilter;
   private final @Nullable CallToolResultMapper callToolResultMapper;
+  private final @Nullable HeaderScopedMcpSessions headerSessions;
 
   private static final int MAX_RETRIES = 3;
   private static final long RETRY_DELAY_MILLIS = 100;
@@ -99,6 +102,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = Objects.requireNonNull(toolPredicate);
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -114,6 +118,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = ImmutableList.copyOf(toolNames);
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -127,6 +132,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = null;
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -142,6 +148,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = Objects.requireNonNull(toolPredicate);
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -157,6 +164,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = ImmutableList.copyOf(toolNames);
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -170,6 +178,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = null;
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -205,6 +214,7 @@ public class McpToolset implements BaseToolset {
     this.objectMapper = Objects.requireNonNull(objectMapper);
     this.toolFilter = Objects.requireNonNull(toolPredicate);
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -220,6 +230,7 @@ public class McpToolset implements BaseToolset {
     this.objectMapper = Objects.requireNonNull(objectMapper);
     this.toolFilter = ImmutableList.copyOf(toolNames);
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -233,6 +244,7 @@ public class McpToolset implements BaseToolset {
     this.objectMapper = Objects.requireNonNull(objectMapper);
     this.toolFilter = null;
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -250,6 +262,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = Objects.requireNonNull(toolPredicate);
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -267,6 +280,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = ImmutableList.copyOf(toolNames);
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -280,6 +294,7 @@ public class McpToolset implements BaseToolset {
     this.mcpSessionManager = new McpSessionManager(Objects.requireNonNull(connectionParams));
     this.toolFilter = null;
     this.callToolResultMapper = null;
+    this.headerSessions = null;
   }
 
   /**
@@ -296,11 +311,13 @@ public class McpToolset implements BaseToolset {
       McpSessionManager mcpSessionManager,
       ObjectMapper objectMapper,
       @Nullable Object toolFilter,
-      @Nullable CallToolResultMapper callToolResultMapper) {
+      @Nullable CallToolResultMapper callToolResultMapper,
+      @Nullable HeaderScopedMcpSessions headerSessions) {
     this.mcpSessionManager = Objects.requireNonNull(mcpSessionManager);
     this.objectMapper = Objects.requireNonNull(objectMapper);
     this.toolFilter = toolFilter;
     this.callToolResultMapper = callToolResultMapper;
+    this.headerSessions = headerSessions;
   }
 
   public static Builder builder() {
@@ -313,6 +330,7 @@ public class McpToolset implements BaseToolset {
     private @Nullable ObjectMapper objectMapper = null;
     private @Nullable Object toolFilter = null;
     private @Nullable CallToolResultMapper callToolResultMapper = null;
+    private @Nullable Function<ReadonlyContext, Map<String, String>> headerProvider = null;
 
     private Builder() {}
 
@@ -368,12 +386,36 @@ public class McpToolset implements BaseToolset {
       return this;
     }
 
+    /**
+     * Sets a function that returns extra HTTP headers for the MCP server, such as the signed-in
+     * user's {@code Authorization} header. It is called with the current context before tools are
+     * listed and before each tool call. The headers it returns are added to the connection's own
+     * headers, replacing any with the same name.
+     *
+     * <p>The toolset keeps one MCP session per distinct set of returned headers, so different users
+     * never share a session. A session that has been idle for 15 minutes is closed. Stdio servers
+     * take no headers; for them the provider is not called and a single session is used.
+     *
+     * <p>Same as {@code header_provider} in ADK Python's {@code McpToolset}.
+     */
+    @CanIgnoreReturnValue
+    public Builder headerProvider(
+        @Nullable Function<ReadonlyContext, Map<String, String>> headerProvider) {
+      this.headerProvider = headerProvider;
+      return this;
+    }
+
     public McpToolset build() {
+      McpSessionManager sessionManager =
+          Objects.requireNonNull(mcpSessionManager, "Connection params must be set");
       return new McpToolset(
-          Objects.requireNonNull(mcpSessionManager, "Connection params must be set"),
+          sessionManager,
           objectMapper != null ? objectMapper : JsonBaseModel.getMapper(),
           toolFilter,
-          callToolResultMapper);
+          callToolResultMapper,
+          headerProvider != null
+              ? new HeaderScopedMcpSessions(sessionManager, headerProvider)
+              : null);
     }
   }
 
@@ -381,6 +423,9 @@ public class McpToolset implements BaseToolset {
   public Flowable<BaseTool> getTools(ReadonlyContext readonlyContext) {
     return Flowable.defer(
             () -> {
+              if (this.headerSessions != null) {
+                return listToolsWithHeaders(this.headerSessions, readonlyContext);
+              }
               if (this.mcpSession == null) {
                 logger.info("MCP session is null, initializing.");
                 this.mcpSession = this.mcpSessionManager.createSession();
@@ -449,8 +494,42 @@ public class McpToolset implements BaseToolset {
         .map(tools -> tools);
   }
 
+  /** Lists tools on the session for the headers the header provider returns for this context. */
+  private Flowable<BaseTool> listToolsWithHeaders(
+      HeaderScopedMcpSessions headerSessions, ReadonlyContext readonlyContext) {
+    ListToolsResult toolsResponse;
+    McpSyncClient session;
+    try (HeaderScopedMcpSessions.Lease lease =
+        headerSessions.acquire(headerSessions.headersFor(readonlyContext))) {
+      session = lease.client();
+      try {
+        toolsResponse = session.listTools();
+      } catch (RuntimeException e) {
+        // Let the retry open a new session for the same headers.
+        lease.discard();
+        throw e;
+      }
+    }
+    return Flowable.fromStream(
+        toolsResponse.tools().stream()
+            .filter(tool -> McpToolNameFilter.isAllowed(tool.name()))
+            .<BaseTool>map(
+                tool ->
+                    new McpTool(
+                        tool,
+                        session,
+                        this.mcpSessionManager,
+                        this.objectMapper,
+                        this.callToolResultMapper,
+                        headerSessions))
+            .filter(tool -> isToolSelected(tool, toolFilter, readonlyContext)));
+  }
+
   @Override
   public void close() {
+    if (this.headerSessions != null) {
+      this.headerSessions.close();
+    }
     if (this.mcpSession != null) {
       try {
         this.mcpSession.close();
