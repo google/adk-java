@@ -393,7 +393,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
    * failure of a tool the model asked for is the tool span's, as in Python ADK.
    */
   private static void recordModelCallFailure(Span span, Throwable error) {
-    Tracing.recordFailure(span, error, error.getMessage());
+    Tracing.recordFailure(span, error, Tracing.failureDescription(error));
   }
 
   /**
@@ -862,8 +862,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
             .compose(
                 Tracing.<Event>trace("send_data")
                     .setParent(spanContext)
-                    .onError(
-                        (span, error) -> Tracing.recordFailure(span, error, error.getMessage())));
+                    .onError((span, error) ->
+                        Tracing.recordFailure(span, error, Tracing.failureDescription(error))));
   }
 
   /**

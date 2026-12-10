@@ -87,6 +87,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1069,6 +1070,21 @@ public final class NodeTracingTest {
 
     // As afterRun, compaction keeps the turn's span across the last append's thread hop.
     assertThat(summarizerSpan.get()).isEqualTo(span("invoke_workflow wf").getSpanId());
+  }
+
+  @Test
+  public void run_childFailingWithAWrappedGenAiError_describesTheNestedWorkflowByItsMessage() {
+    Tracing.setCaptureMessageContentForTesting(true);
+    ClientException notFound = new ClientException(404, "NOT_FOUND", "No such model.");
+    Workflow inner =
+        workflow("inner", new Edge(START, throwing("boom", new ExecutionException(notFound))));
+
+    runFailingAsApp(workflow("outer", new Edge(START, inner)), ExecutionException.class);
+
+    // A nested workflow gives its child's message, of the error the async client wrapped.
+    assertThat(span("invoke_workflow inner").getStatus().getDescription())
+        .isEqualTo(notFound.getMessage());
+    assertThat(span("invoke_workflow inner").getAttributes().get(ERROR_TYPE)).isEqualTo("404");
   }
 
   @Test

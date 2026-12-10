@@ -17,6 +17,7 @@
 package com.google.adk.telemetry;
 
 import static com.google.adk.testing.TestUtils.createFunctionCallLlmResponse;
+import static com.google.adk.testing.TestUtils.createInvocationContext;
 import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -25,10 +26,12 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.StreamingMode;
 import com.google.adk.events.Event;
+import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
@@ -288,8 +291,32 @@ public final class GenerateContentTracingTest {
     run(agent, RunConfig.builder().build());
 
     SpanData span = span(SPAN_NAME);
-    assertThat(span.getStatus().getDescription()).isEqualTo("model boom");
+    assertThat(span.getStatus().getDescription()).isEqualTo("IllegalStateException: model boom");
     assertThat(span.getEvents().stream().map(e -> e.getName())).containsExactly("exception");
+  }
+
+  @Test
+  public void traceCallLlm_failedCall_recordsTheExceptionAndMessageOnlyWithContentCapture() {
+    InvocationContext context =
+        createInvocationContext(createTestAgentBuilder(createTestLlm(text("x"))).build());
+    LlmRequest request = LlmRequest.builder().model("test-llm").build();
+    ExecutionException failure =
+        new ExecutionException(new ClientException(404, "NOT_FOUND", "No such model."));
+
+    Span withoutCapture = Tracing.getTracer().spanBuilder("a").startSpan();
+    Tracing.traceCallLlm(withoutCapture, context, "event", request, text("x"), failure);
+    withoutCapture.end();
+    Tracing.setCaptureMessageContentForTesting(true);
+    Span withCapture = Tracing.getTracer().spanBuilder("b").startSpan();
+    Tracing.traceCallLlm(withCapture, context, "event", request, text("x"), failure);
+    withCapture.end();
+
+    assertThat(span("a").getStatus().getDescription()).isEqualTo("404");
+    assertThat(span("a").getEvents()).isEmpty();
+    assertThat(span("b").getStatus().getDescription())
+        .isEqualTo("ClientException: " + failure.getCause().getMessage());
+    assertThat(span("b").getEvents().stream().map(e -> e.getName())).containsExactly("exception");
+    assertThat(span("b").getAttributes().get(ERROR_TYPE)).isEqualTo("404");
   }
 
   @Test
@@ -474,6 +501,16 @@ public final class GenerateContentTracingTest {
     assertThat(Tracing.errorType(new RuntimeException(notFound))).isEqualTo("404");
     assertThat(Tracing.errorType(new IllegalStateException(notFound)))
         .isEqualTo("IllegalStateException");
+  }
+
+  @Test
+  public void failureDescription_genAiErrorWrappedByTheAsyncClient_describesTheGenAiError() {
+    ClientException notFound = new ClientException(404, "NOT_FOUND", "No such model.");
+
+    assertThat(Tracing.failureDescription(new ExecutionException(notFound)))
+        .isEqualTo("ClientException: " + notFound.getMessage());
+    assertThat(Tracing.failureDescription(new IllegalStateException((String) null)))
+        .isEqualTo("IllegalStateException: ");
   }
 
   @CanIgnoreReturnValue

@@ -28,6 +28,7 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.telemetry.Tracing;
 import com.google.adk.workflow.ResumeScan.Interception;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -860,7 +861,7 @@ public final class NodeRunner {
           ImmutableList.of(),
           context -> context.requireNodeState().failure(),
           // Python raises the root's failure through its span rather than handing it back.
-          NodeTracing::failureDescription,
+          Tracing::failureDescription,
           attempts);
     });
   }
@@ -1076,7 +1077,8 @@ public final class NodeRunner {
               nestedInWorkflow,
               spanEventIds,
               NodeExecutionState::failure,
-              NodeTracing::messageDescription,
+              // As in Python, a nested workflow gives only its failed child's message.
+              Tracing::failureMessage,
               inSpan.toSingleDefault(nodeState))
           .ignoreElement();
     }

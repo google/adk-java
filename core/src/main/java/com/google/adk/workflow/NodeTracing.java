@@ -16,8 +16,6 @@
 
 package com.google.adk.workflow;
 
-import static com.google.common.base.Strings.nullToEmpty;
-
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.telemetry.Tracing;
@@ -127,7 +125,7 @@ public final class NodeTracing {
             if (error instanceof NodeInterruptedException) {
               recordAssociatedEvents(span, eventIds);
             } else {
-              Tracing.recordFailure(span, error, failureDescription(error));
+              Tracing.recordFailure(span, error, Tracing.failureDescription(error));
             }
             span.end();
           })
@@ -166,7 +164,7 @@ public final class NodeTracing {
           .doOnComplete(span::end)
           .doOnError(error -> {
             if (!(error instanceof NodeInterruptedException)) {
-              Tracing.recordFailure(span, error, failureDescription(error));
+              Tracing.recordFailure(span, error, Tracing.failureDescription(error));
             }
             span.end();
           })
@@ -229,21 +227,6 @@ public final class NodeTracing {
     <T> Tracing.ContextTransformer<T> restore() {
       return Tracing.withContext(context);
     }
-  }
-
-  /** Describes {@code error} for an ERROR status as OpenTelemetry does: class name and message. */
-  static String failureDescription(Throwable error) {
-    return className(error) + ": " + nullToEmpty(error.getMessage());
-  }
-
-  private static String className(Throwable error) {
-    String name = error.getClass().getSimpleName();
-    return name.isEmpty() ? "Exception" : name;
-  }
-
-  /** Describes {@code error} by its message, as Python ADK does for a nested workflow's child. */
-  static String messageDescription(Throwable error) {
-    return nullToEmpty(error.getMessage());
   }
 
   private static void recordAssociatedEvents(Span span, List<String> eventIds) {

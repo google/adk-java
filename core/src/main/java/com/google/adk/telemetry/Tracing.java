@@ -182,6 +182,23 @@ public class Tracing {
   }
 
   /**
+   * Describes {@code error} for an ERROR status as OpenTelemetry does: class name and message. For
+   * internal ADK use only.
+   */
+  @Experimental
+  public static String failureDescription(Throwable error) {
+    return className(unwrapFailure(error)) + ": " + failureMessage(error);
+  }
+
+  /**
+   * Returns the message of {@code error}, or of the error it only wraps. For internal ADK use only.
+   */
+  @Experimental
+  public static String failureMessage(Throwable error) {
+    return nullToEmpty(unwrapFailure(error).getMessage());
+  }
+
+  /**
    * Records {@code error}'s {@code error.type} and an ERROR status on {@code span}. As in ADK
    * Kotlin, the exception event and {@code description}, which can carry user data, need content
    * capture; otherwise the status names the error type. For internal ADK use only.
@@ -208,7 +225,11 @@ public class Tracing {
     if (code != null) {
       return String.valueOf(code);
     }
-    String name = described.getClass().getSimpleName();
+    return className(described);
+  }
+
+  private static String className(Throwable error) {
+    String name = error.getClass().getSimpleName();
     return name.isEmpty() ? "Exception" : name;
   }
 
@@ -383,7 +404,7 @@ public class Tracing {
     span.setAttribute(ADK_LLM_RESPONSE, "{}");
 
     if (error != null) {
-      recordFailure(span, error, error.getMessage());
+      recordFailure(span, error, failureDescription(error));
     }
   }
 
@@ -441,7 +462,7 @@ public class Tracing {
     setJsonAttribute(span, ADK_LLM_RESPONSE, llmResponse);
 
     if (error != null) {
-      recordFailure(span, error, error.getMessage());
+      recordFailure(span, error, failureDescription(error));
     }
 
     llmRequest
@@ -569,7 +590,7 @@ public class Tracing {
               })
               .doOnError(error -> {
                 if (!ended.get()) {
-                  recordFailure(span, error, error.getMessage());
+                  recordFailure(span, error, failureDescription(error));
                 }
                 end.run();
               })

@@ -744,7 +744,7 @@ public class Runner {
         .onError((span, error) -> {
           // A node waiting on the user pauses the turn rather than failing it.
           if (!NodeRunner.isWaitSignal(error)) {
-            Tracing.recordFailure(span, error, error.getMessage());
+            Tracing.recordFailure(span, error, Tracing.failureDescription(error));
           }
         });
   }

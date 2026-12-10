@@ -398,6 +398,16 @@ public final class PythonGoldenParityTest {
         .that(
             spansNamed("call_llm").get(0).getAttributes().get(AttributeKey.stringKey("error.type")))
         .isNull();
+    // Without content capture each failed span's status names only the error type.
+    for (String name :
+        ImmutableList.of("execute_tool some_tool", "invocation", "invoke_agent " + ROOT_AGENT)) {
+      assertWithMessage(name)
+          .that(spanNamed(name).getStatus().getDescription())
+          .isEqualTo("IllegalArgumentException");
+    }
+    assertWithMessage("call_llm status")
+        .that(spansNamed("call_llm").get(0).getStatus().getStatusCode())
+        .isEqualTo(StatusCode.UNSET);
     assertWithMessage("gen_ai.agent.name")
         .that(tool.getAttributes().get(AttributeKey.stringKey("gen_ai.agent.name")))
         .isEqualTo(ROOT_AGENT);
@@ -450,6 +460,73 @@ public final class PythonGoldenParityTest {
     assertWithMessage("invocation status")
         .that(spanNamed("invocation").getStatus().getStatusCode())
         .isEqualTo(StatusCode.ERROR);
+  }
+
+  @Test
+  public void failingToolWithContentCapture_describesEachFailedSpanByClassAndMessage() {
+    Tracing.setCaptureMessageContentForTesting(true);
+    BaseTool failing =
+        new SomeTool() {
+          @Override
+          public Single<Map<String, Object>> runAsync(
+              Map<String, Object> args, ToolContext context) {
+            return Single.error(new IllegalArgumentException("bad argument"));
+          }
+        };
+    runFailing(
+        agent(ROOT_AGENT, ROOT_DESCRIPTION, toolCallingModel()).tools(failing).build(),
+        IllegalArgumentException.class);
+
+    // A raised tool error describes its span by class and message, as Python's use_span does.
+    for (String name :
+        ImmutableList.of("execute_tool some_tool", "invocation", "invoke_agent " + ROOT_AGENT)) {
+      assertWithMessage(name)
+          .that(spanNamed(name).getStatus().getDescription())
+          .isEqualTo("IllegalArgumentException: bad argument");
+    }
+  }
+
+  @Test
+  public void liveConnectionThatFailsToSendHistory_describesSendDataAndTheInvocation() {
+    Tracing.setCaptureMessageContentForTesting(true);
+    LlmAgent agent = agent(ROOT_AGENT, ROOT_DESCRIPTION, new FailingLiveModel()).build();
+    Runner runner =
+        Runner.builder().app(App.builder().name("some_app").rootAgent(agent).build()).build();
+    Session session =
+        runner
+            .sessionService()
+            .createSession(new SessionKey("some_app", "some_user", "session"))
+            .blockingGet();
+    // A live run sends history only when the session has some.
+    var unusedEvent =
+        runner
+            .sessionService()
+            .appendEvent(
+                session,
+                Event.builder()
+                    .id(Event.generateEventId())
+                    .invocationId("earlier")
+                    .author("user")
+                    .content(Content.fromParts(Part.fromText("earlier turn")))
+                    .build())
+            .blockingGet();
+    LiveRequestQueue queue = new LiveRequestQueue();
+
+    var unused =
+        runner
+            .runLive(session, queue, RunConfig.builder().build())
+            .timeout(30, SECONDS)
+            .test()
+            .awaitDone(30, SECONDS)
+            .assertError(IllegalStateException.class);
+    queue.close();
+    awaitInvocationSpan();
+
+    for (String name : ImmutableList.of("send_data", "invocation")) {
+      assertWithMessage(name)
+          .that(spanNamed(name).getStatus().getDescription())
+          .isEqualTo("IllegalStateException: history rejected");
+    }
   }
 
   @Test
@@ -582,6 +659,9 @@ public final class PythonGoldenParityTest {
 
     assertWithMessage("call_llm error.type")
         .that(spanNamed("call_llm").getAttributes().get(AttributeKey.stringKey("error.type")))
+        .isEqualTo("IllegalStateException");
+    assertWithMessage("call_llm status")
+        .that(spanNamed("call_llm").getStatus().getDescription())
         .isEqualTo("IllegalStateException");
   }
 

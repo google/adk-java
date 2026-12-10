@@ -126,7 +126,7 @@ public final class Instrumentation {
      */
     public void setError(Throwable caughtError) {
       this.caughtError = caughtError;
-      Tracing.recordFailure(span, caughtError, caughtError.getMessage());
+      Tracing.recordFailure(span, caughtError, Tracing.failureDescription(caughtError));
     }
 
     /** Ends the underlying span and records any applicable metrics. */
