@@ -303,8 +303,9 @@ public abstract class BaseAgent extends BaseNode {
     return parentContext
         .nodeContext()
         .map(nodeContext -> nodeContext.requireNodeState().node())
-        .filter(
-            node -> node instanceof LlmAgent llmAgent && llmAgent.hasMode(AgentMode.SINGLE_TURN))
+        .filter(node ->
+            node instanceof LlmAgent llmAgent
+                && llmAgent.nodeMode(parentContext) == AgentMode.SINGLE_TURN)
         .isPresent();
   }
 

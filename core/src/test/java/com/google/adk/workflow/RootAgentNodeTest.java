@@ -39,6 +39,7 @@ import com.google.adk.apps.App;
 import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestLlm;
@@ -65,6 +66,22 @@ import org.junit.runners.JUnit4;
 public final class RootAgentNodeTest {
 
   @Test
+  public void standaloneRootNodeAgentWithoutAMode_runsAsAChatAgent() {
+    TestLlm model =
+        TestLlm.create(createTextLlmResponse("Which city?"), createTextLlmResponse("Paris."));
+    LlmAgent assistant = LlmAgent.builder().name("assistant").model(model).build();
+    WorkflowSession session = new WorkflowSession(assistant);
+
+    session.advance(userText("Plan a trip"));
+    session.advance(userText("Paris"));
+
+    // Without sub-agents it would default to single-turn, but the app's root node is a chat agent.
+    assertThat(texts(model.getLastRequest().contents()))
+        .containsExactly("Plan a trip", "Which city?", "Paris")
+        .inOrder();
+  }
+
+  @Test
   public void rootNodeAgentWithoutModes_runsOnTheNodePathAsAChatAgent() {
     TestLlm model =
         TestLlm.create(createTextLlmResponse("Which city?"), createTextLlmResponse("Paris."));
@@ -87,18 +104,30 @@ public final class RootAgentNodeTest {
   }
 
   @Test
-  public void rootAgentAppWithAChatMode_staysOnTheClassicFlow() {
-    LlmAgent desk =
-        LlmAgent.builder()
-            .name("desk")
-            .model(TestLlm.create(createTextLlmResponse("Desk here.")))
+  public void rootAgentAppWithAModeAnywhereInItsTree_isRejectedWhenTheRunnerIsBuilt() {
+    LlmAgent chatRoot = chatRoot(TestLlm.create("ok"));
+    LlmAgent taskRoot =
+        LlmAgent.builder().name("root").model(TestLlm.create("ok")).mode(AgentMode.TASK).build();
+    LlmAgent deep = task("deep", TestLlm.create("ok"));
+    SequentialAgent seq =
+        SequentialAgent.builder()
+            .name("seq")
+            .subAgents(
+                LlmAgent.builder().name("step").model(TestLlm.create("ok")).subAgents(deep).build())
             .build();
-    LlmAgent coordinator = chatRoot(TestLlm.create(transferTo("desk")), desk);
 
-    ImmutableList<Event> events = runAsRootAgent(coordinator, go());
-
-    assertThat(lastText(events)).isEqualTo("Desk here.");
-    assertThat(ImmutableSet.copyOf(pathsOf(events))).containsExactly("");
+    // A classic root keeps the classic flow, so no agent in its tree may set a mode.
+    ImmutableMap.of(chatRoot, "[coordinator]", taskRoot, "[root]", seq, "[deep]")
+        .forEach((root, names) -> {
+          IllegalArgumentException error =
+              assertThrows(
+                  IllegalArgumentException.class,
+                  () ->
+                      Runner.builder()
+                          .app(App.builder().name("app").rootAgent(root).build())
+                          .build());
+          assertThat(error).hasMessageThat().contains("Agents " + names + " set a mode");
+        });
   }
 
   @Test
@@ -1100,6 +1129,24 @@ public final class RootAgentNodeTest {
     assertAnswerToATaskResumesThroughItsDelegator(/* resumable= */ false);
   }
 
+  @Test
+  public void transferToAnUnknownAgentFromARootNodeWithoutAMode_failsTheRun() {
+    LlmAgent root =
+        LlmAgent.builder()
+            .name("root")
+            .model(TestLlm.create("handing off"))
+            .afterModelCallback((callbackContext, response) -> {
+              callbackContext.eventActions().setTransferToAgent("nobody");
+              return Maybe.empty();
+            })
+            .build();
+
+    Throwable error = new WorkflowSession(root).failingTurn(userText("hi")).error();
+
+    // The root node runs as a chat agent, so the workflow checks its handoff.
+    assertThat(error).isInstanceOf(WorkflowDataException.class);
+  }
+
   private static void assertAnswerToATaskResumesThroughItsDelegator(boolean resumable) {
     LlmAgent worker =
         LlmAgent.builder()
@@ -1350,26 +1397,55 @@ public final class RootAgentNodeTest {
   }
 
   @Test
-  public void rootAgentAppWithATaskRoot_staysOnTheClassicFlow() {
-    LlmAgent root =
-        LlmAgent.builder().name("root").model(TestLlm.create("ok")).mode(AgentMode.TASK).build();
-
-    ImmutableList<Event> events = runAsRootAgent(root, go());
-
-    assertThat(lastText(events)).isEqualTo("ok");
-    assertThat(ImmutableSet.copyOf(pathsOf(events))).containsExactly("");
-  }
-
-  @Test
-  public void modeBelowARootThatIsNotAnLlmAgent_staysOnTheClassicFlow() {
+  public void modeBelowARootNodeThatIsNotAnLlmAgent_isRejectedWhenTheRunnerIsBuilt() {
     LlmAgent chat =
         LlmAgent.builder().name("a").model(TestLlm.create("ok")).mode(AgentMode.CHAT).build();
     SequentialAgent pipeline = SequentialAgent.builder().name("pipeline").subAgents(chat).build();
 
-    ImmutableList<Event> events = new WorkflowSession(pipeline).turn(go());
+    // The sequence runs on the classic flow, so, as with a classic root, its tree can't set a mode.
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                Runner.builder().app(App.builder().name("app").rootNode(pipeline).build()).build());
 
-    assertThat(lastText(events)).isEqualTo("ok");
+    assertThat(error).hasMessageThat().contains("Agents [a] set a mode");
+  }
+
+  @Test
+  public void rootAgentAppWithoutModes_staysOnTheClassicFlow() {
+    LlmAgent desk =
+        LlmAgent.builder()
+            .name("desk")
+            .model(TestLlm.create(createTextLlmResponse("Desk here.")))
+            .build();
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(TestLlm.create(transferTo("desk")))
+            .subAgents(desk)
+            .build();
+
+    ImmutableList<Event> events = runAsRootAgent(coordinator, go());
+
+    // In a workflow the agent would be a chat node, but a classic root runs as before.
+    assertThat(lastText(events)).isEqualTo("Desk here.");
     assertThat(ImmutableSet.copyOf(pathsOf(events))).containsExactly("");
+  }
+
+  @Test
+  public void inMemoryRunnerForATreeWithAMode_isRejected() {
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(TestLlm.create("ok"))
+            .subAgents(task("step", TestLlm.create("ok")), task("deep", TestLlm.create("ok")))
+            .build();
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, () -> new InMemoryRunner(coordinator));
+
+    assertThat(error).hasMessageThat().contains("Agents [step, deep] set a mode");
   }
 
   @Test

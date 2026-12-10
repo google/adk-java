@@ -16,7 +16,7 @@
 
 package com.google.adk.workflow;
 
-import static com.google.adk.agents.AgentMode.SINGLE_TURN;
+import static com.google.adk.agents.AgentMode.TASK;
 import static java.util.stream.Collectors.joining;
 
 import com.google.adk.agents.BaseAgent;
@@ -80,23 +80,25 @@ record TransferTarget(BaseAgent agent, @Nullable Context parent) {
 
   /**
    * Returns whether {@code node} is an agent whose transfers the workflow follows by running each
-   * target as a node: one in an agent tree with modes, other than a single-turn agent, which runs
-   * its target itself as in Python ADK. A tree whose root is the app's root node in {@code context}
-   * counts too. Outside such a tree an agent runs its target itself, so existing apps keep their
-   * behavior, unlike Python ADK, which treats such agents as chat agents.
+   * target as a node: one in a tree with modes, a chat agent or an agent under one, or one in a
+   * tree rooted at the app's root node in {@code context}. A single-turn node runs its target
+   * itself, as in Python ADK.
    */
   static boolean handsOff(Node node, @Nullable InvocationContext context) {
     return node instanceof BaseAgent agent
-        && !runsTargetInline(agent)
+        && !runsTargetInline(agent, context)
         && LlmAgent.runsTreeAsNodes(agent, context);
   }
 
   /**
-   * Returns whether {@code agent} is a single-turn agent, which runs its transfer target itself.
+   * Returns whether {@code agent} is a single-turn node in {@code context}, which runs its transfer
+   * target itself. The app's root node never runs single-turn.
    */
-  static boolean runsTargetInline(BaseAgent agent) {
+  static boolean runsTargetInline(BaseAgent agent, @Nullable InvocationContext context) {
     return agent instanceof LlmAgent llmAgent
-        && llmAgent.mode().filter(SINGLE_TURN::equals).isPresent();
+        && !llmAgent.isChatNode()
+        && !llmAgent.hasMode(TASK)
+        && (context == null || context.rootAgentNode().filter(llmAgent::equals).isEmpty());
   }
 
   /** Returns where {@code run}, a run of {@code node}, hands off to, or empty if it does not. */

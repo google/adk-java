@@ -53,9 +53,11 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
+import com.google.adk.agents.SequentialAgent;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.testing.ResumabilityTestUtils;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils.EchoTool;
@@ -653,7 +655,41 @@ public final class AgentTransferLoopTest {
   }
 
   @Test
-  public void agentInATreeWithoutModes_stillRunsTheAgentItTransfersToInItsOwnNode() {
+  public void answerToAStepOfASequenceAModelessAgentHandedOffTo_runsTheRestOfTheSequence() {
+    SequentialAgent seq = sequenceWithAStepThatWaits("seq");
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(TestLlm.create(transferTo("seq")))
+            .subAgents(seq)
+            .build();
+
+    ImmutableList<Event> second = answerTurnAfterAWait(coordinator);
+
+    // The coordinator is a chat agent without a mode, so its tree runs as nodes, as with CHAT set.
+    assertThat(contentOf("step2", second).stringifyContent()).contains("Step 2 done.");
+  }
+
+  @Test
+  public void answerToAStepOfASequenceAModelessAgentUnderASequenceHandedOffTo_runsTheRest() {
+    SequentialAgent innerSeq = sequenceWithAStepThatWaits("innerSeq");
+    LlmAgent coordinator =
+        LlmAgent.builder()
+            .name("coordinator")
+            .model(TestLlm.create(transferTo("innerSeq")))
+            .subAgents(innerSeq)
+            .build();
+    SequentialAgent unusedOuter =
+        SequentialAgent.builder().name("outer").subAgents(coordinator).build();
+
+    ImmutableList<Event> second = answerTurnAfterAWait(coordinator);
+
+    // The tree's root isn't an LlmAgent, but innerSeq runs under a chat agent, so it resumes.
+    assertThat(contentOf("step2", second).stringifyContent()).contains("Step 2 done.");
+  }
+
+  @Test
+  public void agentWithoutAModeWithSubAgents_runsItsTransferTargetAsANode() {
     LlmAgent child = LlmAgent.builder().name("child").model(says("from child")).build();
     LlmAgent coordinator =
         LlmAgent.builder()
@@ -665,7 +701,8 @@ public final class AgentTransferLoopTest {
     ImmutableList<Event> events =
         new WorkflowSession(workflow(new Edge(START, coordinator))).turn(go());
 
-    assertThat(pathOf(contentOf("child", events))).isEqualTo("wf@1/coordinator@1");
+    // As in ADK Kotlin, a chat agent's flow stops at a handoff, and the target runs as a node.
+    assertThat(pathOf(contentOf("child", events))).isEqualTo("wf@1/coordinator@1/child@1");
   }
 
   @Test
@@ -2378,6 +2415,36 @@ public final class AgentTransferLoopTest {
         .author(author)
         .content(Content.builder().role("model").parts(Part.fromText(text)).build())
         .build();
+  }
+
+  /** Returns a sequence whose first step waits on a long-running call and whose second answers. */
+  private static SequentialAgent sequenceWithAStepThatWaits(String name) {
+    LlmAgent step1 =
+        LlmAgent.builder()
+            .name("step1")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "call-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    createTextLlmResponse("Step 1 done.")))
+            .tools(ResumabilityTestUtils.pendingFunctionTool())
+            .build();
+    LlmAgent step2 =
+        LlmAgent.builder()
+            .name("step2")
+            .model(TestLlm.create(createTextLlmResponse("Step 2 done.")))
+            .build();
+    return SequentialAgent.builder().name(name).subAgents(step1, step2).build();
+  }
+
+  /** Runs {@code node} until its sequence step waits, then returns the turn that answers it. */
+  private static ImmutableList<Event> answerTurnAfterAWait(Node node) {
+    WorkflowSession session =
+        new WorkflowSession(workflow(new Edge(START, node)), /* resumable= */ true);
+    session.advance(go());
+    return session.turn(
+        WorkflowResumeTesting.answer(
+            "call-1", ImmutableMap.of("status", "approved"), "pendingTool"));
   }
 
   /** Returns the failure of a turn of a workflow that runs {@code node} after its start. */

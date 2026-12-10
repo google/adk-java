@@ -271,6 +271,12 @@ public class Runner {
       return this;
     }
 
+    /**
+     * Builds the runner.
+     *
+     * @throws IllegalArgumentException if the root runs on the classic flow, as any agent other
+     *     than an {@link LlmAgent} root node does, and any agent in its tree sets a mode.
+     */
     // OVERWRITE is the documented default of new InMemorySessionService() until callers migrate.
     @SuppressWarnings("deprecation")
     public Runner build() {
@@ -355,6 +361,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner}.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -370,6 +378,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner} with a list of plugins.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -386,6 +396,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner} with a list of plugins.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -413,6 +425,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner} with a resumability config.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -470,6 +484,15 @@ public class Runner {
           !rootLlmAgent.hasMode(AgentMode.SINGLE_TURN),
           "LlmAgent as root agent must have mode='chat' or 'task', but got mode='single_turn'.");
       NodeValidation.validateAgentNames(rootLlmAgent);
+    } else if (node == null || node instanceof BaseAgent) {
+      // An agent root keeps the classic flow, so, as in ADK Kotlin, its tree sets no mode.
+      List<String> agentsWithMode = new ArrayList<>();
+      addAgentsWithMode(node instanceof BaseAgent nodeAgent ? nodeAgent : agent, agentsWithMode);
+      checkArgument(
+          agentsWithMode.isEmpty(),
+          "Agents %s set a mode, which needs the root LlmAgent passed as a node, such as with"
+              + " App.builder().rootNode(...).",
+          agentsWithMode);
     }
     this.appName = appName;
     this.artifactService = artifactService;
@@ -493,6 +516,8 @@ public class Runner {
   /**
    * Creates a new {@code Runner}.
    *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
    * @deprecated Use {@link Runner.Builder} instead.
    */
   @Deprecated
@@ -1043,6 +1068,19 @@ public class Runner {
       return agent.runAsync(context).concatMapSingle(processEvent::apply);
     }
     return NodeRunner.runRoot(root, context, processEvent);
+  }
+
+  /** Adds the names of the agents in {@code agent}'s tree that set a mode to {@code names}. */
+  private static void addAgentsWithMode(BaseAgent agent, List<String> names) {
+    // Reads mode() and subAgents(), so a mock agent, whose fields are null, is safe.
+    if (agent instanceof LlmAgent llmAgent
+        && llmAgent.mode() != null
+        && llmAgent.mode().isPresent()) {
+      names.add(agent.name());
+    }
+    if (agent.subAgents() != null) {
+      agent.subAgents().forEach(subAgent -> addAgentsWithMode(subAgent, names));
+    }
   }
 
   /**

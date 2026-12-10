@@ -410,7 +410,7 @@ public final class WorkflowHitlTest {
   }
 
   @Test
-  public void resume_answeredRequestThenAnLlmAgentNode_givesTheModelTheAnswerAsContext() {
+  public void resume_answeredRequestThenAnLlmAgentNode_givesTheModelTheAnswerAsItsInput() {
     TestLlm model = TestLlm.create(TestUtils.createTextLlmResponse("revised"));
     LlmAgent agent = LlmAgent.builder().name("agent").model(model).build();
     Node ask = ask("ask", request("ask_1"));
@@ -421,21 +421,20 @@ public final class WorkflowHitlTest {
     ImmutableList<Event> events =
         session.turn(requestAnswer("ask_1", ImmutableMap.of("result", "shorter")));
 
-    String lastTurn = Iterables.getLast(model.getLastRequest().contents()).text();
-    assertThat(lastTurn).contains("[user] `adk_request_input` tool returned result:");
-    assertThat(lastTurn).contains("shorter");
+    // A standalone agent without a mode runs single-turn, so the answer is its node input.
+    assertThat(Iterables.getOnlyElement(model.getLastRequest().contents()).text())
+        .isEqualTo("shorter");
     assertThat(events.stream().map(Event::stringifyContent)).contains("revised");
   }
 
   @Test
-  public void
-      resume_answeredRequestThenAnLlmAgentNodeWithIncludeContentsNone_givesTheModelTheAnswer() {
+  public void resume_answeredRequestThenAnAgentNodeWithHistory_givesTheModelTheAnswerLast() {
     TestLlm model = TestLlm.create(TestUtils.createTextLlmResponse("revised"));
     LlmAgent agent =
         LlmAgent.builder()
             .name("agent")
             .model(model)
-            .includeContents(LlmAgent.IncludeContents.NONE)
+            .includeContents(LlmAgent.IncludeContents.DEFAULT)
             .build();
     Node ask = ask("ask", request("ask_1"));
     WorkflowSession session =
@@ -445,9 +444,9 @@ public final class WorkflowHitlTest {
     ImmutableList<Event> events =
         session.turn(requestAnswer("ask_1", ImmutableMap.of("result", "shorter")));
 
-    String lastTurn = Iterables.getLast(model.getLastRequest().contents()).text();
-    assertThat(lastTurn).contains("[user] `adk_request_input` tool returned result:");
-    assertThat(lastTurn).contains("shorter");
+    // With history, the user's message comes first and the answer is still the last turn.
+    assertThat(model.getLastRequest().contents().get(0).text()).isEqualTo("go");
+    assertThat(Iterables.getLast(model.getLastRequest().contents()).text()).isEqualTo("shorter");
     assertThat(events.stream().map(Event::stringifyContent)).contains("revised");
   }
 

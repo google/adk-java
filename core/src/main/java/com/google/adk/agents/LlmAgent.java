@@ -627,11 +627,13 @@ public class LlmAgent extends BaseAgent {
     }
 
     /**
-     * Sets how this agent converses when it runs as a workflow node. An agent without a mode runs
-     * as {@link AgentMode#CHAT} when another agent in its tree sets a mode or its tree's root is
-     * the app's root node, and otherwise as it does outside a workflow. A {@link AgentMode#TASK} or
-     * {@link AgentMode#SINGLE_TURN} agent runs as a child node, so building its parent throws
-     * {@link IllegalArgumentException} if its name contains '.'.
+     * Sets how this agent converses when it runs as a workflow node. As in ADK Kotlin, a mode
+     * anywhere in an agent tree needs the tree's root {@link LlmAgent} passed as the app's root
+     * node or run in a workflow, or building the runner throws {@link IllegalArgumentException};
+     * without a mode, an agent runs as {@link AgentMode#CHAT} when it has a parent or sub-agents or
+     * is the app's root node, and otherwise as {@link AgentMode#SINGLE_TURN}. A {@link
+     * AgentMode#TASK} or {@link AgentMode#SINGLE_TURN} agent runs as a child node, so building its
+     * parent throws if its name contains '.'.
      */
     @CanIgnoreReturnValue
     public Builder mode(AgentMode mode) {
@@ -970,8 +972,8 @@ public class LlmAgent extends BaseAgent {
    * StateSchemaException} if the node's state schema rejects its {@link #outputKey()} write; and a
    * {@link AgentMode#CHAT} agent runs the tasks it delegates and stays open ({@link
    * #waitForOutput}). The flow of a chat or task agent stops at a handoff, and the workflow runs
-   * the target as a node, or fails the run if the handoff is invalid. Any other agent runs as
-   * {@link BaseAgent#runNode} runs it.
+   * the target as a node, or fails the run if the handoff is invalid. An agent without a mode runs
+   * in its default mode ({@link Builder#mode}).
    */
   @Override
   public Flowable<Event> runNode(Context context, @Nullable Object nodeInput) {
@@ -991,9 +993,6 @@ public class LlmAgent extends BaseAgent {
       // Its flow stops at a handoff, and the workflow runs the target as its own node.
       return runAsNode(
           context, context.invocationContext().toBuilder().agentMode(this, AgentMode.CHAT).build());
-    }
-    if (!hasMode(AgentMode.SINGLE_TURN)) {
-      return super.runNode(context, nodeInput);
     }
     InvocationContext invocationContext = context.invocationContext();
     InvocationContext singleTurnContext =
@@ -1747,7 +1746,7 @@ public class LlmAgent extends BaseAgent {
    * Returns {@code true} for a {@link AgentMode#CHAT} or {@link AgentMode#TASK} agent, whose node
    * stays open across turns until it produces an output. After it finishes a turn, a resume runs it
    * again only for an answer to its calls or a user reply meant for it or one of its tasks. An
-   * agent without a mode is a chat agent when another agent in its tree sets a mode.
+   * agent without a mode is a chat agent when it has a parent or sub-agents.
    */
   @Override
   public boolean waitForOutput() {
@@ -2025,7 +2024,7 @@ public class LlmAgent extends BaseAgent {
 
   /**
    * Returns whether this agent runs as a {@link AgentMode#CHAT} workflow node, either set or
-   * because another agent in its tree sets a mode.
+   * because, without a mode, it has a parent or sub-agents.
    *
    * <p>This method is only for use by Agent Development Kit.
    */
@@ -2034,32 +2033,63 @@ public class LlmAgent extends BaseAgent {
   }
 
   /**
-   * Returns this agent's mode, or else {@link AgentMode#CHAT} when another agent in its tree sets a
-   * mode, or else null, so the agent runs as it does outside a workflow.
+   * Returns this agent's mode, or else {@link AgentMode#CHAT} with a parent or sub-agents and
+   * {@link AgentMode#SINGLE_TURN} otherwise.
    */
-  private @Nullable AgentMode defaultMode() {
-    if (mode.isPresent()) {
-      return mode.get();
+  private AgentMode defaultMode() {
+    // Reads mode() and subAgents(), so a mock agent, whose fields are null, is safe.
+    Optional<AgentMode> ownMode = mode();
+    if (ownMode != null && ownMode.isPresent()) {
+      return ownMode.get();
     }
-    return setsMode(rootAgent()) ? AgentMode.CHAT : null;
+    List<? extends BaseAgent> children = subAgents();
+    return parentAgent() != null || (children != null && !children.isEmpty())
+        ? AgentMode.CHAT
+        : AgentMode.SINGLE_TURN;
   }
 
-  /** Returns the mode this agent runs in as a node in {@code context}, as {@link #runNode} says. */
-  private @Nullable AgentMode nodeMode(InvocationContext context) {
-    AgentMode defaultMode = defaultMode();
-    return defaultMode == null && runsTreeAsNodes(this, context) ? AgentMode.CHAT : defaultMode;
+  /**
+   * Returns the mode this agent runs in as a workflow node in {@code context}: its own, {@link
+   * AgentMode#CHAT} as the app's root node, or else its default ({@link Builder#mode}).
+   */
+  AgentMode nodeMode(@Nullable InvocationContext context) {
+    Optional<AgentMode> ownMode = mode();
+    if ((ownMode == null || ownMode.isEmpty())
+        && context != null
+        && context.rootAgentNode().filter(this::equals).isPresent()) {
+      return AgentMode.CHAT;
+    }
+    return defaultMode();
   }
 
   /**
    * Returns whether the agents in {@code agent}'s tree run as workflow nodes in {@code context}:
-   * one in the tree sets a mode, or the tree's root is the app's root node.
+   * one in the tree sets a mode, {@code agent} or an agent above it is a chat agent, or the tree's
+   * root is the app's root node.
    *
    * <p>This method is only for use by Agent Development Kit.
    */
   public static boolean runsTreeAsNodes(BaseAgent agent, @Nullable InvocationContext context) {
     BaseAgent root = agent.rootAgent();
     return setsMode(root)
+        || runsUnderAChatAgent(agent)
         || (context != null && context.rootAgentNode().filter(root::equals).isPresent());
+  }
+
+  /**
+   * Returns whether {@code agent} or an agent above it is a chat agent, whose targets run as nodes.
+   */
+  private static boolean runsUnderAChatAgent(BaseAgent agent) {
+    for (BaseAgent current = agent; current != null; current = current.parentAgent()) {
+      if (isChatAgent(current)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isChatAgent(BaseAgent agent) {
+    return agent instanceof LlmAgent llmAgent && llmAgent.defaultMode() == AgentMode.CHAT;
   }
 
   /**

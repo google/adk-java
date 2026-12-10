@@ -46,7 +46,6 @@ import com.google.adk.events.Event;
 import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.runner.Runner;
-import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.ToolContext;
@@ -114,6 +113,46 @@ public final class LlmAgentModeTest {
   }
 
   @Test
+  public void sequenceNodeWithStepsWithoutAMode_runsItsStepsInItsOwnNode() {
+    TestLlm firstModel = TestLlm.create("First.");
+    TestLlm secondModel = TestLlm.create("Second.");
+    SequentialAgent seq =
+        SequentialAgent.builder()
+            .name("seq")
+            .subAgents(
+                LlmAgent.builder().name("first").model(firstModel).build(),
+                LlmAgent.builder().name("second").model(secondModel).build())
+            .build();
+
+    var events = new WorkflowSession(workflow(new Edge(START, seq))).turn(go());
+
+    // A workflow agent node runs its steps as before; only an LlmAgent node takes a default mode.
+    assertThat(firstModel.getRequests()).hasSize(1);
+    assertThat(secondModel.getRequests()).hasSize(1);
+    assertThat(pathsOf(events)).doesNotContain("wf@1/seq@1/first@1");
+  }
+
+  @Test
+  public void agentWithSubAgentsButNoModeInANestedWorkflow_failsTheRun() {
+    LlmAgent guide =
+        LlmAgent.builder()
+            .name("guide")
+            .model(TestLlm.create("ok"))
+            .subAgents(LlmAgent.builder().name("helper").model(TestLlm.create("ok")).build())
+            .build();
+    Node inner = workflow("inner", new Edge(START, guide));
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, inner), new Edge(inner, emitter("after", "AFTER"))));
+
+    var failed = session.failingTurn(userText("Plan a trip"));
+
+    // It defaults to a chat agent, which can't wait inside a nested workflow.
+    assertThat(failed.error()).isInstanceOf(GraphValidationException.class);
+    assertThat(failed.error()).hasMessageThat().contains("runs inside another workflow");
+  }
+
+  @Test
   public void chatAgentInAWorkflowThatARootNodeRuns_stillRuns() {
     LlmAgent guide = agent("guide", AgentMode.CHAT);
     Node inner = workflow("inner", new Edge(START, guide));
@@ -177,7 +216,21 @@ public final class LlmAgentModeTest {
   }
 
   @Test
-  public void agentWithoutModeInATreeWithoutModes_keepsRunningAsBefore() {
+  public void agentWithoutAMode_isSingleTurnAloneAndChatWithAParentOrSubAgents() {
+    LlmAgent standalone = modeless("standalone");
+    LlmAgent child = modeless("child");
+    LlmAgent parent =
+        LlmAgent.builder().name("parent").model(TestLlm.create("ok")).subAgents(child).build();
+
+    assertThat(standalone.isChatNode()).isFalse();
+    assertThat(standalone.waitForOutput()).isFalse();
+    assertThat(parent.isChatNode()).isTrue();
+    assertThat(child.isChatNode()).isTrue();
+    assertThat(parent.waitForOutput()).isTrue();
+  }
+
+  @Test
+  public void agentWithSubAgentsWithoutModeAfterAnotherNode_isRejectedAsAChatAgent() {
     LlmAgent coordinator =
         LlmAgent.builder()
             .name("coordinator")
@@ -186,9 +239,14 @@ public final class LlmAgentModeTest {
             .build();
     Node source = emitter("source", "S");
 
-    Workflow unused = workflow(new Edge(START, source), new Edge(source, coordinator));
+    // As in ADK Kotlin, an agent without a mode that has sub-agents is a chat agent.
+    GraphValidationException error =
+        assertThrows(
+            GraphValidationException.class,
+            () -> workflow(new Edge(START, source), new Edge(source, coordinator)));
 
-    assertThat(coordinator.waitForOutput()).isFalse();
+    assertThat(error).hasMessageThat().contains("AgentMode.CHAT following node 'source'");
+    assertThat(error).hasMessageThat().contains("because it has a parent or sub-agents");
   }
 
   @Test
@@ -761,23 +819,23 @@ public final class LlmAgentModeTest {
   }
 
   @Test
-  public void singleTurnSubAgentOutsideAWorkflow_isATransferTargetAndNotATool() {
-    TestLlm helperModel = TestLlm.create("Paris");
-    TestLlm model =
-        TestLlm.create(
-            createFunctionCallLlmResponse(
-                "call_1", "transfer_to_agent", ImmutableMap.of("agent_name", "helper")));
+  public void singleTurnSubAgentUnderAClassicRootAgent_isRejectedWhenTheRunnerIsBuilt() {
     LlmAgent coordinator =
         LlmAgent.builder()
             .name("coordinator")
-            .model(model)
-            .subAgents(singleTurn("helper", helperModel))
+            .model(TestLlm.create("ok"))
+            .subAgents(singleTurn("helper", TestLlm.create("Paris")))
             .build();
 
-    runAsRootAgent(coordinator);
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                Runner.builder()
+                    .app(App.builder().name("app").rootAgent(coordinator).build())
+                    .build());
 
-    assertThat(declaredTools(model)).containsExactly("transfer_to_agent");
-    assertThat(helperModel.getRequests()).hasSize(1);
+    assertThat(error).hasMessageThat().contains("Agents [helper] set a mode");
   }
 
   @Test
@@ -1021,32 +1079,31 @@ public final class LlmAgentModeTest {
   }
 
   @Test
-  public void graphWithADottedAgentInATreeWithoutModes_passesValidation() {
-    LlmAgent lead =
-        LlmAgent.builder()
-            .name("lead")
-            .model(TestLlm.create("ok"))
-            .subAgents(modeless("billing.desk"))
-            .build();
-
-    // Building the workflow does not throw.
-    var unused = workflow(new Edge(START, lead));
-  }
-
-  @Test
-  public void dottedAgentBelowANodeWhoseTreeGainsAModeLater_failsWhenTheWorkflowRuns() {
-    LlmAgent lead =
-        LlmAgent.builder()
-            .name("lead")
-            .model(TestLlm.create("ok"))
-            .subAgents(modeless("billing.desk"))
-            .build();
+  public void standaloneNodeThatGainsAParentWithADottedPeerLater_failsWhenTheWorkflowRuns() {
+    LlmAgent lead = modeless("lead");
     Workflow workflow = workflow(new Edge(START, lead));
-    LlmAgent unusedRoot = chat("root", TestLlm.create("ok"), lead);
+    LlmAgent unusedRoot = chat("root", TestLlm.create("ok"), lead, modeless("billing.desk"));
 
     Throwable error = new WorkflowSession(workflow).failingTurn(go()).error();
 
+    // The graph passed validation while lead stood alone; its new peer is caught when it runs.
     assertThat(error).isInstanceOf(GraphValidationException.class);
+    assertThat(error).hasMessageThat().contains("[billing.desk]");
+  }
+
+  @Test
+  public void graphWithADottedAgentInATreeWithoutModes_failsValidation() {
+    LlmAgent lead =
+        LlmAgent.builder()
+            .name("lead")
+            .model(TestLlm.create("ok"))
+            .subAgents(modeless("billing.desk"))
+            .build();
+
+    // As in ADK Kotlin, the chat agent's sub-agents can run as nodes, so their names must fit.
+    GraphValidationException error =
+        assertThrows(GraphValidationException.class, () -> workflow(new Edge(START, lead)));
+
     assertThat(error).hasMessageThat().contains("[billing.desk]");
   }
 
@@ -1072,29 +1129,8 @@ public final class LlmAgentModeTest {
         .collect(toImmutableList());
   }
 
-  private static ImmutableList<String> declaredTools(TestLlm model) {
-    return model
-        .getRequests()
-        .get(0)
-        .config()
-        .flatMap(c -> c.tools())
-        .orElse(ImmutableList.of())
-        .stream()
-        .flatMap(tool -> tool.functionDeclarations().orElse(ImmutableList.of()).stream())
-        .map(declaration -> declaration.name().orElse(""))
-        .collect(toImmutableList());
-  }
-
-
   private static String onlyResult(TestLlm model) {
     return (String) functionResponses(model).stream().collect(onlyElement()).get("result");
-  }
-
-  private static void runAsRootAgent(LlmAgent agent) {
-    Runner runner =
-        Runner.builder().app(App.builder().name("app").rootAgent(agent).build()).build();
-    Session session = runner.sessionService().createSession("app", "user").blockingGet();
-    runner.runAsync("user", session.id(), go()).blockingSubscribe();
   }
 
   private static LlmAgent modeless(String name) {

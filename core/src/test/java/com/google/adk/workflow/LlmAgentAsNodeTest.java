@@ -243,14 +243,14 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
-  public void runAsync_agentWithoutAModeAfterASingleTurnNode_keepsTheHistory() {
+  public void runAsync_standaloneAgentWithoutAModeAfterASingleTurnNode_getsTheAnswerAsItsTurn() {
     LlmAgent first = singleTurnAgent("first", modelAnswering("Paris"));
     TestLlm laterModel = TestLlm.create("done");
     LlmAgent later = LlmAgent.builder().name("later").model(laterModel).build();
 
     run(chain(first, later), "Capital of France?");
 
-    assertThat(laterModel.getLastRequest().contents()).contains(userTurn("Capital of France?"));
+    assertThat(laterModel.getLastRequest().contents()).containsExactly(userTurn("Paris"));
   }
 
   @Test
@@ -277,22 +277,23 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
-  public void runAsync_agentWithoutAMode_doesNotGetItsNodeInput() {
+  public void runAsync_standaloneAgentWithoutAMode_getsItsNodeInput() {
     TestLlm model = TestLlm.create("done");
 
     runAfterSource("current task", LlmAgent.builder().name("worker").model(model).build());
 
-    assertThat(model.getLastRequest().contents()).doesNotContain(userTurn("current task"));
+    assertThat(model.getLastRequest().contents()).containsExactly(userTurn("current task"));
   }
 
   @Test
-  public void runAsync_agentWithoutAMode_keepsItsIdentity() {
+  public void runAsync_standaloneAgentWithoutAMode_getsNoIdentity() {
     TestLlm model = TestLlm.create("done");
 
     runAfterSource("go", LlmAgent.builder().name("worker").model(model).build());
 
+    // As a single-turn node, as in ADK Kotlin and Python.
     assertThat(String.join("\n", model.getLastRequest().getSystemInstructions()))
-        .contains("Your internal name is \"worker\"");
+        .doesNotContain("Your internal name is \"worker\"");
   }
 
   @Test
@@ -715,12 +716,13 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
-  public void runAsync_agentWithoutAMode_givesNoOutput() {
+  public void runAsync_standaloneAgentWithoutAMode_givesItsAnswerAsOutput() {
     LlmAgent agent = LlmAgent.builder().name("worker").model(modelAnswering("done")).build();
 
     NodeRun nodeRun = runWithSuccessor(agent);
 
-    assertThat(nodeRun.output()).isNull();
+    // As in ADK Kotlin, a standalone agent without a mode runs single-turn.
+    assertThat(nodeRun.output()).isEqualTo("done");
   }
 
   @Test
@@ -1388,7 +1390,7 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
-  public void runAsync_userEventFromACustomNode_staysVisibleToALaterAgent() {
+  public void runAsync_userEventFromACustomNode_staysVisibleToALaterChatAgent() {
     Node custom =
         new TestNode(
             "custom",
@@ -1398,9 +1400,18 @@ public final class LlmAgentAsNodeTest {
                   Event.builder().id("relayed").content(userTurn("relayed message")).build());
             });
     TestLlm model = TestLlm.create("done");
+    LlmAgent later = LlmAgent.builder().name("later").model(model).mode(AgentMode.CHAT).build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(custom, input)
+                    .ignoreElement()
+                    .andThen(ctx.runNode(later, input).toFlowable()));
 
-    run(chain(custom, LlmAgent.builder().name("later").model(model).build()), "go");
+    run(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, caller)).build(), "go");
 
+    // Only another single-turn node's input is hidden, not a custom node's user event.
     assertThat(model.getLastRequest().contents()).contains(userTurn("relayed message"));
   }
 

@@ -41,6 +41,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
+import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
@@ -1257,36 +1258,23 @@ public final class TaskDelegationTest {
   }
 
   @Test
-  public void taskSubAgentOutsideAWorkflow_isATransferTargetAndNotATool() {
-    TestLlm workerModel = TestLlm.create("Booked.");
-    TestLlm model =
-        TestLlm.create(
-            createFunctionCallLlmResponse(
-                "call_1", "transfer_to_agent", ImmutableMap.of("agent_name", "worker")));
+  public void taskSubAgentUnderAClassicRootAgent_isRejectedWhenTheRunnerIsBuilt() {
     LlmAgent coordinator =
         LlmAgent.builder()
             .name("coordinator")
-            .model(model)
-            .subAgents(task("worker", workerModel))
+            .model(TestLlm.create("ok"))
+            .subAgents(task("worker", TestLlm.create("Booked.")))
             .build();
-    Runner runner =
-        Runner.builder().app(App.builder().name("app").rootAgent(coordinator).build()).build();
-    Session session = runner.sessionService().createSession("app", "user").blockingGet();
 
-    runner.runAsync("user", session.id(), go()).blockingSubscribe();
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                Runner.builder()
+                    .app(App.builder().name("app").rootAgent(coordinator).build())
+                    .build());
 
-    assertThat(
-            model
-                .getRequests()
-                .get(0)
-                .config()
-                .flatMap(c -> c.tools())
-                .orElse(ImmutableList.of())
-                .stream()
-                .flatMap(tool -> tool.functionDeclarations().orElse(ImmutableList.of()).stream())
-                .map(declaration -> declaration.name().orElse("")))
-        .containsExactly("transfer_to_agent");
-    assertThat(workerModel.getRequests()).hasSize(1);
+    assertThat(error).hasMessageThat().contains("Agents [worker] set a mode");
   }
 
   @Test

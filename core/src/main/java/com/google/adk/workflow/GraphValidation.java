@@ -66,8 +66,8 @@ final class GraphValidation {
   /**
    * Rejects an agent that a graph {@link LlmAgent} node, parallel or not, can hand off to, directly
    * or through other handoffs, if its name cannot be a node name, since the workflow runs it as a
-   * node. {@link Workflow} checks again when it runs, since a parent built after the graph can give
-   * the tree a mode.
+   * node. {@link Workflow} checks again when it runs, since a parent built after the graph can make
+   * the node a chat agent.
    */
   static void validateChildNodeAgentNames(List<Node> nodes) {
     for (Node node : nodes) {
@@ -153,8 +153,8 @@ final class GraphValidation {
                 + " history (session events) and cannot consume direct node inputs from preceding"
                 + " nodes. Please change the agent's mode to AgentMode.SINGLE_TURN."
                 + (agent.mode().isEmpty()
-                    ? " The agent has no mode, so it runs as AgentMode.CHAT because another agent"
-                        + " in its tree sets a mode."
+                    ? " The agent has no mode, so it runs as AgentMode.CHAT because it has a parent"
+                        + " or sub-agents."
                     : ""));
       }
     }
