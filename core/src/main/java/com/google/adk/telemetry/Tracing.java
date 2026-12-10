@@ -16,6 +16,7 @@
 
 package com.google.adk.telemetry;
 
+import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -175,19 +176,34 @@ public class Tracing {
 
   private Tracing() {}
 
-  /** Returns whether spans may record message content. For internal ADK use only. */
-  @Experimental
-  public static boolean capturesMessageContent() {
+  /** Returns whether spans may record message content. */
+  static boolean capturesMessageContent() {
     return captureMessageContentInSpans;
   }
 
   /**
-   * Returns the {@code error.type} for {@code error}: the HTTP status code of a GenAI API error,
-   * since the SDK raises one class for every 4xx, else the class name. For internal ADK use only.
+   * Records {@code error}'s {@code error.type} and an ERROR status on {@code span}. As in ADK
+   * Kotlin, the exception event and {@code description}, which can carry user data, need content
+   * capture; otherwise the status names the error type. For internal ADK use only.
    */
   @Experimental
-  public static String errorType(Throwable error) {
-    Throwable described = unwrapAsyncFailure(error);
+  public static void recordFailure(Span span, Throwable error, @Nullable String description) {
+    String type = errorType(error);
+    span.setAttribute(ERROR_TYPE, type);
+    if (captureMessageContentInSpans) {
+      span.recordException(error);
+      span.setStatus(StatusCode.ERROR, nullToEmpty(description));
+    } else {
+      span.setStatus(StatusCode.ERROR, type);
+    }
+  }
+
+  /**
+   * Returns the {@code error.type} for {@code error}: the HTTP status code of a GenAI API error,
+   * since the SDK raises one class for every 4xx, else the class name.
+   */
+  static String errorType(Throwable error) {
+    Throwable described = unwrapFailure(error);
     Integer code = genAiErrorCode(described);
     if (code != null) {
       return String.valueOf(code);
@@ -196,11 +212,22 @@ public class Tracing {
     return name.isEmpty() ? "Exception" : name;
   }
 
-  /** Returns the error the async GenAI client wrapped in {@code error}, or {@code error} itself. */
-  private static Throwable unwrapAsyncFailure(Throwable error) {
-    return error instanceof ExecutionException && error.getCause() != null
-        ? error.getCause()
-        : error;
+  /**
+   * Returns the error {@code error} only wraps, such as a failure of the async GenAI client or a
+   * tool's checked exception in a plain {@link RuntimeException}, else {@code error} itself.
+   */
+  private static Throwable unwrapFailure(Throwable error) {
+    Throwable unwrapped = error;
+    // Bounded, since a cause chain can loop.
+    for (int i = 0; i < 2 && isWrapper(unwrapped); i++) {
+      unwrapped = unwrapped.getCause();
+    }
+    return unwrapped;
+  }
+
+  private static boolean isWrapper(Throwable error) {
+    return error.getCause() != null
+        && (error instanceof ExecutionException || error.getClass() == RuntimeException.class);
   }
 
   /**
@@ -301,7 +328,27 @@ public class Tracing {
       Map<String, Object> args,
       @Nullable Event functionResponseEvent,
       @Nullable Throwable error) {
+    traceToolExecution(
+        span, toolName, toolDescription, toolType, args, functionResponseEvent, error, null);
+  }
+
+  /**
+   * Traces a tool execution as {@link #traceToolExecution(Span, String, String, String, Map, Event,
+   * Throwable)} does, and names {@code agentName} as the agent that called the tool.
+   */
+  static void traceToolExecution(
+      Span span,
+      String toolName,
+      String toolDescription,
+      String toolType,
+      Map<String, Object> args,
+      @Nullable Event functionResponseEvent,
+      @Nullable Throwable error,
+      @Nullable String agentName) {
     span.setAttribute(GEN_AI_OPERATION_NAME, EXECUTE_TOOL_OPERATION);
+    if (agentName != null) {
+      span.setAttribute(GEN_AI_AGENT_NAME, agentName);
+    }
     span.setAttribute(GEN_AI_TOOL_NAME, toolName);
     span.setAttribute(GEN_AI_TOOL_DESCRIPTION, toolDescription);
     span.setAttribute(GEN_AI_TOOL_TYPE, toolType);
@@ -336,8 +383,7 @@ public class Tracing {
     span.setAttribute(ADK_LLM_RESPONSE, "{}");
 
     if (error != null) {
-      span.setStatus(StatusCode.ERROR, error.getMessage());
-      span.recordException(error);
+      recordFailure(span, error, error.getMessage());
     }
   }
 
@@ -395,8 +441,7 @@ public class Tracing {
     setJsonAttribute(span, ADK_LLM_RESPONSE, llmResponse);
 
     if (error != null) {
-      span.setStatus(StatusCode.ERROR, error.getMessage());
-      span.recordException(error);
+      recordFailure(span, error, error.getMessage());
     }
 
     llmRequest
@@ -524,14 +569,7 @@ public class Tracing {
               })
               .doOnError(error -> {
                 if (!ended.get()) {
-                  // As in ADK Kotlin, the exception and its message need content capture.
-                  span.setAttribute(ERROR_TYPE, errorType(error));
-                  if (captureMessageContentInSpans) {
-                    span.recordException(error);
-                    span.setStatus(StatusCode.ERROR, error.getMessage());
-                  } else {
-                    span.setStatus(StatusCode.ERROR, errorType(error));
-                  }
+                  recordFailure(span, error, error.getMessage());
                 }
                 end.run();
               })
@@ -740,9 +778,21 @@ public class Tracing {
     private Context explicitParentContext;
     private final List<Consumer<Span>> spanConfigurers = new ArrayList<>();
     private BiConsumer<Span, T> onSuccessConsumer;
+    private @Nullable BiConsumer<Span, Throwable> onErrorConsumer;
 
     private TracerProvider(String spanName) {
       this.spanName = spanName;
+    }
+
+    /**
+     * Records an error the traced stream ends with on its span, with {@code consumer}. For internal
+     * ADK use only.
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public TracerProvider<T> onError(BiConsumer<Span, Throwable> consumer) {
+      this.onErrorConsumer = consumer;
+      return this;
     }
 
     /** Configures the span created by this transformer. */
@@ -799,16 +849,18 @@ public class Tracing {
      */
     @Override
     public Publisher<T> apply(Flowable<T> upstream) {
-      return Flowable.defer(
-          () -> {
-            TracingLifecycle lifecycle = new TracingLifecycle();
-            lifecycle.start();
-            Flowable<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
-            if (onSuccessConsumer != null) {
-              pipeline = pipeline.doOnNext(t -> onSuccessConsumer.accept(lifecycle.span, t));
-            }
-            return pipeline.doFinally(lifecycle::end);
-          });
+      return Flowable.defer(() -> {
+        TracingLifecycle lifecycle = new TracingLifecycle();
+        lifecycle.start();
+        Flowable<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
+        if (onSuccessConsumer != null) {
+          pipeline = pipeline.doOnNext(t -> onSuccessConsumer.accept(lifecycle.span, t));
+        }
+        if (onErrorConsumer != null) {
+          pipeline = pipeline.doOnError(e -> onErrorConsumer.accept(lifecycle.span, e));
+        }
+        return pipeline.doFinally(lifecycle::end);
+      });
     }
 
     /**
@@ -819,16 +871,18 @@ public class Tracing {
      */
     @Override
     public SingleSource<T> apply(Single<T> upstream) {
-      return Single.defer(
-          () -> {
-            TracingLifecycle lifecycle = new TracingLifecycle();
-            lifecycle.start();
-            Single<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
-            if (onSuccessConsumer != null) {
-              pipeline = pipeline.doOnSuccess(t -> onSuccessConsumer.accept(lifecycle.span, t));
-            }
-            return pipeline.doFinally(lifecycle::end);
-          });
+      return Single.defer(() -> {
+        TracingLifecycle lifecycle = new TracingLifecycle();
+        lifecycle.start();
+        Single<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
+        if (onSuccessConsumer != null) {
+          pipeline = pipeline.doOnSuccess(t -> onSuccessConsumer.accept(lifecycle.span, t));
+        }
+        if (onErrorConsumer != null) {
+          pipeline = pipeline.doOnError(e -> onErrorConsumer.accept(lifecycle.span, e));
+        }
+        return pipeline.doFinally(lifecycle::end);
+      });
     }
 
     /**
@@ -839,16 +893,18 @@ public class Tracing {
      */
     @Override
     public MaybeSource<T> apply(Maybe<T> upstream) {
-      return Maybe.defer(
-          () -> {
-            TracingLifecycle lifecycle = new TracingLifecycle();
-            lifecycle.start();
-            Maybe<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
-            if (onSuccessConsumer != null) {
-              pipeline = pipeline.doOnSuccess(t -> onSuccessConsumer.accept(lifecycle.span, t));
-            }
-            return pipeline.doFinally(lifecycle::end);
-          });
+      return Maybe.defer(() -> {
+        TracingLifecycle lifecycle = new TracingLifecycle();
+        lifecycle.start();
+        Maybe<T> pipeline = upstream.compose(withContext(lifecycle.spanContext));
+        if (onSuccessConsumer != null) {
+          pipeline = pipeline.doOnSuccess(t -> onSuccessConsumer.accept(lifecycle.span, t));
+        }
+        if (onErrorConsumer != null) {
+          pipeline = pipeline.doOnError(e -> onErrorConsumer.accept(lifecycle.span, e));
+        }
+        return pipeline.doFinally(lifecycle::end);
+      });
     }
 
     /**
@@ -859,12 +915,15 @@ public class Tracing {
      */
     @Override
     public CompletableSource apply(Completable upstream) {
-      return Completable.defer(
-          () -> {
-            TracingLifecycle lifecycle = new TracingLifecycle();
-            lifecycle.start();
-            return upstream.compose(withContext(lifecycle.spanContext)).doFinally(lifecycle::end);
-          });
+      return Completable.defer(() -> {
+        TracingLifecycle lifecycle = new TracingLifecycle();
+        lifecycle.start();
+        Completable pipeline = upstream.compose(withContext(lifecycle.spanContext));
+        if (onErrorConsumer != null) {
+          pipeline = pipeline.doOnError(e -> onErrorConsumer.accept(lifecycle.span, e));
+        }
+        return pipeline.doFinally(lifecycle::end);
+      });
     }
   }
 

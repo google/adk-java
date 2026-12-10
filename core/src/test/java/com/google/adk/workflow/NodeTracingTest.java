@@ -123,12 +123,10 @@ public final class NodeTracingTest {
   @Rule public final OpenTelemetryRule openTelemetryRule = OpenTelemetryRule.create();
 
   private Tracer originalTracer;
-  private boolean originalCapture;
 
   @Before
   public void setUp() {
     originalTracer = Tracing.getTracer();
-    originalCapture = Tracing.capturesMessageContent();
     Tracing.setTracerForTesting(openTelemetryRule.getOpenTelemetry().getTracer("test"));
     Tracing.setCaptureMessageContentForTesting(false);
   }
@@ -136,7 +134,7 @@ public final class NodeTracingTest {
   @After
   public void tearDown() {
     Tracing.setTracerForTesting(originalTracer);
-    Tracing.setCaptureMessageContentForTesting(originalCapture);
+    Tracing.setCaptureMessageContentForTesting(false);
   }
 
   @Test

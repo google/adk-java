@@ -58,7 +58,6 @@ import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import com.google.genai.types.Transcription;
 import io.opentelemetry.api.trace.Span;
-import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import io.reactivex.rxjava3.core.Completable;
@@ -278,6 +277,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
               span,
               () ->
                   handleBeforeModelCallback(context, llmRequestBuilder, eventForCallbackUsage)
+                      .doOnError(error -> recordModelCallFailure(span, error))
                       .toFlowable()
                       .concatMap(llmResp ->
                           postprocess(
@@ -296,10 +296,17 @@ public abstract class BaseLlmFlow implements BaseFlow {
                       .switchIfEmpty(
                           Flowable.defer(() -> {
                             LlmAgent agent = (LlmAgent) context.agent();
-                            BaseLlm llm =
-                                agent.resolvedModel().model().isPresent()
-                                    ? agent.resolvedModel().model().get()
-                                    : LlmRegistry.getLlm(agent.resolvedModel().modelName().get());
+                            BaseLlm llm;
+                            try {
+                              llm =
+                                  agent.resolvedModel().model().isPresent()
+                                      ? agent.resolvedModel().model().get()
+                                      : LlmRegistry.getLlm(agent.resolvedModel().modelName().get());
+                            } catch (RuntimeException e) {
+                              // Preprocessing resolves the model first; this keeps a late failure.
+                              recordModelCallFailure(span, e);
+                              return Flowable.error(e);
+                            }
                             // Checked here, after the before-model callbacks, so a callback can
                             // still resolve a URI it owns (such as artifact://) into bytes.
                             LlmRequest finalLlmRequest =
@@ -330,14 +337,12 @@ public abstract class BaseLlmFlow implements BaseFlow {
                                             exception)
                                         .switchIfEmpty(Single.error(exception))
                                         .toFlowable())
-                                .doOnError(error -> {
-                                  span.setStatus(StatusCode.ERROR, error.getMessage());
-                                  span.recordException(error);
-                                })
+                                .doOnError(error -> recordModelCallFailure(span, error))
                                 .concatMap(llmResp ->
                                     // Plugins pair a call's model callbacks by event id.
                                     handleAfterModelCallback(
                                             context, llmResp, eventForCallbackUsage)
+                                        .doOnError(error -> recordModelCallFailure(span, error))
                                         .flatMapPublisher(response -> {
                                           Event replyEvent =
                                               eventForCallbackUsage.toBuilder()
@@ -381,6 +386,14 @@ public abstract class BaseLlmFlow implements BaseFlow {
                           })))
           .compose(Tracing.withContext(spanContext));
     });
+  }
+
+  /**
+   * Records a failure of the model call or its model callbacks on its {@code call_llm} span; a
+   * failure of a tool the model asked for is the tool span's, as in Python ADK.
+   */
+  private static void recordModelCallFailure(Span span, Throwable error) {
+    Tracing.recordFailure(span, error, error.getMessage());
   }
 
   /**
@@ -761,17 +774,19 @@ public abstract class BaseLlmFlow implements BaseFlow {
           Flowable<Single<Flowable<Event>>> responseTurns =
               connection
                   .receive()
+                  .doOnError(error -> recordModelCallFailure(span, error))
                   // The connection does not wait for demand, and the sender may be draining below.
                   .onBackpressureBuffer()
                   .map(llmResponse ->
                       Single.defer(() ->
-                          screenLiveResponse(
-                              invocationContext,
-                              llmRequestAfterPreprocess,
-                              llmResponse,
-                              callLlmContext,
-                              turnOutput,
-                              restartEventIds)))
+                              screenLiveResponse(
+                                  invocationContext,
+                                  llmRequestAfterPreprocess,
+                                  llmResponse,
+                                  callLlmContext,
+                                  turnOutput,
+                                  restartEventIds))
+                          .doOnError(error -> recordModelCallFailure(span, error)))
                   .doOnComplete(blockedInputTurns::onComplete);
           Flowable<Event> receiveFlow =
               Flowable.merge(
@@ -836,21 +851,19 @@ public abstract class BaseLlmFlow implements BaseFlow {
       LlmRequest llmRequest,
       String eventIdForSendData,
       Context spanContext) {
+    // Uses the span itself, not the current one, since the send may finish on another thread.
     return llmRequest.contents().isEmpty()
         ? Completable.complete()
-        : connection
-            .sendHistory(llmRequest.contents())
-            .doOnComplete(() ->
-                Tracing.traceSendData(
-                    Span.current(), invocationContext, eventIdForSendData, llmRequest.contents()))
-            .doOnError(error -> {
-              Span span = Span.current();
-              span.setStatus(StatusCode.ERROR, error.getMessage());
-              span.recordException(error);
+        : Completable.defer(() -> {
               Tracing.traceSendData(
                   Span.current(), invocationContext, eventIdForSendData, llmRequest.contents());
+              return connection.sendHistory(llmRequest.contents());
             })
-            .compose(Tracing.<Event>trace("send_data").setParent(spanContext));
+            .compose(
+                Tracing.<Event>trace("send_data")
+                    .setParent(spanContext)
+                    .onError(
+                        (span, error) -> Tracing.recordFailure(span, error, error.getMessage())));
   }
 
   /**

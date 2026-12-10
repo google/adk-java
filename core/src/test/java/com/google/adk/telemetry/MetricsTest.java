@@ -22,6 +22,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import com.google.adk.events.Event;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.errors.ClientException;
 import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
@@ -34,6 +35,7 @@ import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.testing.junit4.OpenTelemetryRule;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -88,6 +90,19 @@ public final class MetricsTest {
     assertThat(attrs.get(AttributeKey.stringKey("gen_ai.agent.name"))).isEqualTo("my-agent");
     assertThat(attrs.get(AttributeKey.stringKey("error.type")))
         .isEqualTo("IllegalArgumentException");
+  }
+
+  @Test
+  public void recordToolExecutionDuration_withGenAiError_usesTheSpansErrorType() {
+    Metrics.recordToolExecutionDuration(
+        "my-tool",
+        "my-agent",
+        Duration.ofMillis(45),
+        new ExecutionException(new ClientException(429, "RESOURCE_EXHAUSTED", "Slow down.")));
+
+    MetricData metric = findMetricByName("gen_ai.tool.execution.duration");
+    HistogramPointData point = metric.getHistogramData().getPoints().iterator().next();
+    assertThat(point.getAttributes().get(AttributeKey.stringKey("error.type"))).isEqualTo("429");
   }
 
   @Test

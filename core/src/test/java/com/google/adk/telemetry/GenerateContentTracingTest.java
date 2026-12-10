@@ -470,8 +470,10 @@ public final class GenerateContentTracingTest {
         .isEqualTo("IllegalStateException");
     assertThat(Tracing.errorType(new ExecutionException(new IllegalStateException("boom"))))
         .isEqualTo("IllegalStateException");
-    // Only the async client's wrapper is unwrapped; Python and Kotlin read the error as is.
-    assertThat(Tracing.errorType(new RuntimeException(notFound))).isEqualTo("RuntimeException");
+    // A plain RuntimeException only wraps, such as a tool's checked exception; a subclass does not.
+    assertThat(Tracing.errorType(new RuntimeException(notFound))).isEqualTo("404");
+    assertThat(Tracing.errorType(new IllegalStateException(notFound)))
+        .isEqualTo("IllegalStateException");
   }
 
   @CanIgnoreReturnValue

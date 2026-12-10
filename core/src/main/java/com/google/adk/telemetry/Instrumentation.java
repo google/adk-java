@@ -21,7 +21,6 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.events.Event;
 import com.google.adk.tools.BaseTool;
 import io.opentelemetry.api.trace.Span;
-import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -127,8 +126,7 @@ public final class Instrumentation {
      */
     public void setError(Throwable caughtError) {
       this.caughtError = caughtError;
-      span.recordException(caughtError);
-      span.setStatus(StatusCode.ERROR, caughtError.getMessage());
+      Tracing.recordFailure(span, caughtError, caughtError.getMessage());
     }
 
     /** Ends the underlying span and records any applicable metrics. */
@@ -260,6 +258,7 @@ public final class Instrumentation {
     @Override
     protected void beforeSpanEnd() {
       Event responseEvent = caughtError == null ? context().functionResponseEvent() : null;
+      // setError already recorded any failure on this span, so it is not recorded twice.
       Tracing.traceToolExecution(
           span,
           tool.name(),
@@ -267,7 +266,8 @@ public final class Instrumentation {
           tool.getClass().getSimpleName(),
           functionArgs,
           responseEvent,
-          caughtError);
+          /* error= */ null,
+          agent.name());
     }
 
     /**

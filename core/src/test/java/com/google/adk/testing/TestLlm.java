@@ -66,7 +66,15 @@ public final class TestLlm extends BaseLlm {
       @Nullable List<LlmResponse> responses,
       @Nullable Supplier<Flowable<LlmResponse>> responsesSupplier,
       @Nullable Throwable error) {
-    super("test-llm");
+    this("test-llm", responses, responsesSupplier, error);
+  }
+
+  private TestLlm(
+      String model,
+      @Nullable List<LlmResponse> responses,
+      @Nullable Supplier<Flowable<LlmResponse>> responsesSupplier,
+      @Nullable Throwable error) {
+    super(model);
     this.responseSequence = responses;
     this.responsesSupplier = responsesSupplier;
     this.error = Optional.ofNullable(error);
@@ -88,6 +96,16 @@ public final class TestLlm extends BaseLlm {
    */
   public TestLlm(Supplier<Flowable<LlmResponse>> responsesSupplier) {
     this(null, responsesSupplier, null);
+  }
+
+  /** Constructs a TestLlm named {@code model} that serves {@code responses} in order. */
+  public TestLlm(List<LlmResponse> responses, String model) {
+    this(model, ImmutableList.copyOf(responses), null, null);
+  }
+
+  /** Constructs a TestLlm named {@code model} that answers from {@code responsesSupplier}. */
+  public TestLlm(Supplier<Flowable<LlmResponse>> responsesSupplier, String model) {
+    this(model, null, responsesSupplier, null);
   }
 
   @CanIgnoreReturnValue

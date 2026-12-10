@@ -25,7 +25,6 @@ import com.google.common.collect.ImmutableList;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
-import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
 import io.reactivex.rxjava3.core.Flowable;
@@ -54,7 +53,6 @@ public final class NodeTracing {
       AttributeKey.booleanKey("gen_ai.workflow.nested");
   private static final AttributeKey<List<String>> ASSOCIATED_EVENT_IDS =
       AttributeKey.stringArrayKey("gcp.vertex.agent.associated_event_ids");
-  private static final AttributeKey<String> ERROR_TYPE = AttributeKey.stringKey("error.type");
   private static final AttributeKey<String> INVOCATION_ID =
       AttributeKey.stringKey("gcp.vertex.agent.invocation_id");
 
@@ -119,7 +117,8 @@ public final class NodeTracing {
           .doOnSuccess(result -> {
             failureOf
                 .apply(result)
-                .ifPresent(returned -> recordFailure(span, returned, describeFailure));
+                .ifPresent(returned ->
+                    Tracing.recordFailure(span, returned, describeFailure.apply(returned)));
             recordAssociatedEvents(span, eventIds);
             span.end();
           })
@@ -128,7 +127,7 @@ public final class NodeTracing {
             if (error instanceof NodeInterruptedException) {
               recordAssociatedEvents(span, eventIds);
             } else {
-              recordFailure(span, error, NodeTracing::failureDescription);
+              Tracing.recordFailure(span, error, failureDescription(error));
             }
             span.end();
           })
@@ -161,32 +160,18 @@ public final class NodeTracing {
       }
       Span span = builder.startSpan();
       Context spanContext =
-          parent
-              .with(span)
-              .with(IN_WORKFLOW, true)
-              .with(TURN_SPAN, new TurnSpan(workflow, span, Span.fromContext(parent)));
+          parent.with(span).with(IN_WORKFLOW, true).with(TURN_SPAN, new TurnSpan(workflow, span));
       // Ends before the end goes downstream, so it never outlives invocation; a cancel ends it too.
       return turn.compose(Tracing.withContext(spanContext))
           .doOnComplete(span::end)
           .doOnError(error -> {
             if (!(error instanceof NodeInterruptedException)) {
-              recordFailure(span, error, NodeTracing::failureDescription);
+              Tracing.recordFailure(span, error, failureDescription(error));
             }
             span.end();
           })
           .doFinally(span::end);
     });
-  }
-
-  /** Returns the span the current turn's span nests under, or the current span outside a turn. */
-  public static Span spanOutsideTurn() {
-    return spanOutsideTurn(Context.current());
-  }
-
-  /** Returns the span {@code context}'s turn span nests under, or {@code context}'s own span. */
-  static Span spanOutsideTurn(Context context) {
-    TurnSpan turn = turnOf(context);
-    return turn != null ? turn.parentSpan() : Span.fromContext(context);
   }
 
   /** Returns whether the current turn's span, opened by {@link #traceTurn}, covers {@code root}. */
@@ -219,8 +204,8 @@ public final class NodeTracing {
     return turn != null && Span.fromContext(context).equals(turn.span()) ? turn : null;
   }
 
-  /** A turn's root workflow, the {@code invoke_workflow} span covering it, and its parent span. */
-  private record TurnSpan(Workflow root, Span span, Span parentSpan) {}
+  /** A turn's root workflow and the {@code invoke_workflow} span covering it. */
+  private record TurnSpan(Workflow root, Span span) {}
 
   /** A trace context the workflow runtime carries between threads without naming OpenTelemetry. */
   static final class TraceContext {
@@ -251,14 +236,6 @@ public final class NodeTracing {
     return className(error) + ": " + nullToEmpty(error.getMessage());
   }
 
-  /**
-   * Returns the {@code error.type} for {@code error}: the HTTP status code of a GenAI API error,
-   * since the SDK raises one class for every 4xx, else the class name.
-   */
-  static String errorType(Throwable error) {
-    return Tracing.errorType(error);
-  }
-
   private static String className(Throwable error) {
     String name = error.getClass().getSimpleName();
     return name.isEmpty() ? "Exception" : name;
@@ -267,22 +244,6 @@ public final class NodeTracing {
   /** Describes {@code error} by its message, as Python ADK does for a nested workflow's child. */
   static String messageDescription(Throwable error) {
     return nullToEmpty(error.getMessage());
-  }
-
-  /**
-   * Records {@code error}'s {@code error.type} and an ERROR status. As in ADK Kotlin, the exception
-   * event and {@code describe}'s text, which can carry user data, need content capture.
-   */
-  private static void recordFailure(
-      Span span, Throwable error, Function<Throwable, String> describe) {
-    String type = errorType(error);
-    span.setAttribute(ERROR_TYPE, type);
-    if (Tracing.capturesMessageContent()) {
-      span.recordException(error);
-      span.setStatus(StatusCode.ERROR, describe.apply(error));
-    } else {
-      span.setStatus(StatusCode.ERROR, type);
-    }
   }
 
   private static void recordAssociatedEvents(Span span, List<String> eventIds) {

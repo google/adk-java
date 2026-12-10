@@ -34,6 +34,7 @@ import com.google.adk.telemetry.Tracing;
 import com.google.adk.utils.AgentEnums.AgentOrigin;
 import com.google.adk.workflow.BaseNode;
 import com.google.adk.workflow.NodeExecutionState;
+import com.google.adk.workflow.NodeRunner;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.DoNotCall;
@@ -366,7 +367,12 @@ public abstract class BaseAgent extends BaseNode {
                       })
                       .switchIfEmpty(mainAndAfterEvents))
               .doOnNext(agentInvocation::addEvent)
-              .doOnError(agentInvocation::setError)
+              // A node waiting on the user pauses the agent rather than failing it.
+              .doOnError(error -> {
+                if (!NodeRunner.isWaitSignal(error)) {
+                  agentInvocation.setError(error);
+                }
+              })
               .compose(Tracing.withContext(otelContext));
         },
         AgentInvocation::close);

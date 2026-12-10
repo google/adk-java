@@ -120,7 +120,7 @@ public final class Metrics {
     MetricHolder holder = metricHolder.get();
     AttributesBuilder attrs = Attributes.builder().put(GEN_AI_AGENT_NAME, agentName);
     if (error != null) {
-      attrs.put(ERROR_TYPE, error.getClass().getSimpleName());
+      attrs.put(ERROR_TYPE, Tracing.errorType(error));
     }
     holder.agentInvocationDuration.record((double) duration.toMillis(), attrs.build());
   }
@@ -166,7 +166,7 @@ public final class Metrics {
     AttributesBuilder attrs =
         Attributes.builder().put(GEN_AI_AGENT_NAME, agentName).put(GEN_AI_TOOL_NAME, toolName);
     if (error != null) {
-      attrs.put(ERROR_TYPE, error.getClass().getSimpleName());
+      attrs.put(ERROR_TYPE, Tracing.errorType(error));
     }
     holder.toolExecutionDuration.record((double) duration.toMillis(), attrs.build());
   }
