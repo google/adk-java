@@ -445,6 +445,39 @@ public class Runner {
       @Nullable ResumabilityConfig resumabilityConfig) {
     this(
         agent,
+        appName,
+        artifactService,
+        sessionService,
+        memoryService,
+        plugins,
+        eventsCompactionConfig,
+        contextCacheConfig,
+        resumabilityConfig,
+        /* fileUriPolicy= */ null);
+  }
+
+  /**
+   * Creates a new {@code Runner} with a file URI policy, for a subclass that cannot use {@link
+   * Runner.Builder}; see {@link Builder#fileUriPolicy}. {@code null} selects {@link
+   * FileUriPolicy#defaultPolicy()}.
+   *
+   * @throws IllegalArgumentException if any agent in {@code agent}'s tree sets a mode, which needs
+   *     the root {@link LlmAgent} passed as an app's root node.
+   */
+  @Experimental
+  protected Runner(
+      BaseAgent agent,
+      String appName,
+      BaseArtifactService artifactService,
+      BaseSessionService sessionService,
+      @Nullable BaseMemoryService memoryService,
+      List<? extends Plugin> plugins,
+      @Nullable EventsCompactionConfig eventsCompactionConfig,
+      @Nullable ContextCacheConfig contextCacheConfig,
+      @Nullable ResumabilityConfig resumabilityConfig,
+      @Nullable FileUriPolicy fileUriPolicy) {
+    this(
+        agent,
         /* node= */ null,
         appName,
         artifactService,
@@ -454,7 +487,7 @@ public class Runner {
         eventsCompactionConfig,
         contextCacheConfig,
         resumabilityConfig,
-        /* fileUriPolicy= */ null,
+        fileUriPolicy,
         /* scheduler= */ null,
         InstantSource.system(),
         UuidProvider.SYSTEM);
