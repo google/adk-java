@@ -16,7 +16,6 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -28,7 +27,6 @@ import java.util.Optional;
  * The pending triggers of each node in a workflow run. Each node keeps its own queue, so the
  * triggers of parallel branches or loops are served in arrival order without affecting other nodes.
  */
-@Experimental
 final class TriggerQueue {
 
   private final Map<String, Deque<Trigger>> queues = new LinkedHashMap<>();

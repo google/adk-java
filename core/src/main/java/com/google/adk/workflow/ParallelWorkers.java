@@ -17,7 +17,6 @@
 package com.google.adk.workflow;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.telemetry.Tracing;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.Content;
@@ -40,7 +39,6 @@ import org.jspecify.annotations.Nullable;
  * list in input order. A failed item cancels the others and fails the node, while an item that asks
  * for input stops queued items from starting.
  */
-@Experimental
 public final class ParallelWorkers {
 
   /**

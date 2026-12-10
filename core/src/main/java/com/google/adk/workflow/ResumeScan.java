@@ -25,7 +25,6 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
@@ -55,7 +54,6 @@ import org.jspecify.annotations.Nullable;
  * #intercept} decides whether it runs again or replays its earlier result through {@link
  * #replayContext}.
  */
-@Experimental
 final class ResumeScan {
 
   private static final String RESULT_KEY = "result";

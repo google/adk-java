@@ -23,7 +23,6 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.google.adk.annotations.Experimental;
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -33,7 +32,6 @@ import java.util.Optional;
 /**
  * The identity of the workflow-node activation that emitted an {@link com.google.adk.events.Event}.
  */
-@Experimental
 @AutoValue
 @JsonDeserialize(builder = NodeInfo.Builder.class)
 public abstract class NodeInfo {

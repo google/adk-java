@@ -16,10 +16,7 @@
 
 package com.google.adk.agents;
 
-import com.google.adk.annotations.Experimental;
-
 /** How an {@link LlmAgent} converses when it runs as a workflow node. */
-@Experimental
 public enum AgentMode {
   /** Answers one input with one response, without conversing with the user. */
   SINGLE_TURN,

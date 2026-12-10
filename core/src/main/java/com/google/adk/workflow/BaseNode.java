@@ -20,7 +20,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Flowable;
@@ -36,7 +35,6 @@ import org.jspecify.annotations.Nullable;
  * node, implement {@link Node}. Subclasses implement {@link #runNode}, and the framework turns each
  * emission into an {@link Event}.
  */
-@Experimental
 public abstract class BaseNode implements Node {
 
   private final String name;

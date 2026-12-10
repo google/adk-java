@@ -18,7 +18,6 @@ package com.google.adk.workflow;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 
 /**
@@ -30,7 +29,6 @@ import com.google.common.collect.ImmutableList;
  * @param to The node this edge triggers.
  * @param routes The routes that select this edge. An empty list makes the edge unconditional.
  */
-@Experimental
 public record Edge(Node from, Node to, ImmutableList<Route> routes) {
 
   public Edge {

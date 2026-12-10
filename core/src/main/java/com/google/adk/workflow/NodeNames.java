@@ -18,14 +18,12 @@ package com.google.adk.workflow;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
-import com.google.adk.annotations.Experimental;
 import com.google.common.base.CharMatcher;
 
 /**
  * The rules a node name follows so that the node paths and branches built from it stay intact. A
  * node outside this package validates its name with {@link #validate} when it is built.
  */
-@Experimental
 public final class NodeNames {
 
   // '/' and '@' form node-path segments and '.' separates branch segments, so disallow all three.

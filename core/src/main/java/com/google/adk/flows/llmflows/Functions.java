@@ -27,7 +27,6 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
@@ -662,7 +661,6 @@ public final class Functions {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static boolean leftADelegationUnanswered(
       InvocationContext context, Map<String, BaseTool> tools) {
     // Only an agent that can delegate scans its events, so other agents cost what they did.

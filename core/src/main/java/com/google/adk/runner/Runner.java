@@ -485,7 +485,6 @@ public class Runner {
    * Returns the workflow node this runner runs, or empty when it runs an agent tree. When it runs a
    * node, {@link #agent()} returns a {@link NodeViewAgent} that stands in for it.
    */
-  @Experimental
   public Optional<Node> node() {
     return Optional.ofNullable(node);
   }

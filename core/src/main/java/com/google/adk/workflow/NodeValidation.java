@@ -21,7 +21,6 @@ import static com.google.common.collect.ImmutableSortedSet.toImmutableSortedSet;
 import static java.util.Comparator.naturalOrder;
 
 import com.google.adk.agents.BaseAgent;
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableSortedSet;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,7 +31,6 @@ import java.util.List;
  *
  * <p>This class is only for use by Agent Development Kit.
  */
-@Experimental
 public final class NodeValidation {
 
   private NodeValidation() {}

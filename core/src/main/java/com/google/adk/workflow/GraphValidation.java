@@ -24,7 +24,6 @@ import static java.util.stream.Collectors.joining;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.LlmAgent;
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableSet;
@@ -46,7 +45,6 @@ import java.util.Set;
  * problem. Each rule rejects a graph that would otherwise fail confusingly at run time, or never
  * fail: a node nothing reaches never runs, and an unconditional cycle never terminates.
  */
-@Experimental
 final class GraphValidation {
 
   private GraphValidation() {}

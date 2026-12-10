@@ -24,7 +24,6 @@ import static java.lang.String.format;
 
 import com.google.adk.agents.Callbacks.AfterAgentCallback;
 import com.google.adk.agents.Callbacks.BeforeAgentCallback;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.flows.llmflows.PersistBarrier;
@@ -556,7 +555,6 @@ public abstract class BaseAgent extends BaseNode {
    *
    * @throws IllegalStateException if {@code context} is not the context of a workflow node.
    */
-  @Experimental
   @Override
   public Flowable<Event> runNode(
       com.google.adk.agents.Context context, @Nullable Object nodeInput) {

@@ -16,12 +16,10 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
 /** A node's progress within one run of a workflow graph. */
-@Experimental
 final class NodeState {
 
   /** The key under which a workflow's checkpoint holds the checkpoints of its nodes. */

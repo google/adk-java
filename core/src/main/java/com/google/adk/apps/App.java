@@ -80,7 +80,6 @@ public class App {
    * root agent instead. When it runs a node, {@link #rootAgent()} returns a {@link NodeViewAgent}
    * that stands in for it.
    */
-  @Experimental
   public Optional<Node> rootNode() {
     return Optional.ofNullable(rootNode);
   }
@@ -152,7 +151,6 @@ public class App {
      * Passing an agent sets it as the root node, like any other node.
      */
     @CanIgnoreReturnValue
-    @Experimental
     public Builder rootNode(@Nullable Node rootNode) {
       this.rootNode = rootNode;
       return this;

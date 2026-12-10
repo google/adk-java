@@ -25,7 +25,6 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.sessions.State;
 import com.google.adk.sessions.StateSchemaException;
@@ -56,7 +55,6 @@ import org.jspecify.annotations.Nullable;
  * output, interrupt IDs and child run IDs are safe to update from several threads, since children
  * that a node runs itself may start and finish on other threads.
  */
-@Experimental
 public final class NodeExecutionState {
 
   private static final OutputState NO_OUTPUT = new OutputState(OutputStatus.NONE, null);
@@ -384,6 +382,8 @@ public final class NodeExecutionState {
   /**
    * Sends {@code event}, which needs an ID, on behalf of {@link Context#emit(Event)}; false if no
    * body runs.
+   *
+   * <p>This method is only for use by Agent Development Kit.
    */
   public boolean emitFromBody(Event event) {
     checkArgument(!isNullOrEmpty(checkNotNull(event).id()), "Context.emit needs an event ID.");
@@ -556,6 +556,8 @@ public final class NodeExecutionState {
   /**
    * Returns whether another run at {@code path}, under the same root, started in this turn and has
    * not finished, such as a delegator whose task handed off to this run.
+   *
+   * <p>This method is only for use by Agent Development Kit.
    */
   public boolean otherRunInProgress(String path) {
     return !path.equals(nodePath) && unfinishedNodePaths.contains(path);
@@ -791,7 +793,6 @@ public final class NodeExecutionState {
   private record OutputState(OutputStatus status, @Nullable Object value) {}
 
   /** Builder for {@link NodeExecutionState}. */
-  @Experimental
   static final class Builder {
     private @Nullable Node node;
     private NodeRunner.@Nullable EventSink eventSink;

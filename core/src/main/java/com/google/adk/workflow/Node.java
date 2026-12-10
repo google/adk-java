@@ -17,7 +17,6 @@
 package com.google.adk.workflow;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.sessions.StateSchemaException;
 import com.google.genai.types.Schema;
@@ -25,10 +24,7 @@ import io.reactivex.rxjava3.core.Flowable;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
-/**
- * A unit of work in a workflow graph. Node names must be unique within a graph. Every member except
- * {@link #name} and {@link #description} is experimental, so implementing this interface is too.
- */
+/** A unit of work in a workflow graph. Node names must be unique within a graph. */
 public interface Node {
 
   /** Returns the name that identifies the node within its graph. */
@@ -43,7 +39,6 @@ public interface Node {
    * Returns {@code true} if a resumed node runs again from scratch, rather than completing with the
    * resuming answer as its output.
    */
-  @Experimental
   default boolean rerunOnResume() {
     return false;
   }
@@ -55,13 +50,11 @@ public interface Node {
    * user reply meant for it or one of its tasks, or (if it also reruns on resume) for an answer to
    * its calls.
    */
-  @Experimental
   default boolean waitForOutput() {
     return false;
   }
 
   /** Returns the node's retry policy and execution timeout. */
-  @Experimental
   default NodeConfig config() {
     return NodeConfig.builder().build();
   }
@@ -75,7 +68,6 @@ public interface Node {
    * enum}, {@code anyOf}, {@code properties}, {@code required} and {@code items}; it ignores {@code
    * minimum}, {@code maximum}, {@code pattern}, lengths and {@code format}.
    */
-  @Experimental
   default Optional<Schema> inputSchema() {
     return Optional.empty();
   }
@@ -85,7 +77,6 @@ public interface Node {
    * event is not checked against this schema. A run checks a record, POJO or enum input or output
    * in its JSON form and hands on that form: a map for a record, the name for an enum.
    */
-  @Experimental
   default Optional<Schema> outputSchema() {
     return Optional.empty();
   }
@@ -100,7 +91,6 @@ public interface Node {
    * A stored value reads back in the form a stored session gives: lists and maps unmodifiable, a
    * record as a map, an enum by its name, a small whole number as an {@code Integer}.
    */
-  @Experimental
   default Optional<Schema> stateSchema() {
     return Optional.empty();
   }
@@ -109,7 +99,6 @@ public interface Node {
    * Returns {@code true} if the node runs only once every predecessor has completed, receiving all
    * their outputs keyed by node name, as a fan-in node does.
    */
-  @Experimental
   default boolean requiresAllPredecessors() {
     return false;
   }
@@ -124,6 +113,5 @@ public interface Node {
    * per run); emit nothing for no output, since RxJava forbids null. The wildcard lets an
    * implementation return a {@code Flowable} of its own type.
    */
-  @Experimental
   Flowable<?> runNode(Context context, @Nullable Object nodeInput);
 }

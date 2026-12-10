@@ -16,10 +16,7 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
-
 /** Thrown when a workflow or one of its nodes is declared in a way that cannot run. */
-@Experimental
 public final class WorkflowConfigurationException extends IllegalArgumentException {
 
   public WorkflowConfigurationException(String message) {

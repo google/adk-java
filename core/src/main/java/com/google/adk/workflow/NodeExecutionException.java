@@ -16,13 +16,10 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
-
 /**
  * Base class for node failures raised by the workflow runtime, such as {@link
  * NodeTimeoutException}.
  */
-@Experimental
 public abstract class NodeExecutionException extends RuntimeException {
 
   NodeExecutionException(String message) {

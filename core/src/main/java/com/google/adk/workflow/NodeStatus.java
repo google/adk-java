@@ -16,13 +16,10 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
-
 /**
  * The status of a node within one run of a workflow graph. A resumable session records its {@link
  * #code}, which the other ADK languages share, so the codes must not change.
  */
-@Experimental
 enum NodeStatus {
   /** Running now. */
   RUNNING(2),

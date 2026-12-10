@@ -17,7 +17,6 @@
 package com.google.adk.workflow;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -29,7 +28,6 @@ import org.jspecify.annotations.Nullable;
  * the body returns, so a body that ignores the interrupt holds up the retry and the caller.
  * Disposing the whole run does not wait for it.
  */
-@Experimental
 @FunctionalInterface
 public interface NodeBody<I, O> {
 

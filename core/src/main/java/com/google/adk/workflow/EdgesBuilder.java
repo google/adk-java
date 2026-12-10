@@ -21,7 +21,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
@@ -55,7 +54,6 @@ import java.util.function.Consumer;
  *         .build();
  * }</pre>
  */
-@Experimental
 public final class EdgesBuilder {
 
   private final List<Edge> edges = new ArrayList<>();
@@ -111,7 +109,6 @@ public final class EdgesBuilder {
    * #chain} add edges and continue from the last node they connect, a fan-out continues from its
    * targets as a group, and a routing map ends the chain.
    */
-  @Experimental
   public static final class EdgeChain {
 
     private final EdgesBuilder builder;
@@ -190,7 +187,6 @@ public final class EdgesBuilder {
    * Node, Node...)}, or {@link EdgesBuilder#from(Collection)}, which {@link #joinTo} connects to a
    * {@link JoinNode}.
    */
-  @Experimental
   public static final class NodeGroupChain {
 
     private final EdgesBuilder builder;
@@ -220,7 +216,6 @@ public final class EdgesBuilder {
    * emit to the nodes it leads to, written {@code r.on("billing").then(billing)}. Mapping a route
    * to several nodes fans out on that route.
    */
-  @Experimental
   public static final class RouteMap {
 
     private final Node from;
@@ -327,7 +322,6 @@ public final class EdgesBuilder {
    * A routing-map entry started by {@link RouteMap#on} whose routes have no target yet; {@link
    * #then} completes it.
    */
-  @Experimental
   public static final class RouteMapEntry {
 
     private final RouteMap routeMap;
@@ -352,7 +346,6 @@ public final class EdgesBuilder {
    * separate edges to the same target would fire once each. {@link RouteMap#anyOf} builds one and
    * drops duplicate routes.
    */
-  @Experimental
   public static final class RouteSet {
 
     private final ImmutableList<Route> routes;

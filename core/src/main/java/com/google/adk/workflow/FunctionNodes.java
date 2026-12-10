@@ -20,7 +20,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JavaType;
-import com.google.adk.annotations.Experimental;
 import com.google.genai.types.Schema;
 import org.jspecify.annotations.Nullable;
 
@@ -43,7 +42,6 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>A node's body asks the user for input with {@link #requestInput}.
  */
-@Experimental
 public final class FunctionNodes {
 
   private static final String BUILDER = "a FunctionNodes.builder node";

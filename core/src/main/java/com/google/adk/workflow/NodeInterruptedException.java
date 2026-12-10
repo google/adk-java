@@ -16,7 +16,6 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -25,7 +24,6 @@ import org.jspecify.annotations.Nullable;
  * NodeRunner#runChild} waits, so the node waits too. A pause is not an {@link Exception}, so {@code
  * catch (Exception e)} in a body does not stop it; {@code catch (Throwable t)} still does.
  */
-@Experimental
 final class NodeInterruptedException extends Error {
   private final @Nullable RequestInput request;
 

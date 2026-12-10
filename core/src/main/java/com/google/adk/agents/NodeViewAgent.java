@@ -18,7 +18,6 @@ package com.google.adk.agents;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.workflow.Node;
 import io.reactivex.rxjava3.core.Flowable;
@@ -28,7 +27,6 @@ import io.reactivex.rxjava3.core.Flowable;
  * of an app, runner, or invocation still works when it runs a node. This agent never runs; the
  * runner runs the node directly.
  */
-@Experimental
 public final class NodeViewAgent extends BaseAgent {
 
   private final Node node;

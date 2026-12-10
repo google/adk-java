@@ -17,7 +17,6 @@
 package com.google.adk.workflow;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -26,7 +25,6 @@ import org.jspecify.annotations.Nullable;
  * runs on the body's thread before the body, so canceling the node interrupts it. An exception it
  * throws fails the run.
  */
-@Experimental
 @FunctionalInterface
 public interface ConfirmationPredicate<I> {
 

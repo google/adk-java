@@ -204,7 +204,6 @@ public class InvocationContext {
    * Returns the workflow node this invocation runs, or empty when it runs an agent. When it runs a
    * node, {@link #agent()} returns a {@link NodeViewAgent} that stands in for it.
    */
-  @Experimental
   public Optional<Node> node() {
     return Optional.ofNullable(node);
   }
@@ -215,7 +214,6 @@ public class InvocationContext {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public Optional<LlmAgent> rootAgentNode() {
     return Optional.ofNullable(rootAgentNode);
   }
@@ -226,7 +224,6 @@ public class InvocationContext {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public Optional<AgentMode> agentMode(BaseAgent agent) {
     return agentModeOverride != null && agentModeOverride.agent().equals(agent)
         ? Optional.of(agentModeOverride.mode())
@@ -239,7 +236,6 @@ public class InvocationContext {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public int stepsTaken(BaseAgent agent) {
     return agentModeOverride != null && agentModeOverride.agent().equals(agent)
         ? agentModeOverride.steps().count.get()
@@ -261,7 +257,6 @@ public class InvocationContext {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public Optional<String> nodePath() {
     return Optional.ofNullable(nodePath);
   }
@@ -272,7 +267,6 @@ public class InvocationContext {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public Optional<String> isolationScope() {
     return Optional.ofNullable(isolationScope);
   }
@@ -292,7 +286,6 @@ public class InvocationContext {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public boolean isOtherNodeInput(Event event) {
     return nodeInputs.contains(event) && !event.nodeInfo().map(NodeInfo::path).equals(nodePath());
   }
@@ -677,7 +670,6 @@ public class InvocationContext {
    *
    * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public boolean hasUnansweredLongRunningCallBy(BaseAgent agent) {
     return hasUnansweredLongRunningCall(
         events(/* currentInvocation= */ true, /* currentBranch= */ true),
@@ -999,7 +991,6 @@ public class InvocationContext {
      * invocation runs a node, its agent is a {@link NodeViewAgent} that stands in for the node.
      */
     @CanIgnoreReturnValue
-    @Experimental
     public Builder node(@Nullable Node node) {
       this.node = node;
       return this;
@@ -1011,7 +1002,6 @@ public class InvocationContext {
      * <p>This method is only for use by Agent Development Kit.
      */
     @CanIgnoreReturnValue
-    @Experimental
     public Builder rootAgentNode(@Nullable LlmAgent rootAgentNode) {
       this.rootAgentNode = rootAgentNode;
       return this;

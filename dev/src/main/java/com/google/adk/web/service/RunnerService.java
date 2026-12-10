@@ -18,7 +18,6 @@ package com.google.adk.web.service;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import com.google.adk.annotations.Experimental;
 import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.memory.BaseMemoryService;
 import com.google.adk.plugins.BasePlugin;
@@ -148,7 +147,6 @@ public class RunnerService {
    *
    * @throws IllegalStateException if the app exists but fails to load
    */
-  @Experimental
   public Optional<Node> loadRoot(String appName) {
     return servedApps.loadRoot(appName);
   }

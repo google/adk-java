@@ -19,7 +19,6 @@ package com.google.adk.workflow;
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
-import com.google.adk.annotations.Experimental;
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -34,7 +33,6 @@ import org.jspecify.annotations.Nullable;
  * How a node is retried when it fails. The builder initializes each property to its {@code
  * DEFAULT_} constant, except {@link #exceptions} and {@link #exceptionClasses}, which start unset.
  */
-@Experimental
 @AutoValue
 public abstract class RetryConfig {
 

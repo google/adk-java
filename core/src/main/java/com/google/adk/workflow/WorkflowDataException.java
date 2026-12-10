@@ -16,7 +16,6 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -25,7 +24,6 @@ import org.jspecify.annotations.Nullable;
  * NodeInputValidationException}. Because the graph is wired correctly and only this run's data is
  * wrong, another run of the same workflow can succeed.
  */
-@Experimental
 public class WorkflowDataException extends IllegalArgumentException {
 
   public WorkflowDataException(String message) {

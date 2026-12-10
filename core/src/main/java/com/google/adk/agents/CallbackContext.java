@@ -16,7 +16,6 @@
 
 package com.google.adk.agents;
 
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.EventActions;
 import com.google.adk.sessions.StateSchemaException;
 import com.google.genai.types.Schema;
@@ -59,7 +58,6 @@ public class CallbackContext extends Context {
    * stateSchema}, if given, as a workflow node's does: it stores converted values and throws {@link
    * StateSchemaException} on a mismatch or undeclared key.
    */
-  @Experimental
   protected CallbackContext(
       InvocationContext invocationContext,
       @Nullable EventActions eventActions,

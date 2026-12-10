@@ -19,7 +19,6 @@ package com.google.adk.workflow;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -36,7 +35,6 @@ import org.slf4j.LoggerFactory;
  * A validated workflow graph. Its nodes are the ones its edges connect, each listed once, in the
  * order the edges first mention them, so scheduling is deterministic.
  */
-@Experimental
 final class Graph {
 
   private static final Logger logger = LoggerFactory.getLogger(Graph.class);

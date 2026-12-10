@@ -16,14 +16,12 @@
 
 package com.google.adk.sessions;
 
-import com.google.adk.annotations.Experimental;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Thrown when a workflow's state schema rejects a state write: the schema does not declare the key,
  * or the value does not match the key's schema. The message never quotes the value.
  */
-@Experimental
 public final class StateSchemaException extends IllegalArgumentException {
 
   public StateSchemaException(String message) {

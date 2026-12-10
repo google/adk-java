@@ -21,7 +21,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonValue;
-import com.google.adk.annotations.Experimental;
 
 /**
  * A value on a workflow edge, and the value a node emits to select which of its outgoing edges are
@@ -30,7 +29,6 @@ import com.google.adk.annotations.Experimental;
  * <p>On the wire a route is a bare scalar (a string, integer or boolean), and {@link Default} is
  * the {@link #DEFAULT_ROUTE_SENTINEL} string.
  */
-@Experimental
 public sealed interface Route permits Route.Tag, Route.Num, Route.Flag, Route.Default {
 
   /** The string that stands for {@link Default} on the wire. */

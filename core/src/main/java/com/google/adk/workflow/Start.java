@@ -17,7 +17,6 @@
 package com.google.adk.workflow;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import io.reactivex.rxjava3.core.Flowable;
 import org.jspecify.annotations.Nullable;
 
@@ -25,7 +24,6 @@ import org.jspecify.annotations.Nullable;
  * The node that marks where a workflow graph starts. It never runs: the workflow passes its own
  * input to the nodes that {@code Start} has edges to.
  */
-@Experimental
 public final class Start implements Node {
 
   /** The start node that every graph uses. */

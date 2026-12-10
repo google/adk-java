@@ -16,11 +16,9 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
 import java.time.Duration;
 
 /** Thrown when a node's attempt outlasts the timeout that {@link NodeConfig#timeout()} sets. */
-@Experimental
 public final class NodeTimeoutException extends NodeExecutionException {
 
   private final String nodeName;

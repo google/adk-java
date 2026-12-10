@@ -20,7 +20,6 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.google.adk.JsonBaseModel;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.sessions.State;
 import com.google.adk.workflow.Route;
 import com.google.common.collect.ImmutableList;
@@ -266,13 +265,11 @@ public class EventActions extends JsonBaseModel {
    * selects no route, whereas an absent value means the event makes no routing decision. When
    * merging, an empty list replaces the existing routes, while an absent value keeps them.
    */
-  @Experimental
   @JsonProperty("route")
   public Optional<ImmutableList<Route>> route() {
     return Optional.ofNullable(route);
   }
 
-  @Experimental
   public void setRoute(@Nullable List<Route> route) {
     this.route = route == null ? null : ImmutableList.copyOf(route);
   }
@@ -497,7 +494,6 @@ public class EventActions extends JsonBaseModel {
     }
 
     // ADK Python writes a single route as a bare value rather than a one-element list.
-    @Experimental
     @CanIgnoreReturnValue
     @JsonProperty("route")
     @JsonFormat(with = JsonFormat.Feature.ACCEPT_SINGLE_VALUE_AS_ARRAY)

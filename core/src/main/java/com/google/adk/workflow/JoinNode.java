@@ -20,7 +20,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Flowable;
@@ -31,7 +30,6 @@ import org.jspecify.annotations.Nullable;
  * predecessor name. Route each predecessor into the join every time it completes: one that routes
  * elsewhere still counts as complete, and if it completes last, the join never runs.
  */
-@Experimental
 public final class JoinNode extends BaseNode {
 
   private JoinNode(Builder builder) {

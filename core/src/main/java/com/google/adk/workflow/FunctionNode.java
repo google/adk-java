@@ -21,7 +21,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.ToolConfirmation;
 import com.google.adk.sessions.StateSchemaException;
@@ -106,7 +105,6 @@ import org.jspecify.annotations.Nullable;
  * {@code ctx.runNode}, since calling {@link #runNode} directly fails with an {@code
  * IllegalStateException}.
  */
-@Experimental
 public final class FunctionNode<I, O> extends BaseNode {
 
   static final PortCodec<Object> ANY =

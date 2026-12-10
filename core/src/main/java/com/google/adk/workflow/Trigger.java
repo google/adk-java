@@ -16,7 +16,6 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -31,5 +30,4 @@ import org.jspecify.annotations.Nullable;
  *     node's branch (which a sub-branch extends) or the branch that a join's predecessors forked
  *     from
  */
-@Experimental
 record Trigger(@Nullable Object input, boolean useSubBranch, @Nullable String branch) {}

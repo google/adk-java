@@ -19,7 +19,6 @@ package com.google.adk.workflow;
 import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import com.google.auto.value.AutoValue;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.time.Duration;
@@ -27,7 +26,6 @@ import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
 /** A node's retry policy and execution timeout. */
-@Experimental
 @AutoValue
 public abstract class NodeConfig {
 

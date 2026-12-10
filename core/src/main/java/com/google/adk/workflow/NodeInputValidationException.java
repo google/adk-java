@@ -16,14 +16,12 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Thrown when a node's input does not fit the node, such as a value of the wrong type for its input
  * port or one the node cannot work on. The message never quotes the value.
  */
-@Experimental
 public final class NodeInputValidationException extends WorkflowDataException {
 
   public NodeInputValidationException(String message) {

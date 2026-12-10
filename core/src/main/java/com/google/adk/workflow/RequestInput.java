@@ -18,7 +18,6 @@ package com.google.adk.workflow;
 
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.InvocationContext;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableSet;
@@ -39,7 +38,6 @@ import org.jspecify.annotations.Nullable;
  * #FUNCTION_CALL_NAME} function call whose ID is {@link #interruptId}. The user answers with a
  * function response that carries the same ID.
  */
-@Experimental
 @AutoValue
 public abstract class RequestInput {
 

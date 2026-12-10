@@ -17,7 +17,6 @@
 package com.google.adk.sessions;
 
 import com.fasterxml.jackson.annotation.JsonValue;
-import com.google.adk.annotations.Experimental;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.Collection;
 import java.util.Map;
@@ -72,8 +71,9 @@ public final class State implements ConcurrentMap<String, Object> {
    * Returns a state whose {@code compute*} and {@code merge} methods call {@code state}'s own, so
    * they return what {@code state} stores. {@code state} must record those writes in {@code delta}
    * itself, which this state shares; the other write methods behave as in {@link #State(Map, Map)}.
+   *
+   * <p>This method is only for use by Agent Development Kit.
    */
-  @Experimental
   public static State delegatingCompute(
       ConcurrentMap<String, Object> state, ConcurrentMap<String, Object> delta) {
     Objects.requireNonNull(delta, "delta is null");

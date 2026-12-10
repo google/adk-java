@@ -19,7 +19,6 @@ package com.google.adk.summarizer;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventCompaction;
 import com.google.adk.sessions.BaseSessionService;
@@ -86,7 +85,6 @@ public final class TailRetentionEventCompactor implements EventCompactor {
    *
    * <p>This constructor is only for use by Agent Development Kit.
    */
-  @Experimental
   public TailRetentionEventCompactor(
       BaseEventSummarizer summarizer,
       int retentionSize,

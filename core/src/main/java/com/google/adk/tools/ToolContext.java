@@ -19,7 +19,6 @@ package com.google.adk.tools;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.InvocationContext;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
 import com.google.adk.sessions.StateSchemaException;
@@ -134,7 +133,6 @@ public class ToolContext extends CallbackContext {
      * workflow tool node does: writes store converted values and throw {@link StateSchemaException}
      * on a mismatch or undeclared key.
      */
-    @Experimental
     @CanIgnoreReturnValue
     public Builder stateSchema(@Nullable Schema stateSchema) {
       this.stateSchema = stateSchema;

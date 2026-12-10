@@ -16,8 +16,6 @@
 
 package com.google.adk.workflow;
 
-import com.google.adk.annotations.Experimental;
-
 /**
  * Thrown when a workflow graph is malformed, such as when {@link Start} cannot reach a node or a
  * cycle has no routed edge. Building the workflow or a node's {@link
@@ -25,7 +23,6 @@ import com.google.adk.annotations.Experimental;
  * a node other than {@link Start}, since a parent agent built after the graph can make a node a
  * chat agent.
  */
-@Experimental
 public final class GraphValidationException extends IllegalArgumentException {
 
   public GraphValidationException(String message) {

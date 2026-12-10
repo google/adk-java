@@ -22,7 +22,6 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
 import com.google.adk.plugins.Plugin;
@@ -54,7 +53,6 @@ import org.jspecify.annotations.Nullable;
  * asks for confirmation pauses the workflow with a {@link RequestInput}, and once the user answers,
  * the node runs the tool again with the answer as its {@link Context#toolConfirmation()}.
  */
-@Experimental
 public final class ToolNodes {
 
   private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};

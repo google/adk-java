@@ -21,7 +21,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.adk.agents.Context;
-import com.google.adk.annotations.Experimental;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Schema;
@@ -37,7 +36,6 @@ import org.jspecify.annotations.Nullable;
  * another workflow. Building a workflow validates its graph and throws {@link
  * GraphValidationException} for a malformed one.
  */
-@Experimental
 public final class Workflow extends BaseNode {
 
   private final ImmutableList<Edge> edges;

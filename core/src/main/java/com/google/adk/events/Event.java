@@ -23,7 +23,6 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.google.adk.JsonBaseModel;
-import com.google.adk.annotations.Experimental;
 import com.google.adk.models.CacheMetadata;
 import com.google.adk.platform.UuidProvider;
 import com.google.adk.workflow.NodeInfo;
@@ -262,13 +261,11 @@ public class Event extends JsonBaseModel {
    * agent's model history can keep only events from its own scope. Returns empty when the event is
    * not scoped. This field is internal to the framework and may change without notice.
    */
-  @Experimental
   @JsonProperty("isolationScope")
   public Optional<String> isolationScope() {
     return Optional.ofNullable(isolationScope);
   }
 
-  @Experimental
   public void setIsolationScope(@Nullable String isolationScope) {
     this.isolationScope = isolationScope;
   }
@@ -335,13 +332,11 @@ public class Event extends JsonBaseModel {
    * a JSON-native value or a {@link Content}. An event read from JSON holds the JSON-native form (a
    * map with string keys, a list, a string, a number, or a boolean).
    */
-  @Experimental
   @JsonProperty("output")
   public Optional<Object> output() {
     return Optional.ofNullable(output);
   }
 
-  @Experimental
   public void setOutput(@Nullable Object output) {
     this.output = output;
   }
@@ -350,13 +345,11 @@ public class Event extends JsonBaseModel {
    * Identifies the workflow-node activation that emitted this event; outside a workflow, this value
    * is empty or has an empty path.
    */
-  @Experimental
   @JsonProperty("nodeInfo")
   public Optional<NodeInfo> nodeInfo() {
     return Optional.ofNullable(nodeInfo);
   }
 
-  @Experimental
   public void setNodeInfo(@Nullable NodeInfo nodeInfo) {
     this.nodeInfo = nodeInfo;
   }
@@ -446,7 +439,6 @@ public class Event extends JsonBaseModel {
    * Python's {@code Event.node_name} returns an empty string instead and ignores an empty agent
    * state.
    */
-  @Experimental
   @JsonIgnore
   public final Optional<String> nodeName() {
     if (actions().agentState().isPresent() || actions().endOfAgent()) {
@@ -644,7 +636,6 @@ public class Event extends JsonBaseModel {
       return Optional.ofNullable(branch);
     }
 
-    @Experimental
     @CanIgnoreReturnValue
     @JsonProperty("isolationScope")
     public Builder isolationScope(@Nullable String value) {
@@ -691,7 +682,6 @@ public class Event extends JsonBaseModel {
       return this;
     }
 
-    @Experimental
     @CanIgnoreReturnValue
     @JsonProperty("output")
     public Builder output(@Nullable Object value) {
@@ -699,7 +689,6 @@ public class Event extends JsonBaseModel {
       return this;
     }
 
-    @Experimental
     @CanIgnoreReturnValue
     @JsonProperty("nodeInfo")
     public Builder nodeInfo(@Nullable NodeInfo value) {
