@@ -268,13 +268,19 @@ public final class IsolationScopeTest {
   @Test
   public void answer_replacedByAPluginWithAnAnswerToAnotherInvocation_isRejected() {
     AtomicInteger runs = new AtomicInteger();
-    // Each run waits on a call of its own, so two turns leave two invocations waiting.
+    // Each unscoped run waits on its own call, so two turns leave two invocations waiting.
     Node caller =
-        runningInScope(
+        dispatcher(
             "caller",
-            dispatcher(
-                "child", (ctx, input) -> Flowable.just(interrupt("ask-" + runs.incrementAndGet()))),
-            TASK_SCOPE);
+            (ctx, input) ->
+                ctx.runNode(
+                        dispatcher(
+                            "child",
+                            (childCtx, childInput) ->
+                                Flowable.just(interrupt("ask-" + runs.incrementAndGet()))),
+                        null,
+                        RunNodeConfig.builder().build())
+                    .toFlowable());
     WorkflowSession session =
         new WorkflowSession(
             workflow(new Edge(START, caller)),

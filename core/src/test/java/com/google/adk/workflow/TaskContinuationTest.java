@@ -36,10 +36,12 @@ import static com.google.common.truth.Truth.assertThat;
 
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.apps.App;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.EventCompaction;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
 import com.google.adk.summarizer.BaseEventSummarizer;
 import com.google.adk.summarizer.EventsCompactionConfig;
@@ -49,6 +51,7 @@ import com.google.adk.tools.BaseTool;
 import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
@@ -61,6 +64,7 @@ import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -312,6 +316,380 @@ public final class TaskContinuationTest {
     session.advance(userText("Again"));
 
     assertThat(session.invocationIds()).hasSize(2);
+  }
+
+  @Test
+  public void taskInACallerPickedScope_takesTheReplyWhenItPausesInALaterInvocation() {
+    TestLlm model =
+        TestLlm.create(
+            finishTask("Booked Tokyo."),
+            createTextLlmResponse("Which Paris hotel?"),
+            finishTask("Booked Paris."));
+    LlmAgent intake = task("intake", model);
+    Node driver =
+        dispatcher(
+            "driver",
+            (ctx, input) ->
+                ctx.runNode(
+                        intake,
+                        "Book a hotel.",
+                        RunNodeConfig.builder()
+                            .overrideIsolationScope("intake_scope")
+                            .raiseOnWait(true)
+                            .build())
+                    .toFlowable());
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, driver)));
+    session.advance(userText("Tokyo"));
+    ImmutableList<Event> asked = session.turn(userText("Paris"));
+
+    ImmutableList<Event> reply = session.turn(userText("Ritz"));
+
+    // As in Python, any scoped run that waits on the user takes the reply, not only a task node's.
+    assertThat(reply.get(0).invocationId()).isEqualTo(asked.get(0).invocationId());
+    Event userEvent =
+        session.storedEvents().stream()
+            .filter(event -> event.author().equals("user"))
+            .reduce((first, second) -> second)
+            .orElseThrow();
+    assertThat(userEvent.isolationScope()).hasValue("intake_scope");
+    assertThat(model.getRequests()).hasSize(3);
+  }
+
+  @Test
+  public void chatAgentInACallerPickedScope_takesTheNextMessage() {
+    TestLlm model = TestLlm.create(createTextLlmResponse("Hi!"), createTextLlmResponse("Sure."));
+    LlmAgent chat = LlmAgent.builder().name("chat").model(model).mode(AgentMode.CHAT).build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(
+                        chat,
+                        input,
+                        RunNodeConfig.builder().overrideIsolationScope("picked").build())
+                    .toFlowable());
+    WorkflowSession session = new WorkflowSession(workflow(new Edge(START, caller)));
+    session.advance(go());
+
+    session.advance(userText("Again"));
+
+    // As in Python, a plain reply does not end the run, so it takes the next message.
+    assertThat(model.getLastRequest().contents()).contains(userText("Again"));
+    assertThat(session.invocationIds()).hasSize(1);
+    Event message =
+        session.storedEvents().stream()
+            .filter(event -> event.content().filter(userText("Again")::equals).isPresent())
+            .collect(onlyElement());
+    assertThat(message.isolationScope()).hasValue("picked");
+  }
+
+  @Test
+  public void longRunningCallInACallerPickedScope_takesAPlainReplyAndKeepsWaiting() {
+    AtomicInteger afterRuns = new AtomicInteger();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(
+                        longRunningAsk("asker", "ask_1"),
+                        input,
+                        RunNodeConfig.builder().overrideIsolationScope("picked").build())
+                    .toFlowable());
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, caller), new Edge(caller, countingNode("after", afterRuns))));
+    session.advance(go());
+
+    session.advance(userText("Any news?"));
+
+    // As in Python, the reply joins the waiting run, which still waits on its call's answer.
+    assertThat(session.invocationIds()).hasSize(1);
+    assertThat(afterRuns.get()).isEqualTo(0);
+    Event message =
+        session.storedEvents().stream()
+            .filter(event -> event.content().filter(userText("Any news?")::equals).isPresent())
+            .collect(onlyElement());
+    assertThat(message.isolationScope()).hasValue("picked");
+  }
+
+  @Test
+  public void runThatWaitsAfterAnOutputInItsScope_takesTheNextMessage() {
+    Event message =
+        messageAfter(
+            Event.builder()
+                .id("e1")
+                .invocationId("inv_1")
+                .author("step_1")
+                .isolationScope("shared")
+                .output("step_1 done")
+                .build(),
+            Event.builder()
+                .id("e2")
+                .invocationId("inv_1")
+                .author("step_2")
+                .isolationScope("shared")
+                .longRunningToolIds(ImmutableSet.of("lro_1"))
+                .build());
+
+    // As in Python, a run that ended with an output takes messages again once it waits again.
+    assertThat(message.isolationScope()).hasValue("shared");
+    assertThat(message.invocationId()).isEqualTo("inv_1");
+  }
+
+  @Test
+  public void runWaitingInAnEarlierInvocation_takesTheMessageWhenALaterRunInItsScopeEnds() {
+    Event message =
+        messageAfter(
+            Event.builder()
+                .id("e1")
+                .invocationId("inv_1")
+                .author("step")
+                .isolationScope("shared")
+                .content(WorkflowResumeTesting.modelText("Which date?"))
+                .nodeInfo(NodeInfo.builder().path("wf@1/step@1").build())
+                .build(),
+            Event.builder()
+                .id("e2")
+                .invocationId("inv_2")
+                .author("step")
+                .isolationScope("shared")
+                .output("done")
+                .build());
+
+    // As in Python, a run's end closes only that run, not earlier ones in the same scope.
+    assertThat(message.isolationScope()).hasValue("shared");
+    assertThat(message.invocationId()).isEqualTo("inv_1");
+  }
+
+  @Test
+  public void runThatEndedWithARouteOrAMessageAsOutput_doesNotTakeTheNextMessage() {
+    Event asked =
+        Event.builder()
+            .id("e1")
+            .invocationId("inv_1")
+            .author("writer")
+            .isolationScope("shared")
+            .content(WorkflowResumeTesting.modelText("Which date?"))
+            .nodeInfo(NodeInfo.builder().path("wf@1/writer@1").build())
+            .build();
+    Event routed =
+        Event.builder()
+            .id("e2")
+            .invocationId("inv_1")
+            .author("writer")
+            .isolationScope("shared")
+            .actions(EventActions.builder().route(ImmutableList.of(new Route.Tag("next"))).build())
+            .nodeInfo(NodeInfo.builder().path("wf@1/writer@1").build())
+            .build();
+    Event messageAsOutput =
+        Event.builder()
+            .id("e2")
+            .invocationId("inv_1")
+            .author("writer")
+            .isolationScope("shared")
+            .content(WorkflowResumeTesting.modelText("Summary."))
+            .nodeInfo(NodeInfo.builder().path("wf@1/writer@1").messageAsOutput(true).build())
+            .build();
+
+    // As in Python, a route or a message used as output ends a run that waited before it.
+    assertThat(messageAfter(asked).isolationScope()).hasValue("shared");
+    assertThat(messageAfter(asked, routed).isolationScope()).isEmpty();
+    assertThat(messageAfter(asked, messageAsOutput).isolationScope()).isEmpty();
+  }
+
+  @Test
+  public void runUnderACallerThatFailedOrWaitsAgain_takesTheNextMessage() {
+    Event asked =
+        Event.builder()
+            .id("e1")
+            .invocationId("inv_1")
+            .author("task")
+            .isolationScope("shared")
+            .content(WorkflowResumeTesting.modelText("Which date?"))
+            .nodeInfo(NodeInfo.builder().path("wf@1/caller@1/task@1").build())
+            .build();
+    NodeInfo caller = NodeInfo.builder().path("wf@1/caller@1").build();
+    Event failed =
+        Event.builder()
+            .id("e2")
+            .invocationId("inv_1")
+            .author("caller")
+            .errorCode(new FinishReason("IllegalStateException"))
+            .nodeInfo(caller)
+            .build();
+    Event routed =
+        Event.builder()
+            .id("e2")
+            .invocationId("inv_1")
+            .author("caller")
+            .actions(EventActions.builder().route(ImmutableList.of(new Route.Tag("next"))).build())
+            .nodeInfo(caller)
+            .build();
+    Event waits =
+        Event.builder()
+            .id("e3")
+            .invocationId("inv_1")
+            .author("caller")
+            .longRunningToolIds(ImmutableSet.of("lro_1"))
+            .nodeInfo(caller)
+            .build();
+
+    // A caller that a retry or a resume runs again, or that waits again, has not ended.
+    assertThat(messageAfter(asked, failed).invocationId()).isEqualTo("inv_1");
+    assertThat(messageAfter(asked, routed, waits).invocationId()).isEqualTo("inv_1");
+  }
+
+  @Test
+  public void taskUnderACallerThatEnded_doesNotTakeLaterMessages() {
+    TestLlm model =
+        TestLlm.create(createTextLlmResponse("Which date?"), createTextLlmResponse("Which date?"));
+    LlmAgent intake = task("intake", model);
+    AtomicInteger afterRuns = new AtomicInteger();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(intake, "Book a hotel.")
+                    .ignoreElement()
+                    .andThen(Flowable.just("done")));
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, caller), new Edge(caller, countingNode("after", afterRuns))));
+    session.advance(go());
+
+    session.advance(userText("Tuesday"));
+
+    // Unlike Python, the caller's output ended the task's run, so a new invocation starts.
+    assertThat(session.invocationIds()).hasSize(2);
+    assertThat(afterRuns.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void chatAgentUnderACallerThatEnded_doesNotTakeLaterMessages() {
+    TestLlm model = TestLlm.create(createTextLlmResponse("Hi!"), createTextLlmResponse("Sure."));
+    LlmAgent chat = LlmAgent.builder().name("chat").model(model).mode(AgentMode.CHAT).build();
+    AtomicInteger afterRuns = new AtomicInteger();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(
+                        chat,
+                        input,
+                        RunNodeConfig.builder().overrideIsolationScope("picked").build())
+                    .ignoreElement()
+                    .andThen(Flowable.just("done")));
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, caller), new Edge(caller, countingNode("after", afterRuns))));
+    session.advance(go());
+
+    session.advance(userText("Again"));
+
+    // The chat run ended with its caller's output, so the message starts a new invocation.
+    assertThat(session.invocationIds()).hasSize(2);
+    assertThat(afterRuns.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void plainNoteInACallerPickedScope_doesNotTakeLaterMessages() {
+    AtomicInteger afterRuns = new AtomicInteger();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(
+                        new TestNode("child", (childCtx, childInput) -> Flowable.just(noteEvent())),
+                        input,
+                        RunNodeConfig.builder().overrideIsolationScope("picked").build())
+                    .ignoreElement()
+                    .<Object>toFlowable());
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, caller), new Edge(caller, countingNode("after", afterRuns))));
+    session.advance(go());
+
+    session.advance(userText("Again"));
+
+    // Unlike Python, a note from a node that is not an agent leaves nothing waiting on the user.
+    assertThat(session.invocationIds()).hasSize(2);
+    assertThat(afterRuns.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void plainNoteUnderANodeRootThatIsNotAWorkflow_doesNotTakeLaterMessages() {
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(
+                        new TestNode("child", (childCtx, childInput) -> Flowable.just(noteEvent())),
+                        input,
+                        RunNodeConfig.builder().overrideIsolationScope("picked").build())
+                    .ignoreElement()
+                    .<Object>toFlowable());
+    WorkflowSession session = new WorkflowSession(caller);
+    session.advance(go());
+
+    session.advance(userText("Again"));
+
+    // Without a workflow, a node writes as itself, so its note does not pass for an agent's reply.
+    assertThat(session.invocationIds()).hasSize(2);
+  }
+
+  @Test
+  public void chatAgentUnderANodeRootThatIsNotAWorkflow_doesNotTakeTheNextMessage() {
+    TestLlm model = TestLlm.create(createTextLlmResponse("Hi!"), createTextLlmResponse("Sure."));
+    LlmAgent chat = LlmAgent.builder().name("chat").model(model).mode(AgentMode.CHAT).build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(
+                        chat,
+                        input,
+                        RunNodeConfig.builder().overrideIsolationScope("picked").build())
+                    .toFlowable());
+    WorkflowSession session = new WorkflowSession(caller);
+    session.advance(go());
+
+    session.advance(userText("Again"));
+
+    // Without a workflow, an agent's reply looks like a node's note, so the run does not wait.
+    assertThat(session.invocationIds()).hasSize(2);
+    Event message =
+        session.storedEvents().stream()
+            .filter(event -> event.content().filter(userText("Again")::equals).isPresent())
+            .collect(onlyElement());
+    assertThat(message.isolationScope()).isEmpty();
+  }
+
+  @Test
+  public void runThatWaitedThenWroteANote_doesNotTakeTheNextMessage() {
+    Event asked =
+        Event.builder()
+            .id("e1")
+            .invocationId("inv_1")
+            .author("asker")
+            .isolationScope("shared")
+            .content(WorkflowResumeTesting.modelText("Which date?"))
+            .nodeInfo(NodeInfo.builder().path("wf@1/asker@1").build())
+            .build();
+    Event note =
+        Event.builder()
+            .id("e2")
+            .invocationId("inv_1")
+            .author("wf")
+            .isolationScope("shared")
+            .content(WorkflowResumeTesting.modelText("Noted."))
+            .nodeInfo(NodeInfo.builder().path("wf@1/logger@1").build())
+            .build();
+
+    // A run waits only while its latest event does, so a later note in it stops the wait.
+    assertThat(messageAfter(asked).invocationId()).isEqualTo("inv_1");
+    Event message = messageAfter(asked, note);
+    assertThat(message.invocationId()).isNotEqualTo("inv_1");
+    assertThat(message.isolationScope()).isEmpty();
   }
 
   @Test
@@ -1009,6 +1387,40 @@ public final class TaskContinuationTest {
         .usageMetadata(
             GenerateContentResponseUsageMetadata.builder().promptTokenCount(tokens).build())
         .build();
+  }
+
+  /** Returns an event with a plain model message and no output. */
+  private static Event noteEvent() {
+    return Event.builder()
+        .id(Event.generateEventId())
+        .author("")
+        .content(WorkflowResumeTesting.modelText("Noted."))
+        .build();
+  }
+
+  /** Returns the user event a message gets once {@code history} is in a node root's session. */
+  private static Event messageAfter(Event... history) {
+    Runner runner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("app")
+                    .rootNode(workflow(new Edge(START, emitter("node", "N"))))
+                    .build())
+            .build();
+    Session session = runner.sessionService().createSession("app", "user").blockingGet();
+    for (Event event : history) {
+      var unused = runner.sessionService().appendEvent(session, event).blockingGet();
+    }
+    runner.runAsync("user", session.id(), userText("Tuesday")).blockingSubscribe();
+    return runner
+        .sessionService()
+        .getSession("app", "user", session.id(), Optional.empty())
+        .blockingGet()
+        .immutableEvents()
+        .stream()
+        .filter(event -> event.author().equals("user"))
+        .collect(onlyElement());
   }
 
   private static LlmAgent task(String name, TestLlm model) {
