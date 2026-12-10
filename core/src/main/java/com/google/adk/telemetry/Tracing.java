@@ -21,6 +21,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
@@ -60,6 +61,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -144,11 +146,59 @@ public class Tracing {
   @SuppressWarnings("NonFinalStaticField")
   private static Tracer tracer = GlobalOpenTelemetry.getTracer("gcp.vertex.agent");
 
-  private static final boolean CAPTURE_MESSAGE_CONTENT_IN_SPANS =
+  @SuppressWarnings("NonFinalStaticField")
+  private static volatile boolean captureMessageContentInSpans =
       Boolean.parseBoolean(
           System.getenv().getOrDefault("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", "false"));
 
+  private static final String GENAI_API_EXCEPTION = "com.google.genai.errors.ApiException";
+
   private Tracing() {}
+
+  /** Returns whether spans may record message content. For internal ADK use only. */
+  @Experimental
+  public static boolean capturesMessageContent() {
+    return captureMessageContentInSpans;
+  }
+
+  /**
+   * Returns the {@code error.type} for {@code error}: the HTTP status code of a GenAI API error,
+   * since the SDK raises one class for every 4xx, else the class name. For internal ADK use only.
+   */
+  @Experimental
+  public static String errorType(Throwable error) {
+    Throwable described = unwrapAsyncFailure(error);
+    Integer code = genAiErrorCode(described);
+    if (code != null) {
+      return String.valueOf(code);
+    }
+    String name = described.getClass().getSimpleName();
+    return name.isEmpty() ? "Exception" : name;
+  }
+
+  /** Returns the error the async GenAI client wrapped in {@code error}, or {@code error} itself. */
+  private static Throwable unwrapAsyncFailure(Throwable error) {
+    return error instanceof ExecutionException && error.getCause() != null
+        ? error.getCause()
+        : error;
+  }
+
+  /**
+   * Returns the HTTP status code of {@code error} if it is a GenAI API error, else null. Found by
+   * name because the Android build of the GenAI SDK has no error classes.
+   */
+  private static @Nullable Integer genAiErrorCode(Throwable error) {
+    for (Class<?> type = error.getClass(); type != null; type = type.getSuperclass()) {
+      if (type.getName().equals(GENAI_API_EXCEPTION)) {
+        try {
+          return (Integer) type.getMethod("code").invoke(error);
+        } catch (ReflectiveOperationException | ClassCastException e) {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
 
   private static void setInvocationAttributes(
       Span span, InvocationContext invocationContext, String eventId) {
@@ -167,7 +217,7 @@ public class Tracing {
   }
 
   private static void setJsonAttribute(Span span, AttributeKey<String> key, Object value) {
-    if (!CAPTURE_MESSAGE_CONTENT_IN_SPANS) {
+    if (!captureMessageContentInSpans) {
       span.setAttribute(key, "{}");
       return;
     }
@@ -186,6 +236,11 @@ public class Tracing {
   /** Sets the OpenTelemetry instance to be used for tracing. This is for testing purposes only. */
   public static void setTracerForTesting(Tracer tracer) {
     Tracing.tracer = tracer;
+  }
+
+  /** Sets whether spans record message content. This is for testing purposes only. */
+  public static void setCaptureMessageContentForTesting(boolean capture) {
+    captureMessageContentInSpans = capture;
   }
 
   /**

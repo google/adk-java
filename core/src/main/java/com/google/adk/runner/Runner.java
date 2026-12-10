@@ -67,6 +67,7 @@ import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.NodeRunner;
+import com.google.adk.workflow.NodeTracing;
 import com.google.adk.workflow.NodeValidation;
 import com.google.adk.workflow.Workflow;
 import com.google.common.base.Preconditions;
@@ -83,6 +84,7 @@ import com.google.genai.types.Part;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
@@ -706,22 +708,30 @@ public class Runner {
       RunConfig runConfig,
       @Nullable Map<String, Object> stateDelta) {
     Flowable<Event> result =
-        Flowable.defer(() ->
-                this.sessionService
-                    .getSession(appName, userId, sessionId, Optional.empty())
-                    .switchIfEmpty(
-                        Single.defer(() -> {
-                          if (runConfig.autoCreateSession()) {
-                            return this.sessionService.createSession(
-                                appName, userId, (Map<String, Object>) null, sessionId);
-                          }
-                          return Single.error(
-                              new IllegalArgumentException(
-                                  String.format(
-                                      "Session not found: %s for user %s", sessionId, userId)));
-                        }))
-                    .flatMapPublisher(
-                        session -> this.runAsyncImpl(session, newMessage, runConfig, stateDelta)))
+        Flowable.defer(() -> {
+              // A session service may load the session on another thread.
+              Context invocationSpanContext = Context.current();
+              return this.sessionService
+                  .getSession(appName, userId, sessionId, Optional.empty())
+                  .switchIfEmpty(
+                      Single.defer(() -> {
+                        if (runConfig.autoCreateSession()) {
+                          return this.sessionService.createSession(
+                              appName, userId, (Map<String, Object>) null, sessionId);
+                        }
+                        return Single.error(
+                            new IllegalArgumentException(
+                                String.format(
+                                    "Session not found: %s for user %s", sessionId, userId)));
+                      }))
+                  .flatMapPublisher(session ->
+                      // A no-op unless the root is a workflow, as in Python ADK.
+                      NodeTracing.traceTurn(
+                              node,
+                              session.id(),
+                              this.runAsyncImpl(session, newMessage, runConfig, stateDelta))
+                          .compose(Tracing.<Event>withContext(invocationSpanContext)));
+            })
             .compose(Tracing.trace("invocation"));
 
     return serializePerSession(sessionId, result);
@@ -785,24 +795,32 @@ public class Runner {
         isResumable() || runsOnNodePath(),
         "Resuming an invocation requires an App configured with a resumable ResumabilityConfig.");
     Flowable<Event> result =
-        Flowable.defer(() ->
-                this.sessionService
-                    .getSession(appName, userId, sessionId, Optional.empty())
-                    .switchIfEmpty(
-                        Single.defer(() -> {
-                          // Same get-or-create as a new run, as in Python.
-                          if (runConfig.autoCreateSession()) {
-                            return this.sessionService.createSession(
-                                appName, userId, (Map<String, Object>) null, sessionId);
-                          }
-                          return Single.error(
-                              new IllegalArgumentException(
-                                  String.format(
-                                      "Session not found: %s for user %s", sessionId, userId)));
-                        }))
-                    .flatMapPublisher(session ->
-                        runResumableFromSession(
-                            session, invocationId, newMessage, runConfig, stateDelta)))
+        Flowable.defer(() -> {
+              // A session service may load the session on another thread.
+              Context invocationSpanContext = Context.current();
+              return this.sessionService
+                  .getSession(appName, userId, sessionId, Optional.empty())
+                  .switchIfEmpty(
+                      Single.defer(() -> {
+                        // Same get-or-create as a new run, as in Python.
+                        if (runConfig.autoCreateSession()) {
+                          return this.sessionService.createSession(
+                              appName, userId, (Map<String, Object>) null, sessionId);
+                        }
+                        return Single.error(
+                            new IllegalArgumentException(
+                                String.format(
+                                    "Session not found: %s for user %s", sessionId, userId)));
+                      }))
+                  .flatMapPublisher(session ->
+                      // A no-op unless the root is a workflow, as in Python ADK.
+                      NodeTracing.traceTurn(
+                              node,
+                              session.id(),
+                              runResumableFromSession(
+                                  session, invocationId, newMessage, runConfig, stateDelta))
+                          .compose(Tracing.<Event>withContext(invocationSpanContext)));
+            })
             .compose(Tracing.trace("invocation"));
 
     // Resuming reads session events around an append, so it shares the new run's per-session turn.
@@ -916,6 +934,7 @@ public class Runner {
               .flatMapPublisher(content -> {
                 InvocationContext context =
                     resolveNodeRootContext(session, initialContext, content);
+                NodeTracing.setTurnInvocationId(context);
                 return createUserMessageEvent(
                         session,
                         content,
@@ -924,13 +943,15 @@ public class Runner {
                         stateDelta,
                         waitingRun == null ? null : waitingRun.isolationScope().orElse(null))
                     .flatMapPublisher(userEvent ->
-                        runAgentForUserEvent(context, session, userEvent, rootAgent)
+                        runAgentForUserEvent(
+                                context, session, userEvent, rootAgent, capturedContext)
                             .compose(Tracing.<Event>withContext(capturedContext)));
               })
               .doOnError(throwable -> runOnRunError(initialContext, throwable));
         })
         .doOnError(throwable -> {
-          Span span = Span.current();
+          // The invocation's span, even for a workflow root, whose own span records it separately.
+          Span span = NodeTracing.spanOutsideTurn();
           span.setStatus(StatusCode.ERROR, "Error in runAsync Flowable execution");
           span.recordException(throwable);
         });
@@ -949,14 +970,23 @@ public class Runner {
    * @param session the session to append the user message to and execute within.
    * @param userEvent the unpersisted user message event.
    * @param rootAgent the agent to be executed.
+   * @param turnContext the turn's trace context, which an async append's thread does not carry.
    * @return a stream of events generated during execution by the model/agent and plugins.
    */
   private Flowable<Event> runAgentForUserEvent(
-      InvocationContext initialContext, Session session, Event userEvent, BaseAgent rootAgent) {
+      InvocationContext initialContext,
+      Session session,
+      Event userEvent,
+      BaseAgent rootAgent,
+      Context turnContext) {
     return this.sessionService
         .appendEvent(session, userEvent)
-        .flatMapPublisher(unusedPersistedEvent ->
-            runAgentWithUpdatedSession(initialContext, session, userEvent, rootAgent));
+        .flatMapPublisher(unusedPersistedEvent -> {
+          try (Scope scope = turnContext.makeCurrent()) {
+            return runAgentWithUpdatedSession(
+                initialContext, session, userEvent, rootAgent, turnContext);
+          }
+        });
   }
 
   /**
@@ -971,10 +1001,15 @@ public class Runner {
    * @param updatedSession the session object containing the latest message.
    * @param event the event representing the user message that was just appended.
    * @param rootAgent the agent to be executed.
+   * @param capturedContext the turn's trace context, which the run restores.
    * @return a stream of events from the agent execution and subsequent plugin callbacks.
    */
   private Flowable<Event> runAgentWithUpdatedSession(
-      InvocationContext initialContext, Session updatedSession, Event event, BaseAgent rootAgent) {
+      InvocationContext initialContext,
+      Session updatedSession,
+      Event event,
+      BaseAgent rootAgent,
+      Context capturedContext) {
     BaseAgent agentToRun = this.findAgentToRun(updatedSession, rootAgent);
     // Create context with updated session for beforeRunCallback
     InvocationContext contextWithUpdatedSession =
@@ -991,7 +1026,6 @@ public class Runner {
 
     // If beforeRunCallback returns content, emit it and skip agent.
     Maybe<Event> beforeRunEvent = beforeRunEventFor(contextWithUpdatedSession);
-    Context capturedContext = Context.current();
     return executeAgentPipeline(
             contextWithUpdatedSession,
             updatedSession,
@@ -1013,6 +1047,8 @@ public class Runner {
       @Nullable Runnable onEachPersisted) {
     // Let BaseLlmFlow block each step until this Runner has persisted the prior step's events.
     PersistBarrier.enable(context);
+    // The last append may finish on another thread, so the work after the root keeps the turn's.
+    Context turnContext = Context.current();
 
     return beforeRunEvent
         .flatMapSingle(
@@ -1021,8 +1057,12 @@ public class Runner {
         .switchIfEmpty(
             runRoot(
                 context, event -> processEvent(context, sessionToPersist, onEachPersisted, event)))
-        .concatWith(Completable.defer(() -> pluginManager.afterRunCallback(context)))
-        .concatWith(Completable.defer(() -> compactEvents(sessionToPersist)));
+        .concatWith(
+            Completable.defer(() -> pluginManager.afterRunCallback(context))
+                .compose(Tracing.withContext(turnContext)))
+        .concatWith(
+            Completable.defer(() -> compactEvents(sessionToPersist))
+                .compose(Tracing.withContext(turnContext)));
   }
 
   /**
@@ -1045,7 +1085,9 @@ public class Runner {
                 .appendEvent(sessionToPersist, event)
                 // Release (or fail) BaseLlmFlow's wait for this step (see PersistBarrier).
                 .doOnSuccess(unusedEvent -> PersistBarrier.markPersisted(context, event.id()))
-                .doOnError(error -> PersistBarrier.markFailed(context, event.id(), error));
+                .doOnError(error -> PersistBarrier.markFailed(context, event.id(), error))
+                // The append may finish on another thread; the callbacks keep the event's context.
+                .compose(Tracing.<Event>withContext(Context.current()));
     return persistStep.flatMap(registeredEvent -> {
       if (onEachPersisted != null) {
         onEachPersisted.run();
@@ -1064,11 +1106,15 @@ public class Runner {
    */
   private Flowable<Event> runRoot(
       InvocationContext context, Function<Event, Single<Event>> processEvent) {
-    Node root = context.node().orElse(context.agent());
-    if (root instanceof BaseAgent agent && !rootOnNodePath) {
-      return agent.runAsync(context).concatMapSingle(processEvent::apply);
-    }
-    return NodeRunner.runRoot(root, context, processEvent);
+    // Deferred, so the turn's span is current when the root starts, not when the chain is built.
+    return Flowable.defer(() -> {
+      NodeTracing.setTurnInvocationId(context);
+      Node root = context.node().orElse(context.agent());
+      if (root instanceof BaseAgent agent && !rootOnNodePath) {
+        return agent.runAsync(context).concatMapSingle(processEvent::apply);
+      }
+      return NodeRunner.runRoot(root, context, processEvent);
+    });
   }
 
   /** Adds the names of the agents in {@code agent}'s tree that set a mode to {@code names}. */
@@ -1256,6 +1302,7 @@ public class Runner {
               .runConfig(runConfig)
               .userContent(userContentFor(session, resolvedInvocationId, message))
               .build();
+      NodeTracing.setTurnInvocationId(initialContext);
 
       Flowable<Event> events;
       if (message != null) {
@@ -1288,8 +1335,10 @@ public class Runner {
                 })
                 // Persist first: an unpersisted response leaves the call looking unanswered.
                 .flatMap(userEvent -> this.sessionService.appendEvent(session, userEvent))
-                .flatMapPublisher(
-                    userEvent -> runResumedAgent(initialContext, userEvent.content().orElse(null)));
+                // Runs in the turn's context, which an async append's thread does not carry.
+                .flatMapPublisher(userEvent ->
+                    runResumedAgent(initialContext, userEvent.content().orElse(null))
+                        .compose(Tracing.<Event>withContext(capturedContext)));
       } else if (delta != null && !delta.isEmpty()) {
         // No message to carry the delta, so persist a content-less event, as Python does.
         Event stateDeltaEvent =
@@ -1304,7 +1353,9 @@ public class Runner {
             this.sessionService
                 .appendEvent(session, stateDeltaEvent)
                 .ignoreElement()
-                .andThen(runResumedAgent(initialContext, /* userContent= */ null));
+                .andThen(
+                    runResumedAgent(initialContext, /* userContent= */ null)
+                        .compose(Tracing.<Event>withContext(capturedContext)));
       } else {
         events = runResumedAgent(initialContext, /* userContent= */ null);
       }
@@ -2045,7 +2096,8 @@ public class Runner {
                     .concatMapSingle(event ->
                         processEvent(
                             context, context.session(), /* onEachPersisted= */ null, event))))
-        .concatWith(afterRun)
+        // The agent's span is still current when it ends, so afterRun restores invocation's.
+        .concatWith(afterRun.compose(Tracing.withContext(capturedContext)))
         .doOnCancel(() -> cancelled.set(true))
         // Live runs usually end when the caller cancels the stream. As in ADK Python,
         // afterRun still runs on cancellation, after the agent has stopped.

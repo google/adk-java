@@ -113,12 +113,17 @@ public final class Workflow extends BaseNode {
 
   /** Returns whether a workflow is among the nodes that {@code context}'s run is nested in. */
   private static boolean nestedInWorkflow(Context context) {
-    Optional<Context> parent = context.requireNodeState().parent();
-    while (parent.isPresent()) {
-      if (parent.get().requireNodeState().node() instanceof Workflow) {
+    return context.requireNodeState().parent().map(Workflow::enclosedByWorkflow).orElse(false);
+  }
+
+  /** Returns whether {@code parent}'s node, or any node it is nested in, is a workflow. */
+  static boolean enclosedByWorkflow(Context parent) {
+    for (Optional<Context> ancestor = Optional.of(parent);
+        ancestor.isPresent();
+        ancestor = ancestor.get().requireNodeState().parent()) {
+      if (ancestor.get().requireNodeState().node() instanceof Workflow) {
         return true;
       }
-      parent = parent.get().requireNodeState().parent();
     }
     return false;
   }

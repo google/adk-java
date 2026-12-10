@@ -98,6 +98,8 @@ public final class NodeExecutionState {
   private @Nullable String failureNodePath;
   private @Nullable ImmutableMap<String, ResumeScan.RecoveredNode> recoveredChildren;
   private final AtomicReference<FunctionNode.@Nullable BodyRun> bodyRun = new AtomicReference<>();
+  // The trace context this run's children start in: its span's, once the span opens.
+  private volatile NodeTracing.TraceContext traceContext = NodeTracing.TraceContext.current();
 
   private NodeExecutionState(Builder builder) {
     checkState(builder.node != null, "A node state needs a node.");
@@ -457,6 +459,16 @@ public final class NodeExecutionState {
    */
   private boolean checksItsOutput() {
     return node instanceof Workflow && node.outputSchema().isPresent();
+  }
+
+  /** Returns the trace context the children of this run start in. */
+  NodeTracing.TraceContext traceContext() {
+    return traceContext;
+  }
+
+  /** Sets the trace context the children of this run start in. */
+  void traceContext(NodeTracing.TraceContext traceContext) {
+    this.traceContext = checkNotNull(traceContext);
   }
 
   /** Returns the next run ID for a child node named {@code name}, counting from {@code "1"}. */
