@@ -955,11 +955,10 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
       String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
       String llmSpanId = (String) onlyRow(live.rows, "LLM_REQUEST").get("span_id");
 
-      // Unhandled server messages like goAway emit a synthetic error that must not pop the span.
       transport.push(goAway());
       await(
-          "goAway synthetic error event",
-          () -> testSubscriber.values().stream().anyMatch(e -> e.errorCode().isPresent()));
+          "goAway warning",
+          () -> testSubscriber.values().stream().anyMatch(e -> e.goAway().isPresent()));
       assertEquals(llmSpanId, live.currentRootSpanId(invocationId).orElse(null));
 
       transport.push(spoken("Still responding"));
