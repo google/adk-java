@@ -315,6 +315,13 @@ public abstract class BaseLlmFlow implements BaseFlow {
                                     llm.generateContent(
                                         finalLlmRequest,
                                         context.runConfig().streamingMode() == StreamingMode.SSE))
+                                .compose(
+                                    Tracing.traceGenerateContent(
+                                        callLlmContext,
+                                        llm,
+                                        finalLlmRequest,
+                                        context,
+                                        eventForCallbackUsage.id()))
                                 .onErrorResumeNext(exception ->
                                     handleOnModelErrorCallback(
                                             context,
