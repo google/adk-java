@@ -25,29 +25,32 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A custom SpanExporter that stores relevant span data. It handles two types of trace data storage:
- * 1. Event-ID based: Stores attributes of specific spans (call_llm, send_data, tool_response,
- * execute_tool) keyed by `gcp.vertex.agent.event_id`. This is used for debugging individual events.
- * 2. Session-ID based: Stores all exported spans and maintains a mapping from `session_id`
- * (extracted from `call_llm` spans) to a list of `trace_id`s. This is used for retrieving all spans
- * related to a session.
+ * Stores exported spans for the Development UI's trace views. It keeps the attributes of event
+ * spans ({@code call_llm}, {@code send_data}, tool spans) by their event ID, and each session's
+ * distinct trace IDs, taken from any span that carries the session ID.
  */
 public class ApiServerSpanExporter implements SpanExporter {
   private static final Logger exporterLog = LoggerFactory.getLogger(ApiServerSpanExporter.class);
+  private static final AttributeKey<String> SESSION_ID =
+      AttributeKey.stringKey("gcp.vertex.agent.session_id");
+  private static final AttributeKey<String> CONVERSATION_ID =
+      AttributeKey.stringKey("gen_ai.conversation.id");
 
   private final ApiServerSpanExporterConfig config;
 
   private final Map<String, Integer> eventIdRefCount = new HashMap<>();
   private final Map<String, Map<String, Object>> eventIdTraceStorage = new HashMap<>();
 
-  // Session ID -> Trace IDs -> Trace Object
-  private final Map<String, List<String>> sessionToTraceIdsMap = new HashMap<>();
+  // Session ID -> the trace IDs of its spans, each counted once per span that links it.
+  private final Map<String, Map<String, Integer>> sessionToTraceIdsMap = new HashMap<>();
 
   private final Deque<SpanData> allExportedSpans = new ArrayDeque<>();
 
@@ -67,7 +70,10 @@ public class ApiServerSpanExporter implements SpanExporter {
 
   public Map<String, List<String>> getSessionToTraceIdsMap() {
     synchronized (allExportedSpans) {
-      return new HashMap<>(this.sessionToTraceIdsMap);
+      Map<String, List<String>> copy = new HashMap<>();
+      sessionToTraceIdsMap.forEach(
+          (sessionId, traceIds) -> copy.put(sessionId, new ArrayList<>(traceIds.keySet())));
+      return copy;
     }
   }
 
@@ -124,24 +130,28 @@ public class ApiServerSpanExporter implements SpanExporter {
           spanName);
     }
 
-    if ("call_llm".equals(spanName)) {
-      String sessionId =
-          span.getAttributes().get(AttributeKey.stringKey("gcp.vertex.agent.session_id"));
-      if (sessionId != null && !sessionId.isEmpty()) {
-        String traceId = span.getSpanContext().getTraceId();
-        sessionToTraceIdsMap.computeIfAbsent(sessionId, k -> new ArrayList<>()).add(traceId);
-        exporterLog.trace(
-            "Associated trace_id {} with session_id {} for session tracing", traceId, sessionId);
-      } else {
-        exporterLog.trace(
-            "Span {} for session trace did not have 'gcp.vertex.agent.session_id' attribute.",
-            spanName);
-      }
+    String sessionId = sessionIdOf(span);
+    if (sessionId != null) {
+      String traceId = span.getSpanContext().getTraceId();
+      sessionToTraceIdsMap
+          .computeIfAbsent(sessionId, k -> new LinkedHashMap<>())
+          .merge(traceId, 1, Integer::sum);
+      exporterLog.trace(
+          "Associated trace_id {} with session_id {} for session tracing", traceId, sessionId);
     }
   }
 
+  /** Returns the session ID on {@code span}: its ADK session ID, else its conversation ID. */
+  private static @Nullable String sessionIdOf(SpanData span) {
+    String sessionId = span.getAttributes().get(SESSION_ID);
+    if (sessionId != null && !sessionId.isEmpty()) {
+      return sessionId;
+    }
+    String conversationId = span.getAttributes().get(CONVERSATION_ID);
+    return conversationId != null && !conversationId.isEmpty() ? conversationId : null;
+  }
+
   private void handleEviction(SpanData span) {
-    String spanName = span.getName();
     String eventId = span.getAttributes().get(AttributeKey.stringKey("gcp.vertex.agent.event_id"));
     if (eventId != null && !eventId.isEmpty()) {
       Integer count = eventIdRefCount.get(eventId);
@@ -155,16 +165,14 @@ public class ApiServerSpanExporter implements SpanExporter {
       }
     }
 
-    if ("call_llm".equals(spanName)) {
-      String sessionId =
-          span.getAttributes().get(AttributeKey.stringKey("gcp.vertex.agent.session_id"));
-      if (sessionId != null && !sessionId.isEmpty()) {
-        List<String> traceIds = sessionToTraceIdsMap.get(sessionId);
-        if (traceIds != null) {
-          traceIds.remove(span.getSpanContext().getTraceId());
-          if (traceIds.isEmpty()) {
-            sessionToTraceIdsMap.remove(sessionId);
-          }
+    String sessionId = sessionIdOf(span);
+    if (sessionId != null) {
+      Map<String, Integer> traceIds = sessionToTraceIdsMap.get(sessionId);
+      if (traceIds != null) {
+        traceIds.computeIfPresent(
+            span.getSpanContext().getTraceId(), (traceId, count) -> count > 1 ? count - 1 : null);
+        if (traceIds.isEmpty()) {
+          sessionToTraceIdsMap.remove(sessionId);
         }
       }
     }

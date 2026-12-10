@@ -45,6 +45,11 @@ class ApiServerSpanExporterTest {
   }
 
   private SpanData mockSpan(String name, String eventId, String sessionId) {
+    return mockSpan(name, eventId, sessionId, /* conversationId= */ null, /* traceId= */ null);
+  }
+
+  private SpanData mockSpan(
+      String name, String eventId, String sessionId, String conversationId, String traceId) {
     SpanData span = mock(SpanData.class);
     Attributes attrs = mock(Attributes.class);
     SpanContext spanContext = mock(SpanContext.class);
@@ -53,21 +58,23 @@ class ApiServerSpanExporterTest {
     when(span.getName()).thenReturn(name);
     when(span.getAttributes()).thenReturn(attrs);
     when(span.getSpanContext()).thenReturn(spanContext);
-    when(spanContext.getTraceId()).thenReturn("trace-" + id);
+    when(spanContext.getTraceId()).thenReturn(traceId != null ? traceId : "trace-" + id);
     when(spanContext.getSpanId()).thenReturn("span-" + id);
 
     when(attrs.get(any()))
-        .thenAnswer(
-            invocation -> {
-              AttributeKey<?> key = invocation.getArgument(0);
-              if ("gcp.vertex.agent.event_id".equals(key.getKey())) {
-                return eventId;
-              }
-              if ("gcp.vertex.agent.session_id".equals(key.getKey())) {
-                return sessionId;
-              }
-              return null;
-            });
+        .thenAnswer(invocation -> {
+          AttributeKey<?> key = invocation.getArgument(0);
+          if ("gcp.vertex.agent.event_id".equals(key.getKey())) {
+            return eventId;
+          }
+          if ("gcp.vertex.agent.session_id".equals(key.getKey())) {
+            return sessionId;
+          }
+          if ("gen_ai.conversation.id".equals(key.getKey())) {
+            return conversationId;
+          }
+          return null;
+        });
 
     return span;
   }
@@ -107,6 +114,59 @@ class ApiServerSpanExporterTest {
     assertNotNull(mergedAttrs);
     assertEquals(mergedSpan.getSpanContext().getSpanId(), mergedAttrs.get("span_id"));
     assertNull(exporter.getEventTraceAttributes("agent-event"));
+  }
+
+  @Test
+  void export_spanWithOnlyAConversationId_linksItsTraceToTheSession() {
+    ApiServerSpanExporter exporter = new ApiServerSpanExporter();
+
+    exporter.export(
+        Collections.singletonList(
+            mockSpan("invoke_node greet", null, null, "test-session", "node-trace")));
+
+    assertEquals(List.of("node-trace"), exporter.getSessionToTraceIdsMap().get("test-session"));
+  }
+
+  @Test
+  void export_spanWithBothIds_linksItsTraceThroughTheSessionId() {
+    ApiServerSpanExporter exporter = new ApiServerSpanExporter();
+
+    exporter.export(
+        Collections.singletonList(
+            mockSpan("call_llm", null, "session-a", "conversation-b", "both-ids-trace")));
+
+    assertEquals(List.of("both-ids-trace"), exporter.getSessionToTraceIdsMap().get("session-a"));
+    assertNull(exporter.getSessionToTraceIdsMap().get("conversation-b"));
+  }
+
+  @Test
+  void export_manySpansOfOneTrace_listTheTraceOnce() {
+    ApiServerSpanExporter exporter = new ApiServerSpanExporter();
+
+    exporter.export(
+        List.of(
+            mockSpan("invoke_node a", null, null, "test-session", "shared-trace"),
+            mockSpan("call_llm", "event", "test-session", null, "shared-trace"),
+            mockSpan("invoke_workflow wf", null, null, "test-session", "shared-trace")));
+
+    assertEquals(List.of("shared-trace"), exporter.getSessionToTraceIdsMap().get("test-session"));
+  }
+
+  @Test
+  void eviction_keepsASessionTraceUntilItsLastSpanIsEvicted() {
+    ApiServerSpanExporter exporter =
+        new ApiServerSpanExporter(
+            ApiServerSpanExporterConfig.builder().maxSpansToKeep(Optional.of(2)).build());
+    exporter.export(
+        List.of(
+            mockSpan("invoke_node a", null, null, "test-session", "shared-trace"),
+            mockSpan("invoke_node b", null, null, "test-session", "shared-trace")));
+
+    exporter.export(Collections.singletonList(mockSpan()));
+    assertEquals(List.of("shared-trace"), exporter.getSessionToTraceIdsMap().get("test-session"));
+
+    exporter.export(Collections.singletonList(mockSpan()));
+    assertNull(exporter.getSessionToTraceIdsMap().get("test-session"));
   }
 
   @Test
