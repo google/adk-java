@@ -284,13 +284,14 @@ public class AgentTool extends BaseTool {
     } else {
       runnerBuilder.agent(this.agent).plugins(plugins);
     }
-    // The nested run inherits the caller's scheduler, clock, and id provider.
+    // The nested run inherits the caller's scheduler, clock, id provider, and file URI policy.
     Runner runner =
         runnerBuilder
             .memoryService(new InMemoryMemoryService())
             .scheduler(parentContext.scheduler())
             .instantSource(parentContext.instantSource())
             .uuidProvider(parentContext.uuidProvider())
+            .fileUriPolicy(parentContext.fileUriPolicy())
             .build();
     // Follow the caller's RunConfig but run unary, so the result is not read from partial chunks.
     RunConfig callerRunConfig = parentContext.runConfig();

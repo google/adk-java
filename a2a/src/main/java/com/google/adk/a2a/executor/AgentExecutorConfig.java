@@ -59,7 +59,8 @@ public abstract class AgentExecutorConfig {
 
   /**
    * Which file URIs from callers may reach the model; unset means {@link
-   * FileUriPolicy#defaultPolicy()}. Exclusive with {@link #a2aPartConverter()}.
+   * FileUriPolicy#defaultPolicy()}. When set, the executor's runner uses it too, in place of the
+   * app's. Exclusive with {@link #a2aPartConverter()}.
    */
   public abstract @Nullable FileUriPolicy fileUriPolicy();
 
@@ -69,7 +70,8 @@ public abstract class AgentExecutorConfig {
    * through {@link FileUriPolicy#forSession}. Exclusive with {@link #fileUriPolicy()}; a custom
    * converter that wants a file URI policy delegates to {@link
    * PartConverter#defaultConverter(FileUriPolicy)}, which knows no session and so admits no {@link
-   * FileUriPolicy.Builder#allowOwnArtifacts(String) own artifacts}.
+   * FileUriPolicy.Builder#allowOwnArtifacts(String) own artifacts}. The file URIs it produces reach
+   * the model only if the app's policy admits them too.
    */
   public abstract @Nullable A2APartConverter a2aPartConverter();
 

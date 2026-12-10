@@ -40,6 +40,7 @@ import com.google.adk.classifiers.Answer.ChoiceAnswer;
 import com.google.adk.classifiers.Answer.RefusalAnswer;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.flows.llmflows.FileUris;
 import com.google.adk.sessions.StateSchemaException;
 import com.google.adk.workflow.BaseNode;
 import com.google.adk.workflow.Edge;
@@ -159,27 +160,26 @@ public final class ClassifierNode extends BaseNode {
    */
   @Override
   public Flowable<?> runNode(Context context, @Nullable Object nodeInput) {
-    return Single.defer(
-            () ->
-                classifier.classify(
-                    new ClassifierRequest(
-                        toClassifierInput(nodeInput), ImmutableMap.of(QUESTION_ID, question))))
-        .map(
-            response -> {
-              Answer answer = response.answers().get(QUESTION_ID);
-              if (answer == null) {
-                throw new WorkflowDataException(
-                    String.format("Classifier for node '%s' returned no answer.", name()));
-              }
-              Route route = routeFor(answer);
-              if (answerKey != null) {
-                var unused =
-                    context
-                        .state()
-                        .put(answerKey, JsonBaseModel.getMapper().convertValue(answer, MAP_TYPE));
-              }
-              return routedEvent(context.invocationContext(), nodeInput, route);
-            })
+    return Single.defer(() ->
+            classifier.classify(
+                new ClassifierRequest(
+                    withoutDisallowedFiles(context, toClassifierInput(nodeInput)),
+                    ImmutableMap.of(QUESTION_ID, question))))
+        .map(response -> {
+          Answer answer = response.answers().get(QUESTION_ID);
+          if (answer == null) {
+            throw new WorkflowDataException(
+                String.format("Classifier for node '%s' returned no answer.", name()));
+          }
+          Route route = routeFor(answer);
+          if (answerKey != null) {
+            var unused =
+                context
+                    .state()
+                    .put(answerKey, JsonBaseModel.getMapper().convertValue(answer, MAP_TYPE));
+          }
+          return routedEvent(context.invocationContext(), nodeInput, route);
+        })
         .toFlowable();
   }
 
@@ -245,6 +245,23 @@ public final class ClassifierNode extends BaseNode {
       throw new WorkflowConfigurationException(
           String.format("ClassifierNode '%s' needs a threshold in [0, 1].", name()));
     }
+  }
+
+  /**
+   * Applies the invocation's file URI policy to {@code input}, since a model classifier fetches a
+   * file URI with the agent's credentials.
+   */
+  private ClassifierInput withoutDisallowedFiles(Context context, ClassifierInput input) {
+    if (!(input instanceof ClassifierInput.Content content)) {
+      return input;
+    }
+    Optional<Content> kept = FileUris.filter(context.invocationContext(), content.content());
+    if (kept.isEmpty()) {
+      throw new NodeInputValidationException(
+          String.format(
+              "ClassifierNode '%s' has nothing to classify once files are removed.", name()));
+    }
+    return kept.get().equals(content.content()) ? input : new ClassifierInput.Content(kept.get());
   }
 
   private ClassifierInput toClassifierInput(@Nullable Object nodeInput) {

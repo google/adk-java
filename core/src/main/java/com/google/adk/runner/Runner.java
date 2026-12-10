@@ -42,9 +42,11 @@ import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.flows.llmflows.FileUris;
 import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.flows.llmflows.PersistBarrier;
 import com.google.adk.memory.BaseMemoryService;
+import com.google.adk.models.FileUriPolicy;
 import com.google.adk.models.Model;
 import com.google.adk.platform.UuidProvider;
 import com.google.adk.plugins.Plugin;
@@ -123,6 +125,7 @@ public class Runner {
   @Nullable private final EventsCompactionConfig eventsCompactionConfig;
   @Nullable private final ContextCacheConfig contextCacheConfig;
   private final @Nullable ResumabilityConfig resumabilityConfig;
+  private final FileUriPolicy fileUriPolicy;
   @Nullable private final Scheduler scheduler;
   private final InstantSource instantSource;
   private final UuidProvider uuidProvider;
@@ -143,6 +146,7 @@ public class Runner {
     @Nullable private Scheduler scheduler = null;
     private InstantSource instantSource = InstantSource.system();
     private UuidProvider uuidProvider = UuidProvider.SYSTEM;
+    private @Nullable FileUriPolicy fileUriPolicy;
 
     @CanIgnoreReturnValue
     public Builder app(App app) {
@@ -254,6 +258,19 @@ public class Runner {
       return this;
     }
 
+    /**
+     * Sets the policy deciding which file URIs reach the model, in place of {@link
+     * App#fileUriPolicy()}; see {@link App.Builder#fileUriPolicy}. {@code null} (the default) keeps
+     * the app's policy, or {@link FileUriPolicy#defaultPolicy()}. Own artifacts stay admitted as
+     * {@link App.Builder#fileUriPolicy} says. Live connections are not checked yet.
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public Builder fileUriPolicy(@Nullable FileUriPolicy fileUriPolicy) {
+      this.fileUriPolicy = fileUriPolicy;
+      return this;
+    }
+
     // OVERWRITE is the documented default of new InMemorySessionService() until callers migrate.
     @SuppressWarnings("deprecation")
     public Runner build() {
@@ -264,6 +281,7 @@ public class Runner {
       EventsCompactionConfig buildEventsCompactionConfig;
       ContextCacheConfig buildContextCacheConfig;
       ResumabilityConfig buildResumabilityConfig;
+      FileUriPolicy buildFileUriPolicy;
 
       if (this.app != null) {
         if (this.agent != null) {
@@ -279,6 +297,8 @@ public class Runner {
         buildEventsCompactionConfig = this.app.eventsCompactionConfig();
         buildContextCacheConfig = this.app.contextCacheConfig();
         buildResumabilityConfig = this.app.resumabilityConfig();
+        buildFileUriPolicy =
+            this.fileUriPolicy != null ? this.fileUriPolicy : this.app.fileUriPolicy();
       } else {
         buildAgent = this.agent;
         buildNode = null;
@@ -287,6 +307,7 @@ public class Runner {
         buildEventsCompactionConfig = null;
         buildContextCacheConfig = null;
         buildResumabilityConfig = null;
+        buildFileUriPolicy = this.fileUriPolicy;
       }
 
       if (buildAgent == null) {
@@ -320,6 +341,7 @@ public class Runner {
           buildEventsCompactionConfig,
           buildContextCacheConfig,
           buildResumabilityConfig,
+          buildFileUriPolicy,
           scheduler,
           instantSource,
           uuidProvider);
@@ -415,6 +437,7 @@ public class Runner {
         eventsCompactionConfig,
         contextCacheConfig,
         resumabilityConfig,
+        /* fileUriPolicy= */ null,
         /* scheduler= */ null,
         InstantSource.system(),
         UuidProvider.SYSTEM);
@@ -431,6 +454,7 @@ public class Runner {
       @Nullable EventsCompactionConfig eventsCompactionConfig,
       @Nullable ContextCacheConfig contextCacheConfig,
       @Nullable ResumabilityConfig resumabilityConfig,
+      @Nullable FileUriPolicy fileUriPolicy,
       @Nullable Scheduler scheduler,
       InstantSource instantSource,
       UuidProvider uuidProvider) {
@@ -458,6 +482,9 @@ public class Runner {
             routingRoot(), eventsCompactionConfig, instantSource, uuidProvider);
     this.contextCacheConfig = contextCacheConfig;
     this.resumabilityConfig = resumabilityConfig;
+    this.fileUriPolicy =
+        withOwnArtifacts(
+            fileUriPolicy != null ? fileUriPolicy : FileUriPolicy.defaultPolicy(), artifactService);
     this.scheduler = scheduler;
     this.instantSource = instantSource;
     this.uuidProvider = uuidProvider;
@@ -495,6 +522,15 @@ public class Runner {
 
   public BaseArtifactService artifactService() {
     return this.artifactService;
+  }
+
+  /**
+   * Returns the policy this runner checks file URIs against, including the session's own GCS
+   * artifacts when its artifact service reports a bucket; see {@link Builder#fileUriPolicy}.
+   */
+  @Experimental
+  public FileUriPolicy fileUriPolicy() {
+    return this.fileUriPolicy;
   }
 
   public BaseSessionService sessionService() {
@@ -557,7 +593,7 @@ public class Runner {
    * <p>{@code newMessage} is never modified; when inline blobs are saved as artifacts, the returned
    * event carries a copy in which the blob data is replaced by placeholders.
    *
-   * @throws IllegalArgumentException if message has no parts.
+   * @throws IllegalArgumentException if message has no parts
    */
   private Single<Event> createUserMessageEvent(
       Session session,
@@ -569,7 +605,6 @@ public class Runner {
     checkArgument(newMessage.parts().isPresent(), "No parts in the new_message.");
     // As in Python, the call that the first answer matches gives the branch and scope.
     Event answeredCall = callAnsweredFirst(session, newMessage).orElse(null);
-
     Content messageToAppend = newMessage;
     Completable saveArtifactsFlow = Completable.complete();
     if (this.artifactService != null && saveInputBlobsAsArtifacts) {
@@ -577,7 +612,7 @@ public class Runner {
       // the artifact data with a file name placeholder. The rewrite happens on a copy of the parts
       // list: the caller's list may be immutable, and the caller does not expect the message it
       // passed to runAsync to be modified.
-      List<Part> parts = new ArrayList<>(newMessage.parts().get());
+      List<Part> parts = new ArrayList<>(messageToAppend.parts().get());
       for (int i = 0; i < parts.size(); i++) {
         Part part = parts.get(i);
         if (part.inlineData().isEmpty()) {
@@ -594,7 +629,7 @@ public class Runner {
             i,
             Part.fromText("Uploaded file: " + fileName + ". It has been saved to the artifacts"));
       }
-      messageToAppend = newMessage.toBuilder().parts(ImmutableList.copyOf(parts)).build();
+      messageToAppend = messageToAppend.toBuilder().parts(ImmutableList.copyOf(parts)).build();
     }
     Event.Builder eventBuilder =
         Event.builder()
@@ -825,50 +860,49 @@ public class Runner {
       RunConfig runConfig,
       @Nullable Map<String, Object> stateDelta,
       @Nullable Event pausedTask) {
-    return Flowable.defer(
-            () -> {
-              Context capturedContext = Context.current();
-              BaseAgent rootAgent = routingRoot();
-              String invocationId =
-                  pausedTask != null
-                      ? pausedTask.invocationId()
-                      : InvocationContext.newInvocationContextId(this.uuidProvider);
+    return Flowable.defer(() -> {
+          Context capturedContext = Context.current();
+          BaseAgent rootAgent = routingRoot();
+          String invocationId =
+              pausedTask != null
+                  ? pausedTask.invocationId()
+                  : InvocationContext.newInvocationContextId(this.uuidProvider);
 
-              // Eagerly merge stateDelta into session state so onUserMessageCallback() can see it.
-              // Safe: this in-memory update is ahead of time; canonical persistence still happens
-              // when userEvent is appended in runAgentForUserEvent().
-              if (stateDelta != null && !stateDelta.isEmpty()) {
-                stateDelta.forEach((key, value) -> session.state().put(key, value));
-              }
+          InvocationContext policyContext =
+              newInvocationContextBuilder(session).invocationId(invocationId).build();
+          Content callerMessage = checkCallerMessage(policyContext, newMessage);
 
-              // Create initial context
-              InvocationContext initialContext =
-                  newInvocationContextBuilder(session)
-                      .invocationId(invocationId)
-                      .runConfig(runConfig)
-                      .userContent(newMessage)
-                      .build();
+          // Eagerly merge stateDelta into session state so onUserMessageCallback() can see it.
+          // Safe: this in-memory update is ahead of time; canonical persistence still happens
+          // when userEvent is appended in runAgentForUserEvent().
+          if (stateDelta != null && !stateDelta.isEmpty()) {
+            stateDelta.forEach((key, value) -> session.state().put(key, value));
+          }
 
-              return this.pluginManager
-                  .onUserMessageCallback(initialContext, newMessage)
-                  .compose(Tracing.<Content>withContext(capturedContext))
-                  .defaultIfEmpty(newMessage)
-                  .flatMapPublisher(content -> {
-                    InvocationContext context =
-                        resolveNodeRootContext(session, initialContext, content);
-                    return createUserMessageEvent(
-                            session,
-                            content,
-                            context,
-                            runConfig.saveInputBlobsAsArtifacts(),
-                            stateDelta,
-                            pausedTask == null ? null : pausedTask.isolationScope().orElse(null))
-                        .flatMapPublisher(userEvent ->
-                            runAgentForUserEvent(context, session, userEvent, rootAgent)
-                                .compose(Tracing.<Event>withContext(capturedContext)));
-                  })
-                  .doOnError(throwable -> runOnRunError(initialContext, throwable));
-            })
+          // Create initial context
+          InvocationContext initialContext =
+              policyContext.toBuilder().runConfig(runConfig).userContent(callerMessage).build();
+
+          return this.pluginManager
+              .onUserMessageCallback(initialContext, callerMessage)
+              .compose(Tracing.<Content>withContext(capturedContext))
+              .defaultIfEmpty(callerMessage)
+              .flatMapPublisher(content -> {
+                InvocationContext context =
+                    resolveNodeRootContext(session, initialContext, content);
+                return createUserMessageEvent(
+                        session,
+                        content,
+                        context,
+                        runConfig.saveInputBlobsAsArtifacts(),
+                        stateDelta,
+                        pausedTask == null ? null : pausedTask.isolationScope().orElse(null))
+                    .flatMapPublisher(userEvent ->
+                        runAgentForUserEvent(context, session, userEvent, rootAgent)
+                            .compose(Tracing.<Event>withContext(capturedContext)));
+              })
+              .doOnError(throwable -> runOnRunError(initialContext, throwable));
+        })
         .doOnError(throwable -> {
           Span span = Span.current();
           span.setStatus(StatusCode.ERROR, "Error in runAsync Flowable execution");
@@ -1154,7 +1188,12 @@ public class Runner {
           newMessage != null
               && !carriesFunctionResponse(newMessage)
               && findOriginalUserMessage(session, resolvedInvocationId).isPresent();
-      Content message = supersededByOriginalMessage ? null : newMessage;
+      InvocationContext policyContext =
+          newInvocationContextBuilder(session).invocationId(resolvedInvocationId).build();
+      Content message =
+          supersededByOriginalMessage || newMessage == null
+              ? null
+              : checkCallerMessage(policyContext, newMessage);
       Map<String, Object> delta =
           supersededByOriginalMessage && !runsOnNodePath() ? null : stateDelta;
 
@@ -1165,10 +1204,9 @@ public class Runner {
 
       // For the pre-run plugin callbacks; the agent is resolved later, in runResumedAgent.
       InvocationContext initialContext =
-          newInvocationContextBuilder(session)
-              .invocationId(resolvedInvocationId)
+          policyContext.toBuilder()
               .runConfig(runConfig)
-              .userContent(userContentFor(session, resolvedInvocationId, newMessage))
+              .userContent(userContentFor(session, resolvedInvocationId, message))
               .build();
 
       Flowable<Event> events;
@@ -1179,8 +1217,8 @@ public class Runner {
                 .compose(Tracing.<Content>withContext(capturedContext))
                 .defaultIfEmpty(message)
                 .flatMap(content -> {
-                  // A plugin's message must not mix answers and text either.
-                  if (runsOnNodePath()) {
+                  // A plugin's replacement must not mix answers and text; the caller's was checked.
+                  if (runsOnNodePath() && !content.equals(message)) {
                     checkNoTextWithFunctionResponses(content);
                   }
                   // A plugin's answers must still resume the invocation this run resumes.
@@ -1632,6 +1670,18 @@ public class Runner {
   }
 
   /**
+   * Returns the caller's {@code message} as the file URI policy admits it. Checked before the
+   * user-message plugins and storage, as A2A input is, so what a plugin adds is app content and a
+   * refused URI never enters the session.
+   */
+  private static Content checkCallerMessage(InvocationContext context, Content message) {
+    return FileUris.filterCallerContent(context, message)
+        .orElseThrow(() ->
+            new IllegalArgumentException(
+                "The new message has no parts left once disallowed file URIs are dropped."));
+  }
+
+  /**
    * Returns the user content for a run of {@code invocationId}: {@code message}, or the message
    * that started the invocation when there is none. As in Python, a root on the node path also gets
    * that message when {@code message} answers calls.
@@ -1727,6 +1777,7 @@ public class Runner {
         .session(session)
         .eventsCompactionConfig(this.eventsCompactionConfig)
         .contextCacheConfig(this.contextCacheConfig)
+        .fileUriPolicy(this.fileUriPolicy)
         .resumabilityConfig(this.resumabilityConfig)
         .scheduler(this.scheduler)
         .instantSource(this.instantSource)
@@ -2128,6 +2179,26 @@ public class Runner {
         summarizer,
         config.tokenThreshold(),
         config.eventRetentionSize());
+  }
+
+  /**
+   * Returns {@code policy} also admitting each session's own artifacts when {@code artifactService}
+   * stores them in a GCS bucket, where the model reads them back.
+   */
+  private static FileUriPolicy withOwnArtifacts(
+      FileUriPolicy policy, @Nullable BaseArtifactService artifactService) {
+    Optional<String> bucket =
+        artifactService == null ? Optional.empty() : artifactService.gcsBucketName();
+    if (bucket.isEmpty()) {
+      return policy;
+    }
+    try {
+      return policy.withOwnArtifacts(bucket.get());
+    } catch (IllegalArgumentException e) {
+      // Not a bucket name the policy can match, so no artifact is admitted through it.
+      logger.warn("The artifact service's GCS bucket name is not valid; admitting no artifacts.");
+      return policy;
+    }
   }
 
   // TODO: run statelessly

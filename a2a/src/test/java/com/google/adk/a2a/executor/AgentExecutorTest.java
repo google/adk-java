@@ -32,7 +32,9 @@ import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.apps.App;
+import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.artifacts.InMemoryArtifactService;
+import com.google.adk.artifacts.ListArtifactsResponse;
 import com.google.adk.events.Event;
 import com.google.adk.models.FileUriPolicy;
 import com.google.adk.sessions.BaseSessionService;
@@ -57,6 +59,7 @@ import io.a2a.spec.TaskState;
 import io.a2a.spec.TaskStatus;
 import io.a2a.spec.TaskStatusUpdateEvent;
 import io.a2a.spec.TextPart;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
@@ -65,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import org.jspecify.annotations.Nullable;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -563,6 +567,37 @@ public final class AgentExecutorTest {
 
     assertThat(allowed.fileData().get().fileUri()).hasValue("gs://shared/inbox/report.pdf");
     assertThat(other.fileData()).isEmpty();
+  }
+
+  @Test
+  public void execute_withFileUriPolicy_givesItToTheRunner() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    FileUriPolicy policy = FileUriPolicy.allowPrefixes("gs://shared/inbox/");
+    AgentExecutor executor =
+        executorWith(AgentExecutorConfig.builder().fileUriPolicy(policy).build());
+
+    executor.execute(requestWithFileUri("gs://shared/inbox/report.pdf", "task-runner"), eventQueue);
+
+    assertThat(testAgent.lastInvocationContext.fileUriPolicy()).isSameInstanceAs(policy);
+  }
+
+  @Test
+  public void execute_withFileUriPolicyAndGcsArtifacts_keepsOwnArtifactsAdmitted() {
+    testAgent.setEventsToEmit(Flowable.empty());
+    AgentExecutor executor =
+        new AgentExecutor.Builder()
+            .app(App.builder().name(APP_NAME).rootAgent(testAgent).build())
+            .sessionService(new InMemorySessionService())
+            .artifactService(new GcsBucketArtifactService("artifacts"))
+            .agentExecutorConfig(
+                AgentExecutorConfig.builder()
+                    .fileUriPolicy(FileUriPolicy.allowPrefixes("gs://shared/inbox/"))
+                    .build())
+            .build();
+
+    executor.execute(requestWithFileUri("gs://shared/inbox/report.pdf", "task-gcs"), eventQueue);
+
+    assertThat(testAgent.lastInvocationContext.fileUriPolicy().allowsOwnArtifacts()).isTrue();
   }
 
   @Test
@@ -1123,6 +1158,55 @@ public final class AgentExecutorTest {
     @Override
     protected Flowable<Event> runLiveImpl(InvocationContext invocationContext) {
       return eventsToEmit;
+    }
+  }
+
+  /** An in-memory artifact service that reports {@code bucket} as its GCS bucket. */
+  private static final class GcsBucketArtifactService implements BaseArtifactService {
+    private final InMemoryArtifactService delegate = new InMemoryArtifactService();
+    private final String bucket;
+
+    GcsBucketArtifactService(String bucket) {
+      this.bucket = bucket;
+    }
+
+    @Override
+    public Optional<String> gcsBucketName() {
+      return Optional.of(bucket);
+    }
+
+    @Override
+    public Single<Integer> saveArtifact(
+        String appName, String userId, String sessionId, String filename, Part artifact) {
+      return delegate.saveArtifact(appName, userId, sessionId, filename, artifact);
+    }
+
+    @Override
+    public Maybe<Part> loadArtifact(
+        String appName,
+        String userId,
+        String sessionId,
+        String filename,
+        @Nullable Integer version) {
+      return delegate.loadArtifact(appName, userId, sessionId, filename, version);
+    }
+
+    @Override
+    public Single<ListArtifactsResponse> listArtifactKeys(
+        String appName, String userId, String sessionId) {
+      return delegate.listArtifactKeys(appName, userId, sessionId);
+    }
+
+    @Override
+    public Completable deleteArtifact(
+        String appName, String userId, String sessionId, String filename) {
+      return delegate.deleteArtifact(appName, userId, sessionId, filename);
+    }
+
+    @Override
+    public Single<ImmutableList<Integer>> listVersions(
+        String appName, String userId, String sessionId, String filename) {
+      return delegate.listVersions(appName, userId, sessionId, filename);
     }
   }
 }

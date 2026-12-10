@@ -110,6 +110,10 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
     if (app != null) {
       this.runnerBuilder.app(app);
     }
+    // The policy that admits a caller's file URIs must also let them through to the model.
+    if (agentExecutorConfig.fileUriPolicy() != null) {
+      this.runnerBuilder.fileUriPolicy(agentExecutorConfig.fileUriPolicy());
+    }
     // Build once to validate the runner and read the resolved appName (which may come from App).
     this.appName = runnerBuilder.build().appName();
   }

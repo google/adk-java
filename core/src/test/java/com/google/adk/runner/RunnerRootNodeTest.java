@@ -632,6 +632,48 @@ public final class RunnerRootNodeTest {
   }
 
   @Test
+  public void runAsync_answerWithADisallowedFileToANodeRoot_resumesWithThePlaceholder() {
+    Node ask =
+        new TestNode("ask", (context, input) -> Flowable.just(longRunningCallEvent("call_1")));
+    Runner runner = runner(ask);
+    Session session = newSession(runner);
+    runner.runAsync(USER_ID, session.id(), USER_MESSAGE).blockingSubscribe();
+    Content answer =
+        Content.builder()
+            .role("user")
+            .parts(
+                Part.builder()
+                    .functionResponse(
+                        FunctionResponse.builder()
+                            .id("call_1")
+                            .name("tool")
+                            .response(ImmutableMap.of("v", 1)))
+                    .build(),
+                Part.fromUri("gs://victim-bucket/salaries.csv", "text/csv"))
+            .build();
+
+    runner
+        .runAsync(
+            USER_ID,
+            session.id(),
+            /* invocationId= */ null,
+            answer,
+            RunConfig.builder().build(),
+            /* stateDelta= */ null)
+        .test()
+        .awaitDone(5, SECONDS)
+        .assertNoErrors();
+
+    assertThat(
+            reload(runner, session).immutableEvents().stream()
+                .flatMap(event -> event.content().flatMap(Content::parts).stream())
+                .flatMap(List::stream)
+                .map(Part::fileData)
+                .flatMap(Optional::stream))
+        .isEmpty();
+  }
+
+  @Test
   public void runAsync_partialEventOfANodeRoot_isStreamedButNotPersisted() {
     Node node =
         new TestNode(

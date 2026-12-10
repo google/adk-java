@@ -21,6 +21,7 @@ import com.google.adk.agents.ContextCacheConfig;
 import com.google.adk.agents.NodeViewAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.annotations.Experimental;
+import com.google.adk.models.FileUriPolicy;
 import com.google.adk.plugins.Plugin;
 import com.google.adk.summarizer.EventsCompactionConfig;
 import com.google.adk.workflow.Node;
@@ -49,6 +50,7 @@ public class App {
   private final @Nullable EventsCompactionConfig eventsCompactionConfig;
   private final @Nullable ContextCacheConfig contextCacheConfig;
   private final @Nullable ResumabilityConfig resumabilityConfig;
+  private final @Nullable FileUriPolicy fileUriPolicy;
 
   private App(
       String name,
@@ -57,7 +59,8 @@ public class App {
       List<? extends Plugin> plugins,
       @Nullable EventsCompactionConfig eventsCompactionConfig,
       @Nullable ContextCacheConfig contextCacheConfig,
-      @Nullable ResumabilityConfig resumabilityConfig) {
+      @Nullable ResumabilityConfig resumabilityConfig,
+      @Nullable FileUriPolicy fileUriPolicy) {
     this.name = name;
     this.rootAgent = rootAgent;
     this.rootNode = rootNode;
@@ -65,6 +68,7 @@ public class App {
     this.eventsCompactionConfig = eventsCompactionConfig;
     this.contextCacheConfig = contextCacheConfig;
     this.resumabilityConfig = resumabilityConfig;
+    this.fileUriPolicy = fileUriPolicy;
   }
 
   public String name() {
@@ -104,6 +108,15 @@ public class App {
   }
 
   /**
+   * Returns the policy deciding which file URIs reach the model, or {@code null} for the runner's
+   * default; see {@link Builder#fileUriPolicy}.
+   */
+  @Experimental
+  public @Nullable FileUriPolicy fileUriPolicy() {
+    return fileUriPolicy;
+  }
+
+  /**
    * Returns a builder holding this app's settings. For an app that runs a node, the builder holds
    * {@link #rootNode()} rather than the agent that stands in for it. To switch between a root agent
    * and a root node, also clear the current one with {@code null}.
@@ -120,6 +133,7 @@ public class App {
     builder.eventsCompactionConfig = eventsCompactionConfig;
     builder.contextCacheConfig = contextCacheConfig;
     builder.resumabilityConfig = resumabilityConfig;
+    builder.fileUriPolicy = fileUriPolicy;
     return builder;
   }
 
@@ -132,6 +146,7 @@ public class App {
     @Nullable private EventsCompactionConfig eventsCompactionConfig;
     @Nullable private ContextCacheConfig contextCacheConfig;
     private @Nullable ResumabilityConfig resumabilityConfig;
+    private @Nullable FileUriPolicy fileUriPolicy;
 
     @CanIgnoreReturnValue
     public Builder name(String name) {
@@ -187,6 +202,22 @@ public class App {
       return this;
     }
 
+    /**
+     * Sets the policy deciding which file URIs reach the model, which fetches them with the agent's
+     * credentials. It checks a caller's new message before the user-message plugins see it, and
+     * under {@link FileUriPolicy.Builder#checkAllContent()} every model request too. {@code null}
+     * (the default) selects {@link FileUriPolicy#defaultPolicy()}. The session's {@code
+     * artifact://} references stay admitted, and its GCS artifacts when the artifact service
+     * reports {@link com.google.adk.artifacts.BaseArtifactService#gcsBucketName()}. Live
+     * connections are not checked yet.
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public Builder fileUriPolicy(@Nullable FileUriPolicy fileUriPolicy) {
+      this.fileUriPolicy = fileUriPolicy;
+      return this;
+    }
+
     public App build() {
       if (name == null) {
         throw new IllegalStateException("App name must be provided.");
@@ -200,7 +231,8 @@ public class App {
           plugins,
           eventsCompactionConfig,
           contextCacheConfig,
-          resumabilityConfig);
+          resumabilityConfig,
+          fileUriPolicy);
     }
 
     /** Returns the root agent, or the agent that stands in for the root node. */

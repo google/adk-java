@@ -74,6 +74,11 @@ public class GcsArtifactServiceTest {
     when(mockStorage.list(eq(BUCKET_NAME), any(BlobListOption.class))).thenReturn(mockBlobPage);
   }
 
+  @Test
+  public void gcsBucketName_returnsTheBucket() {
+    assertThat(service.gcsBucketName()).hasValue(BUCKET_NAME);
+  }
+
   private Blob mockBlob(String name, String contentType, byte[] content) {
     Blob blob = mock(Blob.class);
     when(blob.getName()).thenReturn(name);

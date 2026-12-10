@@ -286,7 +286,10 @@ public abstract class BaseLlmFlow implements BaseFlow {
                                 agent.resolvedModel().model().isPresent()
                                     ? agent.resolvedModel().model().get()
                                     : LlmRegistry.getLlm(agent.resolvedModel().modelName().get());
-                            LlmRequest finalLlmRequest = llmRequestBuilder.build();
+                            // Checked here, after the before-model callbacks, so a callback can
+                            // still resolve a URI it owns (such as artifact://) into bytes.
+                            LlmRequest finalLlmRequest =
+                                FileUris.filter(context, llmRequestBuilder.build());
                             // A reply's chunks share one id; the next reply gets a new one.
                             AtomicReference<String> replyId =
                                 new AtomicReference<>(eventForCallbackUsage.id());

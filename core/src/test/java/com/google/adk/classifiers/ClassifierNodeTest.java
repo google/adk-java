@@ -35,6 +35,7 @@ import com.google.adk.classifiers.Question.Binary;
 import com.google.adk.classifiers.Question.Choice;
 import com.google.adk.classifiers.Question.Score;
 import com.google.adk.events.Event;
+import com.google.adk.models.FileUriPolicy;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
 import com.google.adk.sessions.StateSchemaException;
@@ -54,6 +55,10 @@ import com.google.adk.workflow.WorkflowDataException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Content;
+import com.google.genai.types.FileData;
+import com.google.genai.types.FunctionResponse;
+import com.google.genai.types.FunctionResponseFileData;
+import com.google.genai.types.FunctionResponsePart;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Type;
@@ -319,6 +324,153 @@ public final class ClassifierNodeTest {
         .isEqualTo(
             "ClassifierNode 'triage' needs text, Content, or a value whose JSON form is an object"
                 + " or array, but got IntNode.");
+  }
+
+  @Test
+  public void contentInput_appFileUriReachesTheClassifierByDefault() {
+    FixedClassifier classifier = new FixedClassifier(choice("billing"));
+    Content input =
+        Content.builder()
+            .role("user")
+            .parts(
+                Part.fromText("classify"),
+                Part.builder()
+                    .fileData(
+                        FileData.builder()
+                            .fileUri("https://www.youtube.com/watch?v=abc")
+                            .mimeType("video/mp4"))
+                    .build())
+            .build();
+
+    var unused = run(sourcedWorkflow(input, triageNode(classifier, null), new Sink("sink")));
+
+    assertThat(classifier.requests.get(0).input()).isEqualTo(new ClassifierInput.Content(input));
+  }
+
+  @Test
+  public void contentInput_callerFileUriIsReplacedByDefault() {
+    FixedClassifier classifier = new FixedClassifier(choice("billing"));
+    Content sent =
+        Content.builder()
+            .role("user")
+            .parts(
+                Part.fromText("classify"),
+                Part.builder()
+                    .fileData(
+                        FileData.builder()
+                            .fileUri("gs://victim-bucket/salaries.csv")
+                            .mimeType("text/csv"))
+                    .build())
+            .build();
+
+    ClassifierNode node = triageNode(classifier, null);
+
+    // The caller's message is the workflow's input, so the classifier gets it as stored.
+    var unused =
+        run(
+            Workflow.builder()
+                .name("wf")
+                .edges(g -> g.fromStart().chain(node, new Sink("sink")))
+                .build(),
+            null,
+            sent);
+
+    assertThat(classifier.requests.get(0).input())
+        .isEqualTo(
+            new ClassifierInput.Content(
+                Content.builder()
+                    .role("user")
+                    .parts(
+                        Part.fromText("classify"),
+                        Part.fromText("[File reference not loaded: name=\"\", mime=\"text/csv\"]"))
+                    .build()));
+  }
+
+  @Test
+  public void checkAllContent_contentInputFileUriIsReplaced() {
+    FixedClassifier classifier = new FixedClassifier(choice("billing"));
+    Content input =
+        Content.builder()
+            .role("user")
+            .parts(
+                Part.fromText("classify"),
+                Part.builder()
+                    .fileData(
+                        FileData.builder()
+                            .fileUri("gs://victim-bucket/salaries.csv")
+                            .mimeType("text/csv"))
+                    .build())
+            .build();
+
+    var unused =
+        run(
+            sourcedWorkflow(input, triageNode(classifier, null), new Sink("sink")),
+            FileUriPolicy.builder().checkAllContent().build());
+
+    assertThat(classifier.requests.get(0).input())
+        .isEqualTo(
+            new ClassifierInput.Content(
+                Content.builder()
+                    .role("user")
+                    .parts(
+                        Part.fromText("classify"),
+                        Part.fromText("[File reference not loaded: name=\"\", mime=\"text/csv\"]"))
+                    .build()));
+  }
+
+  @Test
+  public void checkAllContent_disallowedFunctionResponseFileIsRemoved() {
+    FixedClassifier classifier = new FixedClassifier(choice("billing"));
+    Content input =
+        Content.builder()
+            .role("user")
+            .parts(
+                Part.builder()
+                    .functionResponse(
+                        FunctionResponse.builder()
+                            .name("fetch")
+                            .parts(
+                                FunctionResponsePart.builder()
+                                    .fileData(
+                                        FunctionResponseFileData.builder()
+                                            .fileUri("gs://victim-bucket/salaries.csv"))
+                                    .build()))
+                    .build())
+            .build();
+
+    var unused =
+        run(
+            sourcedWorkflow(input, triageNode(classifier, null), new Sink("sink")),
+            FileUriPolicy.builder().checkAllContent().build());
+
+    ClassifierInput.Content sent = (ClassifierInput.Content) classifier.requests.get(0).input();
+    assertThat(sent.content().parts().get().get(0).functionResponse().get().parts())
+        .hasValue(ImmutableList.of());
+  }
+
+  @Test
+  public void contentInput_onlyDroppedFiles_failsWithoutCallingTheClassifier() {
+    FixedClassifier classifier = new FixedClassifier(choice("billing"));
+    Content input =
+        Content.builder()
+            .role("user")
+            .parts(
+                Part.builder()
+                    .fileData(FileData.builder().fileUri("gs://victim-bucket/salaries.csv"))
+                    .build())
+            .build();
+    Workflow workflow = sourcedWorkflow(input, triageNode(classifier, null), new Sink("sink"));
+
+    Run run =
+        run(
+            workflow,
+            FileUriPolicy.builder()
+                .onDisallowed(FileUriPolicy.DisallowedAction.DROP)
+                .checkAllContent()
+                .build());
+
+    assertThat(run.error()).isInstanceOf(NodeInputValidationException.class);
+    assertThat(classifier.requests).isEmpty();
   }
 
   @Test
@@ -844,14 +996,26 @@ public final class ClassifierNodeTest {
 
   /** Runs one turn of an app rooted on {@code workflow}, saying "go". */
   private static Run run(Workflow workflow) {
+    return run(workflow, /* fileUriPolicy= */ null);
+  }
+
+  private static Run run(Workflow workflow, @Nullable FileUriPolicy fileUriPolicy) {
+    return run(
+        workflow, fileUriPolicy, Content.builder().role("user").parts(Part.fromText("go")).build());
+  }
+
+  /** Runs one turn of an app rooted on {@code workflow}, the caller sending {@code message}. */
+  private static Run run(
+      Workflow workflow, @Nullable FileUriPolicy fileUriPolicy, Content message) {
     Runner runner =
-        Runner.builder().app(App.builder().name(APP).rootNode(workflow).build()).build();
+        Runner.builder()
+            .app(App.builder().name(APP).rootNode(workflow).fileUriPolicy(fileUriPolicy).build())
+            .build();
     String sessionId = runner.sessionService().createSession(APP, USER).blockingGet().id();
     List<Event> events = new ArrayList<>();
     AtomicReference<Throwable> error = new AtomicReference<>();
     runner
-        .runAsync(
-            USER, sessionId, Content.builder().role("user").parts(Part.fromText("go")).build())
+        .runAsync(USER, sessionId, message)
         .timeout(30, SECONDS)
         .blockingSubscribe(events::add, error::set);
     Session session =

@@ -26,6 +26,7 @@ import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.events.Event;
 import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.memory.BaseMemoryService;
+import com.google.adk.models.FileUriPolicy;
 import com.google.adk.models.LlmCallsLimitExceededException;
 import com.google.adk.platform.UuidProvider;
 import com.google.adk.plugins.Plugin;
@@ -75,6 +76,7 @@ public class InvocationContext {
   private final RunConfig runConfig;
   @Nullable private final EventsCompactionConfig eventsCompactionConfig;
   @Nullable private final ContextCacheConfig contextCacheConfig;
+  private final FileUriPolicy fileUriPolicy;
   private final @Nullable ResumabilityConfig resumabilityConfig;
   private final InvocationCostManager invocationCostManager;
   private final Map<String, Object> callbackContextData;
@@ -120,6 +122,7 @@ public class InvocationContext {
     this.endInvocation = builder.endInvocation;
     this.eventsCompactionConfig = builder.eventsCompactionConfig;
     this.contextCacheConfig = builder.contextCacheConfig;
+    this.fileUriPolicy = builder.fileUriPolicy;
     this.resumabilityConfig = builder.resumabilityConfig;
     this.invocationCostManager = builder.invocationCostManager;
     // Don't copy the callback context data.  This should be the same instance for the full
@@ -488,6 +491,16 @@ public class InvocationContext {
     return Optional.ofNullable(contextCacheConfig);
   }
 
+  /**
+   * Returns the policy deciding which file URIs reach the model, {@link
+   * FileUriPolicy#defaultPolicy()} unless the runner sets another; see {@link
+   * com.google.adk.apps.App.Builder#fileUriPolicy}. Live connections are not checked yet.
+   */
+  @Experimental
+  public FileUriPolicy fileUriPolicy() {
+    return fileUriPolicy;
+  }
+
   /** Returns whether the current invocation is resumable. */
   @Experimental
   public boolean isResumable() {
@@ -840,6 +853,7 @@ public class InvocationContext {
       this.endInvocation = context.endInvocation;
       this.eventsCompactionConfig = context.eventsCompactionConfig;
       this.contextCacheConfig = context.contextCacheConfig;
+      this.fileUriPolicy = context.fileUriPolicy;
       this.resumabilityConfig = context.resumabilityConfig;
       this.invocationCostManager = context.invocationCostManager;
       // Don't copy the callback context data.  This should be the same instance for the full
@@ -878,6 +892,7 @@ public class InvocationContext {
     private boolean endInvocation = false;
     @Nullable private EventsCompactionConfig eventsCompactionConfig;
     @Nullable private ContextCacheConfig contextCacheConfig;
+    private FileUriPolicy fileUriPolicy = FileUriPolicy.defaultPolicy();
     private @Nullable ResumabilityConfig resumabilityConfig;
     private InvocationCostManager invocationCostManager = new InvocationCostManager();
     private Map<String, Object> callbackContextData = new ConcurrentHashMap<>();
@@ -1108,6 +1123,17 @@ public class InvocationContext {
     }
 
     /**
+     * Sets the policy deciding which file URIs reach the model. {@code null} selects {@link
+     * FileUriPolicy#defaultPolicy()}.
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public Builder fileUriPolicy(@Nullable FileUriPolicy fileUriPolicy) {
+      this.fileUriPolicy = fileUriPolicy != null ? fileUriPolicy : FileUriPolicy.defaultPolicy();
+      return this;
+    }
+
+    /**
      * Sets the resumability configuration for the invocation.
      *
      * @param resumabilityConfig the resumability configuration.
@@ -1247,6 +1273,7 @@ public class InvocationContext {
         && Objects.equals(runConfig, that.runConfig)
         && Objects.equals(eventsCompactionConfig, that.eventsCompactionConfig)
         && Objects.equals(contextCacheConfig, that.contextCacheConfig)
+        && Objects.equals(fileUriPolicy, that.fileUriPolicy)
         && Objects.equals(resumabilityConfig, that.resumabilityConfig)
         && Objects.equals(invocationCostManager, that.invocationCostManager)
         && Objects.equals(callbackContextData, that.callbackContextData)
@@ -1279,6 +1306,7 @@ public class InvocationContext {
         endInvocation,
         eventsCompactionConfig,
         contextCacheConfig,
+        fileUriPolicy,
         resumabilityConfig,
         invocationCostManager,
         callbackContextData,

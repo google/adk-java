@@ -16,12 +16,14 @@
 
 package com.google.adk.artifacts;
 
+import com.google.adk.annotations.Experimental;
 import com.google.adk.sessions.SessionKey;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
 /** Base interface for artifact services. */
@@ -139,5 +141,16 @@ public interface BaseArtifactService {
 
   default Single<ImmutableList<Integer>> listVersions(SessionKey sessionKey, String filename) {
     return listVersions(sessionKey.appName(), sessionKey.userId(), sessionKey.id(), filename);
+  }
+
+  /**
+   * Returns the GCS bucket this service stores artifacts in, laid out as {@code GcsArtifactService}
+   * does, or empty if it does not. Only when it is reported does a file URI policy that checks a
+   * URI, such as a caller's or, under {@code checkAllContent()}, any, admit the session's own
+   * artifacts in this bucket; a wrapper should pass it on.
+   */
+  @Experimental
+  default Optional<String> gcsBucketName() {
+    return Optional.empty();
   }
 }

@@ -56,6 +56,12 @@ public final class GcsArtifactService implements BaseArtifactService {
     this.storageClient = storageClient;
   }
 
+  /** Returns the GCS bucket the artifacts are stored in. */
+  @Override
+  public Optional<String> gcsBucketName() {
+    return Optional.ofNullable(bucketName);
+  }
+
   /**
    * Checks if a filename uses the user namespace.
    *

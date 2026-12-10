@@ -25,10 +25,8 @@ import com.google.adk.a2a.common.GenAiFieldMissingException;
 import com.google.adk.models.DisallowedFileUriException;
 import com.google.adk.models.FileUriPolicy;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.genai.JsonSerializable;
 import com.google.genai.types.Blob;
 import com.google.genai.types.CodeExecutionResult;
@@ -83,9 +81,6 @@ public final class PartConverter {
   public static final String A2A_DATA_PART_TEXT_MIME_TYPE = "text/plain";
 
   private static final String THOUGHT_SIGNATURE_KEY = "adk_thought_signature";
-  private static final int MAX_PLACEHOLDER_VALUE_LENGTH = 128;
-  private static final ImmutableSet<String> LOGGED_URI_SCHEMES =
-      ImmutableSet.of("gs", "https", "http", "file", "data", "ftp", "s3");
   private static final A2APartConverter DEFAULT_CONVERTER =
       defaultConverter(FileUriPolicy.defaultPolicy());
 
@@ -190,10 +185,8 @@ public final class PartConverter {
   private static com.google.genai.types.Part placeholderPart(FilePart filePart) {
     FileWithUri fileWithUri = (FileWithUri) filePart.getFile();
     String text =
-        String.format(
-            "[A2A file reference not loaded: name=\"%s\", mime=\"%s\"]",
-            sanitizeForPlaceholder(fileWithUri.name()),
-            sanitizeForPlaceholder(fileWithUri.mimeType()));
+        FileUriPolicy.placeholderText(
+            "A2A file reference", fileWithUri.name(), fileWithUri.mimeType());
     com.google.genai.types.Part.Builder builder = com.google.genai.types.Part.builder().text(text);
     Map<String, Object> metadata = filePart.getMetadata();
     if (metadata != null && !metadata.isEmpty()) {
@@ -202,38 +195,10 @@ public final class PartConverter {
     return builder.build();
   }
 
-  /** Keeps a caller-chosen value on one line and inside its quotes in the placeholder. */
-  private static String sanitizeForPlaceholder(@Nullable String value) {
-    if (value == null) {
-      return "";
-    }
-    String cleaned =
-        value
-            .codePoints()
-            .map(c -> Character.isISOControl(c) || c == '\u2028' || c == '\u2029' ? ' ' : c)
-            .filter(c -> c != '"' && c != '\\')
-            .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
-            .toString()
-            .trim();
-    // Counted in code points, so the cut never splits a surrogate pair.
-    return cleaned
-        .codePoints()
-        .limit(MAX_PLACEHOLDER_VALUE_LENGTH)
-        .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
-        .toString();
-  }
-
   /** Names the URI's scheme for logs, without echoing caller-chosen text. */
   @VisibleForTesting
   static String uriScheme(@Nullable String uri) {
-    if (uri == null) {
-      return "none";
-    }
-    String lowerUri = Ascii.toLowerCase(uri);
-    return LOGGED_URI_SCHEMES.stream()
-        .filter(scheme -> lowerUri.startsWith(scheme + ":"))
-        .findFirst()
-        .orElse("other");
+    return FileUriPolicy.loggableScheme(uri);
   }
 
   private static com.google.genai.types.Part convertFilePartToGenAiPart(FilePart filePart) {

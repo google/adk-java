@@ -32,6 +32,116 @@ import org.junit.runners.JUnit4;
 public class FileUriPolicyTest {
 
   @Test
+  public void ownArtifactReference_admitsOnlyPlainReferencesToTheBoundSession() {
+    FileUriPolicy policy = FileUriPolicy.denyAll().forSession("app", "u1", "s1");
+    String prefix = "artifact://apps/app/users/u1/sessions/s1/artifacts/";
+
+    assertThat(policy.isAllowed(context(prefix + "report.pdf/versions/0"))).isTrue();
+    assertThat(policy.isAllowed(context(prefix + "dir/report.pdf/versions/12"))).isTrue();
+    for (String filename :
+        ImmutableList.of(
+            "../secret",
+            "a/../secret",
+            "a\u2028/../secret",
+            "a\u2029/../secret",
+            "a\u0085/../secret",
+            "..\\other\\secret",
+            "/etc/passwd",
+            "./x",
+            "a//b",
+            "a%2F..%2Fsecret",
+            "a?b",
+            "a#b",
+            "a\tb",
+            "user:secret.pdf",
+            "")) {
+      assertWithMessage(filename)
+          .that(policy.isAllowed(context(prefix + filename + "/versions/0")))
+          .isFalse();
+    }
+    assertThat(policy.isAllowed(context(prefix + "report.pdf/versions/x"))).isFalse();
+    assertThat(policy.isAllowed(context(prefix + "report.pdf"))).isFalse();
+    assertThat(
+            policy.isAllowed(
+                context("artifact://apps/app/users/u1/sessions/s2/artifacts/a/versions/0")))
+        .isFalse();
+    assertThat(policy.isAllowed(context("artifact://apps/app/users/u1/artifacts/a/versions/0")))
+        .isFalse();
+    assertThat(FileUriPolicy.denyAll().isAllowed(context(prefix + "report.pdf/versions/0")))
+        .isFalse();
+  }
+
+  @Test
+  public void ownArtifactReference_unsafeSessionIdsAdmitNothing() {
+    for (String sessionId : ImmutableList.of("..", ".", "s%2F1", "s\\1", "s?1", "user")) {
+      FileUriPolicy policy = FileUriPolicy.denyAll().forSession("app", "u1", sessionId);
+      assertWithMessage(sessionId)
+          .that(
+              policy.isAllowed(
+                  context(
+                      "artifact://apps/app/users/u1/sessions/"
+                          + sessionId
+                          + "/artifacts/a/versions/0")))
+          .isFalse();
+    }
+  }
+
+  @Test
+  public void withOwnArtifacts_keepsTheRestOfThePolicy() {
+    FileUriPolicy policy =
+        FileUriPolicy.builder()
+            .allowPrefix("gs://shared/inbox/")
+            .predicate(context -> context.uri().endsWith(".ok"))
+            .onDisallowed(DisallowedAction.REJECT)
+            .checkAllContent()
+            .build();
+
+    FileUriPolicy withArtifacts =
+        policy.withOwnArtifacts("artifacts").forSession("app", "user", "session");
+
+    assertThat(withArtifacts.onDisallowed()).isEqualTo(DisallowedAction.REJECT);
+    assertThat(withArtifacts.checksAllContent()).isTrue();
+    assertThat(withArtifacts.isAllowed(FileUriContext.of("gs://shared/inbox/a.pdf", null, null)))
+        .isTrue();
+    assertThat(withArtifacts.isAllowed(FileUriContext.of("gs://elsewhere/b.ok", null, null)))
+        .isTrue();
+    assertThat(
+            withArtifacts.isAllowed(
+                FileUriContext.of("gs://artifacts/app/user/session/report.pdf/0", null, null)))
+        .isTrue();
+    assertThat(withArtifacts.isAllowed(FileUriContext.of("gs://elsewhere/c.pdf", null, null)))
+        .isFalse();
+  }
+
+  @Test
+  public void withPlaceholders_keepsTheRestOfThePolicy() {
+    FileUriPolicy policy =
+        FileUriPolicy.builder()
+            .allowPrefix("gs://shared/inbox/")
+            .allowOwnArtifacts("artifacts")
+            .predicate(context -> context.uri().endsWith(".ok"))
+            .onDisallowed(DisallowedAction.REJECT)
+            .checkAllContent()
+            .build();
+
+    // Bound first, as ADK binds the policy to the session before replacing REJECT.
+    FileUriPolicy placeholder = policy.forSession("app", "user", "session").withPlaceholders();
+
+    assertThat(placeholder.onDisallowed()).isEqualTo(DisallowedAction.PLACEHOLDER);
+    assertThat(placeholder.checksAllContent()).isTrue();
+    assertThat(placeholder.isAllowed(FileUriContext.of("gs://shared/inbox/a.pdf", null, null)))
+        .isTrue();
+    assertThat(placeholder.isAllowed(FileUriContext.of("gs://elsewhere/b.ok", null, null)))
+        .isTrue();
+    assertThat(
+            placeholder.isAllowed(
+                FileUriContext.of("gs://artifacts/app/user/session/report.pdf/0", null, null)))
+        .isTrue();
+    assertThat(placeholder.isAllowed(FileUriContext.of("gs://elsewhere/c.pdf", null, null)))
+        .isFalse();
+  }
+
+  @Test
   public void denyAll_deniesEveryUri() {
     FileUriPolicy policy = FileUriPolicy.denyAll();
 
