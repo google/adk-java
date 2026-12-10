@@ -673,6 +673,47 @@ public final class RunnerFileUriPolicyTest {
     assertThat(fileUris(llm.getLastRequest())).isEmpty();
   }
 
+  @Test
+  public void subclassConstructor_appliesItsFileUriPolicy() {
+    String filesApiName = "files/doc-123";
+    Runner runner =
+        new PolicyRunner(
+            agent,
+            FileUriPolicy.builder().predicate(file -> file.uri().equals(filesApiName)).build());
+    Session session = runner.sessionService().createSession(APP, USER).blockingGet();
+
+    run(runner, session, message(filePart(filesApiName), filePart(SECRET_URI)));
+
+    assertThat(fileUris(llm.getLastRequest())).containsExactly(filesApiName);
+  }
+
+  @Test
+  public void subclassConstructor_nullPolicy_appliesTheDefaultPolicy() {
+    Runner runner = new PolicyRunner(agent, /* fileUriPolicy= */ null);
+    Session session = runner.sessionService().createSession(APP, USER).blockingGet();
+
+    run(runner, session, message(filePart(SECRET_URI)));
+
+    assertThat(fileUris(llm.getLastRequest())).isEmpty();
+  }
+
+  /** A subclass that sets its policy through the protected constructor. */
+  private static final class PolicyRunner extends Runner {
+    PolicyRunner(LlmAgent agent, @Nullable FileUriPolicy fileUriPolicy) {
+      super(
+          agent,
+          APP,
+          new InMemoryArtifactService(),
+          new InMemorySessionService(),
+          /* memoryService= */ null,
+          ImmutableList.of(),
+          /* eventsCompactionConfig= */ null,
+          /* contextCacheConfig= */ null,
+          /* resumabilityConfig= */ null,
+          fileUriPolicy);
+    }
+  }
+
   /** An in-memory artifact service that reports {@code bucket} as its GCS bucket. */
   private static final class GcsBackedArtifactService implements BaseArtifactService {
     private final InMemoryArtifactService delegate = new InMemoryArtifactService();
