@@ -262,7 +262,7 @@ public class Runner {
      * Sets the policy deciding which file URIs reach the model, in place of {@link
      * App#fileUriPolicy()}; see {@link App.Builder#fileUriPolicy}. {@code null} (the default) keeps
      * the app's policy, or {@link FileUriPolicy#defaultPolicy()}. Own artifacts stay admitted as
-     * {@link App.Builder#fileUriPolicy} says. Live connections are not checked yet.
+     * {@link App.Builder#fileUriPolicy} says. Live connections are checked too.
      */
     @Experimental
     @CanIgnoreReturnValue

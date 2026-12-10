@@ -17,6 +17,7 @@
 package com.google.adk.flows.llmflows;
 
 import static com.google.common.base.Strings.isNullOrEmpty;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 
 import com.google.adk.agents.ActiveStreamingTool;
 import com.google.adk.agents.AgentMode;
@@ -27,6 +28,7 @@ import com.google.adk.agents.Callbacks.BeforeModelCallback;
 import com.google.adk.agents.Callbacks.OnModelErrorCallback;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LiveRequest;
+import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.agents.Role;
@@ -38,6 +40,7 @@ import com.google.adk.flows.llmflows.RequestProcessor.RequestProcessingResult;
 import com.google.adk.flows.llmflows.ResponseProcessor.ResponseProcessingResult;
 import com.google.adk.models.BaseLlm;
 import com.google.adk.models.BaseLlmConnection;
+import com.google.adk.models.LiveHistory;
 import com.google.adk.models.LlmCallsLimitExceededException;
 import com.google.adk.models.LlmRegistry;
 import com.google.adk.models.LlmRequest;
@@ -49,6 +52,7 @@ import com.google.adk.tools.ToolContext;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
@@ -71,9 +75,12 @@ import io.reactivex.rxjava3.processors.UnicastProcessor;
 import io.reactivex.rxjava3.subjects.CompletableSubject;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -94,6 +101,13 @@ public abstract class BaseLlmFlow implements BaseFlow {
    * transfer and {@code DEFAULT_TASK_COMPLETION_DELAY} after task_completed.
    */
   private static final Duration CLOSING_ANSWER_TIMEOUT = Duration.ofSeconds(1);
+
+  /**
+   * Function responses the flow queued on each live request queue, told apart from caller content
+   * by identity. Kept per queue, not per connection, since a restart or transfer reuses the queue.
+   */
+  private static final Map<LiveRequestQueue, Set<Content>> flowAnswersByQueue =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   protected final List<RequestProcessor> requestProcessors;
   protected final List<ResponseProcessor> responseProcessors;
@@ -681,18 +695,21 @@ public abstract class BaseLlmFlow implements BaseFlow {
               agent.resolvedModel().model().isPresent()
                   ? agent.resolvedModel().model().get()
                   : LlmRegistry.getLlm(agent.resolvedModel().modelName().get());
-          BaseLlmConnection connection = llm.connect(llmRequestAfterPreprocess);
+          // Skips callLlm, so checked here; unreplayable files are dropped, not turned to text.
+          LlmRequest liveRequest =
+              invocationContext.fileUriPolicy().checksAllContent()
+                  ? FileUris.filter(
+                      invocationContext, withoutUnreplayableFileData(llmRequestAfterPreprocess))
+                  : llmRequestAfterPreprocess;
+          BaseLlmConnection connection = llm.connect(liveRequest);
           Completable historySent =
               sendLiveHistory(
-                  invocationContext,
-                  connection,
-                  llmRequestAfterPreprocess,
-                  eventIdForSendData,
-                  spanContext);
+                  invocationContext, connection, liveRequest, eventIdForSendData, spanContext);
 
           // The last function response for this connection, which closes only once it is sent.
           AtomicReference<Content> closingAnswer = new AtomicReference<>();
           CompletableSubject closingAnswerSent = CompletableSubject.create();
+          Set<Content> flowAnswers = flowAnswers(invocationContext.liveRequestQueue().get());
           // Events produced by screening typed input: a replacement for blocked input or callback
           // writes.
           FlowableProcessor<Event> blockedInputTurns =
@@ -705,6 +722,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
                   historySent,
                   closingAnswer,
                   closingAnswerSent,
+                  flowAnswers,
                   blockedInputTurns);
 
           Span span =
@@ -768,6 +786,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
                           endsConnection,
                           restartEventIds,
                           closingAnswer,
+                          flowAnswers,
                           closeConnection))
                   .takeUntil(endsConnection)
                   .flatMap(event ->
@@ -785,6 +804,22 @@ public abstract class BaseLlmFlow implements BaseFlow {
           return Tracing.traceFlowable(callLlmContext, span, () -> receiveFlow)
               .compose(Tracing.withContext(spanContext));
         }));
+  }
+
+  private static Set<Content> flowAnswers(LiveRequestQueue queue) {
+    return flowAnswersByQueue.computeIfAbsent(
+        queue, unused -> Collections.synchronizedSet(Sets.newIdentityHashSet()));
+  }
+
+  /** Returns {@code request} without the file references no live connection can replay. */
+  private static LlmRequest withoutUnreplayableFileData(LlmRequest request) {
+    return request.toBuilder()
+        .contents(
+            request.contents().stream()
+                .map(LiveHistory::withoutUnreplayableFileData)
+                .flatMap(Optional::stream)
+                .collect(toImmutableList()))
+        .build();
   }
 
   /** Sends the request's contents as history to a new live connection. */
@@ -839,6 +874,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
       Completable historySent,
       AtomicReference<Content> closingAnswer,
       CompletableSubject closingAnswerSent,
+      Set<Content> flowAnswers,
       FlowableProcessor<Event> blockedInputTurns) {
     Flowable<LiveRequest> liveRequests =
         invocationContext
@@ -866,12 +902,14 @@ public abstract class BaseLlmFlow implements BaseFlow {
                 request -> {
                   if (request.content().isPresent()) {
                     Content content = request.content().get();
+                    boolean fromFlow = flowAnswers.remove(content);
                     return Completable.defer(() ->
                             sendLiveContent(
                                 invocationContext,
                                 llmRequest,
                                 connection,
                                 content,
+                                fromFlow,
                                 request.isPartial(),
                                 blockedInputTurns))
                         // Runs on the agent worker, not during the caller's send,
@@ -973,6 +1011,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
       Predicate<Event> endsConnection,
       Set<String> restartEventIds,
       AtomicReference<Content> closingAnswer,
+      Set<Content> flowAnswers,
       Action closeConnection)
       throws Throwable {
     ImmutableList<FunctionResponse> functionResponses = event.functionResponses();
@@ -981,10 +1020,12 @@ public abstract class BaseLlmFlow implements BaseFlow {
       stopStreamingTools(invocationContext);
     }
     if (!functionResponses.isEmpty()) {
+      Content answer = event.content().get();
       if (endsThisConnection) {
-        closingAnswer.set(event.content().get());
+        closingAnswer.set(answer);
       }
-      invocationContext.liveRequestQueue().get().content(event.content().get());
+      flowAnswers.add(answer);
+      invocationContext.liveRequestQueue().get().content(answer);
     }
     // Only a restart closes right away; a transfer or task_completed closes once
     // its function response is sent.
@@ -1057,20 +1098,34 @@ public abstract class BaseLlmFlow implements BaseFlow {
    * and not saved here; the flow saves the ones it generates as the agent's events. Other content
    * is not sent if a before-model callback blocks it; {@code blockedInputTurns} receives its
    * replacement turn instead.
+   *
+   * <p>Caller content meets the file URI policy before it is saved, screened or sent; function
+   * responses the flow queued ({@code fromFlow}) only under {@code checkAllContent}, as in {@code
+   * callLlm}.
    */
   private Completable sendLiveContent(
       InvocationContext context,
       LlmRequest llmRequest,
       BaseLlmConnection connection,
-      Content content,
+      Content liveContent,
+      boolean fromFlow,
       boolean partial,
       FlowableProcessor<Event> blockedInputTurns) {
-    List<Part> parts = content.parts().orElse(ImmutableList.of());
     // Reject before saving or sending, as in ADK Python.
-    if (parts.stream().anyMatch(part -> part.functionCall().isPresent())) {
+    if (liveContent.parts().orElse(ImmutableList.of()).stream()
+        .anyMatch(part -> part.functionCall().isPresent())) {
       return Completable.error(
           new IllegalArgumentException("User message cannot contain function calls."));
     }
+    Optional<Content> admitted =
+        fromFlow
+            ? FileUris.filter(context, liveContent)
+            : FileUris.filterCallerContent(context, liveContent);
+    if (admitted.isEmpty()) {
+      return Completable.complete();
+    }
+    Content content = admitted.get();
+    List<Part> parts = content.parts().orElse(ImmutableList.of());
     if (!parts.isEmpty() && parts.stream().allMatch(part -> part.functionResponse().isPresent())) {
       return connection.sendContent(content, partial);
     }

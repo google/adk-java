@@ -16,6 +16,7 @@
 
 package com.google.adk.flows.llmflows;
 
+import static com.google.adk.flows.llmflows.FakeLiveModel.await;
 import static com.google.adk.testing.TestUtils.createLlmResponse;
 import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
@@ -31,8 +32,7 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.events.Event;
-import com.google.adk.models.Gemini;
-import com.google.adk.models.GeminiLiveTransport;
+import com.google.adk.flows.llmflows.FakeLiveModel.FakeLiveTransport;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.BasePlugin;
@@ -48,10 +48,7 @@ import com.google.common.collect.Iterables;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
-import com.google.genai.types.LiveConnectConfig;
 import com.google.genai.types.LiveSendClientContentParameters;
-import com.google.genai.types.LiveSendRealtimeInputParameters;
-import com.google.genai.types.LiveSendToolResponseParameters;
 import com.google.genai.types.LiveServerContent;
 import com.google.genai.types.LiveServerMessage;
 import com.google.genai.types.LiveServerToolCall;
@@ -69,15 +66,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -968,74 +961,5 @@ public final class LiveModelCallbacksTest {
                     event.outputTranscription().flatMap(Transcription::text).map(t -> "out: " + t)))
         .flatMap(Optional::stream)
         .collect(toImmutableList());
-  }
-
-  private static void await(BooleanSupplier condition) throws InterruptedException {
-    for (int i = 0; i < 100 && !condition.getAsBoolean(); i++) {
-      Thread.sleep(50);
-    }
-    assertThat(condition.getAsBoolean()).isTrue();
-  }
-
-  /** A {@link Gemini} whose live connections run over in-process transports. */
-  private static final class FakeLiveModel extends Gemini {
-    final List<FakeLiveTransport> transports = new CopyOnWriteArrayList<>();
-
-    FakeLiveModel() {
-      super("gemini-live-test", "test-api-key");
-    }
-
-    @Override
-    protected CompletableFuture<GeminiLiveTransport> connectLiveTransport(
-        String modelName, LiveConnectConfig config) {
-      FakeLiveTransport transport = new FakeLiveTransport();
-      transports.add(transport);
-      return CompletableFuture.completedFuture(transport);
-    }
-
-    FakeLiveTransport awaitConnection(int index) throws InterruptedException {
-      await(() -> transports.size() > index && transports.get(index).receiver.isDone());
-      return transports.get(index);
-    }
-  }
-
-  /** Records what the connection sends and lets the test push server messages. */
-  private static final class FakeLiveTransport implements GeminiLiveTransport {
-    final List<LiveSendClientContentParameters> clientContents = new CopyOnWriteArrayList<>();
-    final AtomicInteger closeCount = new AtomicInteger();
-    final CompletableFuture<Consumer<LiveServerMessage>> receiver = new CompletableFuture<>();
-
-    void push(LiveServerMessage message) {
-      receiver.join().accept(message);
-    }
-
-    @Override
-    public CompletableFuture<Void> sendClientContent(LiveSendClientContentParameters params) {
-      clientContents.add(params);
-      return CompletableFuture.completedFuture(null);
-    }
-
-    @Override
-    public CompletableFuture<Void> sendRealtimeInput(LiveSendRealtimeInputParameters params) {
-      return CompletableFuture.completedFuture(null);
-    }
-
-    @Override
-    public CompletableFuture<Void> sendToolResponse(LiveSendToolResponseParameters params) {
-      return CompletableFuture.completedFuture(null);
-    }
-
-    @Override
-    public CompletableFuture<Void> receive(
-        Consumer<LiveServerMessage> onMessage, Runnable onStreamEnd) {
-      receiver.complete(onMessage);
-      return CompletableFuture.completedFuture(null);
-    }
-
-    @Override
-    public CompletableFuture<Void> close() {
-      closeCount.incrementAndGet();
-      return CompletableFuture.completedFuture(null);
-    }
   }
 }

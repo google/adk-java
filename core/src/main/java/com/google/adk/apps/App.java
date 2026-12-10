@@ -209,7 +209,7 @@ public class App {
      * (the default) selects {@link FileUriPolicy#defaultPolicy()}. The session's {@code
      * artifact://} references stay admitted, and its GCS artifacts when the artifact service
      * reports {@link com.google.adk.artifacts.BaseArtifactService#gcsBucketName()}. Live
-     * connections are not checked yet.
+     * connections are checked too.
      */
     @Experimental
     @CanIgnoreReturnValue

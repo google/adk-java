@@ -494,7 +494,7 @@ public class InvocationContext {
   /**
    * Returns the policy deciding which file URIs reach the model, {@link
    * FileUriPolicy#defaultPolicy()} unless the runner sets another; see {@link
-   * com.google.adk.apps.App.Builder#fileUriPolicy}. Live connections are not checked yet.
+   * com.google.adk.apps.App.Builder#fileUriPolicy}. Live connections are checked too.
    */
   @Experimental
   public FileUriPolicy fileUriPolicy() {
