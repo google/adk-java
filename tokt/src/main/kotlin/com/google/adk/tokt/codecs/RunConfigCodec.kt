@@ -68,6 +68,7 @@ internal object RunConfigCodec {
         )
         .speechConfig(config.live.speechConfig?.toGenai())
         .outputAudioTranscription(config.live.outputAudioTranscription?.toGenai())
+        .sessionResumption(config.live.sessionResumption?.toGenai())
         .inputAudioTranscription(config.live.inputAudioTranscription?.toGenai())
     }
     return builder.build()
@@ -84,6 +85,7 @@ internal object RunConfigCodec {
       if (config.responseModalities().isNotEmpty()) add("responseModalities")
       if (config.speechConfig() != null) add("speechConfig")
       if (config.outputAudioTranscription() != null) add("outputAudioTranscription")
+      if (config.sessionResumption() != null) add("sessionResumption")
       if (config.inputAudioTranscription() != null) add("inputAudioTranscription")
     }
     require(unsupported.isEmpty()) {
@@ -144,6 +146,7 @@ internal object RunConfigCodec {
       live =
         KtLiveRunConfig(
           responseModalities = responseModalities,
+          sessionResumption = config.sessionResumption()?.toKt(),
           speechConfig = config.speechConfig()?.toKt(),
           outputAudioTranscription =
             when {
