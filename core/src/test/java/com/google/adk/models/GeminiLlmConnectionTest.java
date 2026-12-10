@@ -727,6 +727,59 @@ public final class GeminiLlmConnectionTest {
   }
 
   @Test
+  public void sendHistoryAndContent_vertexAi_leavePartMetadataOut() {
+    FakeTransport transport = new FakeTransport(/* endStreamOnReceive= */ false);
+    GeminiLlmConnection connection =
+        new GeminiLlmConnection(
+            "gemini-live", CompletableFuture.completedFuture(transport), /* vertexAi= */ true);
+    Content withMetadata =
+        Content.builder()
+            .role("user")
+            .parts(
+                Part.fromText("hello").toBuilder()
+                    .partMetadata(ImmutableMap.of("adk_type", "function_call"))
+                    .build())
+            .build();
+
+    connection.sendHistory(ImmutableList.of(withMetadata)).blockingAwait();
+    connection.sendContent(withMetadata).blockingAwait();
+
+    assertThat(transport.clientContents).hasSize(2);
+    for (LiveSendClientContentParameters sent : transport.clientContents) {
+      Part part = sent.turns().get().get(0).parts().get().get(0);
+      assertThat(part.text()).hasValue("hello");
+      assertThat(part.partMetadata()).isEmpty();
+    }
+  }
+
+  @Test
+  public void sendContent_geminiApi_keepsPartMetadata() {
+    FakeTransport transport = new FakeTransport(/* endStreamOnReceive= */ false);
+    GeminiLlmConnection connection =
+        new GeminiLlmConnection("gemini-live", CompletableFuture.completedFuture(transport));
+    ImmutableMap<String, Object> metadata = ImmutableMap.of("adk_type", "function_call");
+
+    connection
+        .sendContent(
+            Content.builder()
+                .role("user")
+                .parts(Part.fromText("hello").toBuilder().partMetadata(metadata).build())
+                .build())
+        .blockingAwait();
+
+    assertThat(
+            getOnlyElement(transport.clientContents)
+                .turns()
+                .get()
+                .get(0)
+                .parts()
+                .get()
+                .get(0)
+                .partMetadata())
+        .hasValue(metadata);
+  }
+
+  @Test
   public void receive_completesWhenTransportSignalsStreamEnd() {
     // A transport that ends its own receive stream completes the connection's response stream, so a
     // live run with no client close still terminates.

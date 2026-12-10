@@ -78,6 +78,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   private final PendingTranscriptions pendingTranscriptions;
   // Gemini 3.x Live models expect audio and video in dedicated fields, as in ADK Python.
   private final boolean sendsAudioAndVideoSeparately;
+  private final boolean vertexAi;
 
   /**
    * Establishes a new connection over the given live transport.
@@ -86,6 +87,16 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
    * @param transportFuture The live transport the connection drives, once established.
    */
   GeminiLlmConnection(String modelName, CompletableFuture<GeminiLiveTransport> transportFuture) {
+    this(modelName, transportFuture, /* vertexAi= */ false);
+  }
+
+  /**
+   * Creates a connection that, when {@code vertexAi}, sends contents without part metadata, which
+   * the GenAI SDK rejects for Vertex AI.
+   */
+  GeminiLlmConnection(
+      String modelName, CompletableFuture<GeminiLiveTransport> transportFuture, boolean vertexAi) {
+    this.vertexAi = vertexAi;
     this.pendingTranscriptions = new PendingTranscriptions(isGemini3xLive(modelName));
     this.sendsAudioAndVideoSeparately =
         isGemini3xLive(modelName) || isGemini35LiveTranslate(modelName);
@@ -387,6 +398,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
         history.stream()
             .map(GeminiLlmConnection::filterReplayableParts)
             .flatMap(Optional::stream)
+            .map(this::forBackend)
             .collect(toImmutableList());
     if (contents.isEmpty()) {
       logger.debug("No history to send after dropping audio and _adk_live artifact references.");
@@ -398,6 +410,10 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
             .turns(contents)
             .turnComplete(turnComplete)
             .build());
+  }
+
+  private Content forBackend(Content content) {
+    return vertexAi ? GeminiUtil.withoutPartMetadata(content) : content;
   }
 
   /** Returns {@code content} with only its replayable parts, or empty if none remain. */
@@ -443,7 +459,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
     if (functionResponses.isEmpty()) {
       return sendClientContentInternal(
           LiveSendClientContentParameters.builder()
-              .turns(ImmutableList.of(content))
+              .turns(ImmutableList.of(forBackend(content)))
               .turnComplete(!partial)
               .build());
     }
