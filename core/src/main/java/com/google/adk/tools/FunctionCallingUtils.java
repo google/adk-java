@@ -83,6 +83,20 @@ public final class FunctionCallingUtils {
    */
   public static FunctionDeclaration buildFunctionDeclaration(
       Method func, List<String> ignoreParams) {
+    return buildFunctionDeclaration(func, ignoreParams, defaultObjectMapper);
+  }
+
+  /**
+   * Builds a FunctionDeclaration from a Java Method, ignoring parameters with the given names.
+   *
+   * @param func The Java {@link Method} to convert into a FunctionDeclaration.
+   * @param ignoreParams The names of parameters to ignore.
+   * @param objectMapper The {@link ObjectMapper} to use for introspecting types.
+   * @return The generated {@link FunctionDeclaration}.
+   * @throws IllegalArgumentException if a type is encountered that cannot be serialized by Jackson.
+   */
+  public static FunctionDeclaration buildFunctionDeclaration(
+      Method func, List<String> ignoreParams, ObjectMapper objectMapper) {
     String name =
         func.isAnnotationPresent(Annotations.Schema.class)
                 && !func.getAnnotation(Annotations.Schema.class).name().isEmpty()
@@ -108,7 +122,7 @@ public final class FunctionCallingUtils {
       if (schema == null || !schema.optional()) {
         required.add(paramName);
       }
-      properties.put(paramName, buildSchemaFromParameter(param));
+      properties.put(paramName, buildSchemaFromParameter(param, objectMapper));
     }
     builder.parameters(
         Schema.builder().required(required).properties(properties).type("OBJECT").build());
@@ -126,7 +140,7 @@ public final class FunctionCallingUtils {
           actualReturnType = parameterizedReturnType.getActualTypeArguments()[0];
         }
       }
-      builder.response(buildSchemaFromType(actualReturnType));
+      builder.response(buildSchemaFromType(actualReturnType, objectMapper));
     }
     return builder.build();
   }
@@ -143,8 +157,8 @@ public final class FunctionCallingUtils {
     return declaration;
   }
 
-  private static Schema buildSchemaFromParameter(Parameter param) {
-    Schema schema = buildSchemaFromType(param.getParameterizedType());
+  private static Schema buildSchemaFromParameter(Parameter param, ObjectMapper objectMapper) {
+    Schema schema = buildSchemaFromType(param.getParameterizedType(), objectMapper);
     if (param.isAnnotationPresent(Annotations.Schema.class)
         && !param.getAnnotation(Annotations.Schema.class).description().isEmpty()) {
       return schema.toBuilder()
@@ -237,7 +251,9 @@ public final class FunctionCallingUtils {
       } else if (rawClass.isEnum()) {
         List<String> enumValues = new ArrayList<>();
         for (Object enumConstant : rawClass.getEnumConstants()) {
-          enumValues.add(enumConstant.toString());
+          // Use the mapper, not toString(), so the declared values are the ones FunctionTool
+          // accepts when it converts the model's argument back with the same mapper.
+          enumValues.add(objectMapper.convertValue(enumConstant, String.class));
         }
         builder.enum_(enumValues).type("STRING").format("enum");
       } else { // POJO
