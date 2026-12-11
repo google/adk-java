@@ -24,6 +24,8 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
 import com.google.adk.flows.llmflows.Functions;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.tools.Annotations;
 import com.google.adk.tools.FunctionTool;
@@ -33,6 +35,7 @@ import com.google.adk.workflow.Route;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
@@ -53,11 +56,13 @@ import org.jspecify.annotations.Nullable;
  */
 public final class AgentInWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /** Builds the workflow, with both agents on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     LlmAgent intakeAgent = intakeAgent(model);
     Node checkIdentity =
         FunctionNodes.of(
@@ -77,21 +82,23 @@ public final class AgentInWorkflow {
   /**
    * Runs the workflow in two sessions and prints each message and tool call: in one, a patient
    * gives an unknown name, then Jane Doe's details, and approves the orders lookup; in the other,
-   * Jane Doe declines it. It calls Gemini, so it needs the credentials the README describes; the
-   * first argument, if any, overrides the model.
+   * Jane Doe declines it. It calls Gemini, so it needs the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("task_in_workflow").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    // A retried intake agent starts a new conversation, so Jane Doe gives both details at once.
-    System.out.println("=== approve");
-    converse(
-        runner,
-        ImmutableList.of("My name is John Doe", "555-1234", "Jane Doe, 555-1234"),
-        /* approve= */ true);
-    System.out.println("\n=== decline");
-    converse(runner, ImmutableList.of("Jane Doe, 555-1234"), /* approve= */ false);
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("task_in_workflow").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      // A retried intake agent starts a new conversation, so Jane Doe gives both details at once.
+      System.out.println("=== approve");
+      converse(
+          runner,
+          ImmutableList.of("My name is John Doe", "555-1234", "Jane Doe, 555-1234"),
+          /* approve= */ true);
+      System.out.println("\n=== decline");
+      converse(runner, ImmutableList.of("Jane Doe, 555-1234"), /* approve= */ false);
+    }
   }
 
   /**
@@ -181,7 +188,7 @@ public final class AgentInWorkflow {
         .build();
   }
 
-  private static LlmAgent intakeAgent(String model) {
+  private static LlmAgent intakeAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("intake_agent")
         .model(model)
@@ -198,7 +205,7 @@ public final class AgentInWorkflow {
         .build();
   }
 
-  private static LlmAgent generateInstructionAgent(String model) {
+  private static LlmAgent generateInstructionAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("generate_instruction")
         .model(model)

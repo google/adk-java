@@ -17,11 +17,13 @@
 package com.example.mcpfullresult;
 
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.models.Gemini;
 import com.google.adk.tools.mcp.CallToolResultMapper;
 import com.google.adk.tools.mcp.McpToolset;
 import com.google.adk.tools.mcp.StreamableHttpServerParameters;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import java.util.Map;
 import java.util.Optional;
 
@@ -35,10 +37,10 @@ public final class McpFullResultAgent {
   private McpFullResultAgent() {}
 
   /**
-   * Creates the agent. {@code accessToken} authenticates to the BigQuery MCP server, and {@code
-   * project} is billed for the requests.
+   * Creates the agent. {@code accessToken} authenticates to the BigQuery MCP server, {@code
+   * project} is billed for BigQuery requests, and {@code client} calls the model.
    */
-  public static LlmAgent create(String accessToken, String project) {
+  public static LlmAgent create(String accessToken, String project, Client client) {
     McpToolset toolset =
         McpToolset.builder()
             .connectionParams(
@@ -57,12 +59,11 @@ public final class McpFullResultAgent {
     return LlmAgent.builder()
         .name("bigquery_agent")
         .description("Assistant that lists BigQuery datasets through the BigQuery MCP server.")
-        .model("gemini-2.5-flash")
+        .model(new Gemini("gemini-4-hydrogen", client))
         .instruction("Answer questions about BigQuery datasets with the provided tools.")
         .tools(toolset)
-        .afterToolCallbackSync(
-            (invocationContext, tool, args, toolContext, response) ->
-                keepStructuredContent((Map<?, ?>) response))
+        .afterToolCallbackSync((invocationContext, tool, args, toolContext, response) ->
+            keepStructuredContent((Map<?, ?>) response))
         .build();
   }
 

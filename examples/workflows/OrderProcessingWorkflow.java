@@ -20,6 +20,8 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.tools.Annotations;
 import com.google.adk.tools.FunctionTool;
@@ -36,6 +38,7 @@ import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.Ints;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -53,7 +56,9 @@ import org.jspecify.annotations.Nullable;
  */
 public final class OrderProcessingWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
   private static final String RISK_KEY = "risk";
   private static final String FINANCE_KEY = "finance_review";
@@ -72,7 +77,7 @@ public final class OrderProcessingWorkflow {
               + " account_age_days=2");
 
   /** Builds the workflow, with every agent on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     // Each nested workflow is one fan-out branch, so risk_join waits for its last step.
     Workflow fraudCheck =
         Workflow.builder()
@@ -147,33 +152,32 @@ public final class OrderProcessingWorkflow {
 
   /**
    * Runs the workflow on three orders, each in its own session, and prints what each step and agent
-   * did. It calls Gemini, so it needs the credentials the README describes; the first argument, if
-   * any, overrides the model.
+   * did. It calls Gemini, so it needs the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("order_processing").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    for (String order : SAMPLE_ORDERS) {
-      // Each sample order starts with its order_id field.
-      System.out.println(
-          "\n=== Order " + order.substring("order_id=".length(), order.indexOf(' ')));
-      String sessionId =
-          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-      runner
-          .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(order)))
-          .blockingForEach(
-              event -> {
-                String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
-                String text = event.stringifyContent();
-                if (!text.isBlank()) {
-                  System.out.println("[" + path + "] " + text);
-                } else {
-                  event
-                      .output()
-                      .ifPresent(output -> System.out.println("[" + path + "] " + output));
-                }
-              });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("order_processing").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      for (String order : SAMPLE_ORDERS) {
+        // Each sample order starts with its order_id field.
+        System.out.println(
+            "\n=== Order " + order.substring("order_id=".length(), order.indexOf(' ')));
+        String sessionId =
+            runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+        runner
+            .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(order)))
+            .blockingForEach(event -> {
+              String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
+              String text = event.stringifyContent();
+              if (!text.isBlank()) {
+                System.out.println("[" + path + "] " + text);
+              } else {
+                event.output().ifPresent(output -> System.out.println("[" + path + "] " + output));
+              }
+            });
+      }
     }
   }
 
@@ -369,7 +373,7 @@ public final class OrderProcessingWorkflow {
           .required("decision", "reason")
           .build();
 
-  private static LlmAgent riskAgent(String model) {
+  private static LlmAgent riskAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("assess_risk")
         .model(model)
@@ -408,7 +412,7 @@ public final class OrderProcessingWorkflow {
           .required("verdict", "note")
           .build();
 
-  private static LlmAgent financeReviewAgent(String model) {
+  private static LlmAgent financeReviewAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("finance_review")
         .model(model)
@@ -426,7 +430,7 @@ public final class OrderProcessingWorkflow {
         .build();
   }
 
-  private static LlmAgent complianceReviewAgent(String model) {
+  private static LlmAgent complianceReviewAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("compliance_review")
         .model(model)

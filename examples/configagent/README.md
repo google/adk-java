@@ -54,6 +54,15 @@ using YAML files:
 └── README.md                 # This file
 ```
 
+## Prerequisites
+
+-   A Google Cloud project with Vertex AI enabled, set as `PROJECT` in
+    `src/main/java/com/example/CustomDemoRegistry.java`
+-   Application Default Credentials (`gcloud auth application-default login`)
+
+`CustomDemoRegistry` runs the Gemini models that the configs name on Vertex AI,
+so pass `-Dregistry=com.example.CustomDemoRegistry` to every command below.
+
 ## How to Use
 
 ### 1. Navigate to this sample directory
@@ -75,9 +84,10 @@ Or run individual agents:
 
 ```bash
 # Basic agent only
-mvn google-adk:web -Dagents=core_basic_config
+mvn compile google-adk:web -Dagents=core_basic_config \
+  -Dregistry=com.example.CustomDemoRegistry
 
-# Custom function tools agent (requires compilation and registry)
+# Custom function tools agent
 mvn clean compile google-adk:web \
   -Dagents=tool_functions_config \
   -Dregistry=com.example.CustomDemoRegistry
@@ -125,7 +135,8 @@ agent execution, model interactions, and tool usage.
 ## Sample 3: Core Generate Content Config (`core_generate_content_config_config/`)
 
 Search agent demonstrating the use of `generate_content_config` to control LLM
-generation parameters.
+generation parameters. It runs on `gemini-3.5-flash`, because Gemini 3.6 Flash
+and later, including `gemini-4-hydrogen`, ignore custom temperature values.
 
 **Key Configuration:**
 
@@ -229,7 +240,8 @@ manage files and directories.
 3.  Run the agent:
 
 ```bash
-mvn google-adk:web -Dagents=tool_mcp_stdio_file_system_config -Dport=8001
+mvn compile google-adk:web -Dagents=tool_mcp_stdio_file_system_config -Dport=8001 \
+  -Dregistry=com.example.CustomDemoRegistry
 ```
 
 **Sample queries:**

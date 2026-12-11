@@ -20,11 +20,14 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -37,11 +40,13 @@ import com.google.genai.types.Type;
  */
 public final class NodeOutputWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /** Builds the workflow, with the agent on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     return Workflow.builder()
         .name("node_output")
         .edges(g ->
@@ -68,25 +73,28 @@ public final class NodeOutputWorkflow {
 
   /**
    * Runs the workflow on one topic and prints what each node produced. It calls Gemini, so it needs
-   * the credentials the README describes; the first argument, if any, overrides the model.
+   * the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("node_output").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    runner
-        .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText("cyberpunk future")))
-        .blockingForEach(event -> {
-          String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
-          String text = event.stringifyContent();
-          if (!text.isBlank()) {
-            System.out.println("[" + path + "] " + text);
-          } else {
-            event.output().ifPresent(output -> System.out.println("[" + path + "] " + output));
-          }
-        });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("node_output").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      runner
+          .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText("cyberpunk future")))
+          .blockingForEach(event -> {
+            String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
+            String text = event.stringifyContent();
+            if (!text.isBlank()) {
+              System.out.println("[" + path + "] " + text);
+            } else {
+              event.output().ifPresent(output -> System.out.println("[" + path + "] " + output));
+            }
+          });
+    }
   }
 
   /** Returns a string, which becomes the node's output. */
@@ -112,7 +120,7 @@ public final class NodeOutputWorkflow {
         + topic.category();
   }
 
-  private static LlmAgent topicAgent(String model) {
+  private static LlmAgent topicAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("generate_structured_output")
         .model(model)

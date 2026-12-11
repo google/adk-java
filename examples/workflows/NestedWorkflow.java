@@ -21,11 +21,14 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.JoinNode;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.Workflow;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import java.util.Map;
@@ -40,12 +43,14 @@ import java.util.regex.Pattern;
  */
 public final class NestedWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
   private static final Pattern YEAR = Pattern.compile("\\b\\d{4}\\b");
 
   /** Builds the workflow, with every agent on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     // A Workflow is a Node, so a whole workflow can be one branch of another.
     Workflow findFamousPerson =
         Workflow.builder()
@@ -73,22 +78,25 @@ public final class NestedWorkflow {
 
   /**
    * Runs the workflow on one year and prints each reply. It calls Gemini, so it needs the
-   * credentials the README describes; the first argument, if any, overrides the model.
+   * credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("nested_workflow").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    runner
-        .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText("1984")))
-        .blockingForEach(event -> {
-          String text = event.stringifyContent();
-          if (!text.isBlank()) {
-            System.out.println("[" + event.author() + "] " + text);
-          }
-        });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("nested_workflow").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      runner
+          .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText("1984")))
+          .blockingForEach(event -> {
+            String text = event.stringifyContent();
+            if (!text.isBlank()) {
+              System.out.println("[" + event.author() + "] " + text);
+            }
+          });
+    }
   }
 
   /** Stores the year from the user's message in state, and fails the run if there is none. */
@@ -122,7 +130,7 @@ public final class NestedWorkflow {
         .build();
   }
 
-  private static LlmAgent findNameAgent(String model) {
+  private static LlmAgent findNameAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("find_name")
         .model(model)
@@ -136,7 +144,7 @@ public final class NestedWorkflow {
         .build();
   }
 
-  private static LlmAgent generateBioAgent(String model) {
+  private static LlmAgent generateBioAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("generate_bio")
         .model(model)
@@ -146,7 +154,7 @@ public final class NestedWorkflow {
         .build();
   }
 
-  private static LlmAgent findHistoricalEventAgent(String model) {
+  private static LlmAgent findHistoricalEventAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("find_historical_event")
         .model(model)

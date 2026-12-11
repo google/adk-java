@@ -17,9 +17,11 @@ package com.google.adk.tutorials;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.models.Gemini;
 import com.google.adk.tools.Annotations.Schema;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.web.AdkWebServer;
+import com.google.genai.Client;
 import java.text.Normalizer;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -28,10 +30,16 @@ import java.util.Map;
 
 public class CityTimeWeather {
 
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   public static final BaseAgent ROOT_AGENT =
       LlmAgent.builder()
           .name("multi_tool_agent")
-          .model("gemini-2.0-flash-lite")
+          .model(
+              new Gemini(
+                  "gemini-4-hydrogen",
+                  Client.builder().enterprise(true).project(PROJECT).location("global").build()))
           .description("Agent to answer questions about the time and weather in a city.")
           .instruction(
               "You are a helpful agent who can answer user questions about the time and weather in"

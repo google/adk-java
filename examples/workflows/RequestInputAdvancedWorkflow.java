@@ -23,12 +23,15 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.RequestInput;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
@@ -46,13 +49,15 @@ import java.util.Map;
  */
 public final class RequestInputAdvancedWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
   private static final String REQUEST_KEY = "request";
   private static final String MANAGER_APPROVAL_ID = "manager_approval";
 
   /** Builds the workflow, with the agent on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     Node evaluateRequest =
         FunctionNodes.of(
             "evaluate_request",
@@ -75,30 +80,37 @@ public final class RequestInputAdvancedWorkflow {
   /**
    * Runs the workflow on a one-day request, then on a five-day request that a manager approves for
    * four days, and prints each decision. It calls Gemini, so it needs the credentials the README
-   * describes; the first argument, if any, overrides the model.
+   * describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("request_input_advanced").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    // A request of one day is approved without asking anyone.
-    String sickDay = runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    send(
-        runner,
-        sickDay,
-        Content.fromParts(
-            Part.fromText("I'm feeling under the weather and need to take today off.")));
-    // A longer request waits for the manager, whose answer must match the response schema.
-    String vacation = runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    send(
-        runner,
-        vacation,
-        Content.fromParts(
-            Part.fromText("Taking my family to Disney World, I'll be out for 5 days next week.")));
-    send(
-        runner,
-        vacation,
-        managerAnswer(MANAGER_APPROVAL_ID, ImmutableMap.of("approved", true, "approved_days", 4)));
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("request_input_advanced").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      // A request of one day is approved without asking anyone.
+      String sickDay =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      send(
+          runner,
+          sickDay,
+          Content.fromParts(
+              Part.fromText("I'm feeling under the weather and need to take today off.")));
+      // A longer request waits for the manager, whose answer must match the response schema.
+      String vacation =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      send(
+          runner,
+          vacation,
+          Content.fromParts(
+              Part.fromText(
+                  "Taking my family to Disney World, I'll be out for 5 days next week.")));
+      send(
+          runner,
+          vacation,
+          managerAnswer(
+              MANAGER_APPROVAL_ID, ImmutableMap.of("approved", true, "approved_days", 4)));
+    }
   }
 
   /** Sends {@code message} in a session and prints the messages and questions it leads to. */
@@ -216,7 +228,7 @@ public final class RequestInputAdvancedWorkflow {
           .required("days", "reason")
           .build();
 
-  private static LlmAgent processRequestAgent(String model) {
+  private static LlmAgent processRequestAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("process_request")
         .model(model)

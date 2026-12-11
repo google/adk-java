@@ -16,6 +16,7 @@
 
 package com.example.helloworld;
 
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.artifacts.InMemoryArtifactService;
 import com.google.adk.events.Event;
@@ -24,6 +25,7 @@ import com.google.adk.runner.Runner;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
@@ -35,11 +37,14 @@ import java.util.concurrent.ConcurrentMap;
 
 /** */
 public final class HelloWorldRun {
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private final String userId;
   private final String sessionId;
   private final Runner runner;
 
-  private HelloWorldRun() {
+  private HelloWorldRun(LlmAgent agent) {
     String appName = "hello-world-app"; // Example app name
     this.userId = "hello-world-user"; // Example user id
     this.sessionId = UUID.randomUUID().toString();
@@ -47,7 +52,7 @@ public final class HelloWorldRun {
     InMemorySessionService sessionService = new InMemorySessionService();
     this.runner =
         new Runner(
-            HelloWorldAgent.ROOT_AGENT,
+            agent,
             appName,
             new InMemoryArtifactService(),
             sessionService,
@@ -80,16 +85,19 @@ public final class HelloWorldRun {
   }
 
   public static void main(String[] args) {
-    HelloWorldRun runner = new HelloWorldRun();
-    runner.run("Hi. Roll a die of 60 sides.");
-    if (args.length > 0 && Objects.equals(args[0], "--run-extended")) {
-      runner.run("Roll the die again.");
-      runner.run("Roll an 256-sided die.");
-      runner.run("Roll the die again.");
-      runner.run(
-          "Roll a die with a random number of sides that is greater than 10 and less than 1000.");
-      runner.run("What numbers did I get?");
-      runner.run("Check all of them for prime numbers.");
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      HelloWorldRun runner = new HelloWorldRun(HelloWorldAgent.create(client));
+      runner.run("Hi. Roll a die of 60 sides.");
+      if (args.length > 0 && Objects.equals(args[0], "--run-extended")) {
+        runner.run("Roll the die again.");
+        runner.run("Roll an 256-sided die.");
+        runner.run("Roll the die again.");
+        runner.run(
+            "Roll a die with a random number of sides that is greater than 10 and less than 1000.");
+        runner.run("What numbers did I get?");
+        runner.run("Check all of them for prime numbers.");
+      }
     }
   }
 }

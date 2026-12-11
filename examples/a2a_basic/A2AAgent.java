@@ -19,6 +19,7 @@ package com.example.a2a_basic;
 import com.google.adk.a2a.agent.RemoteA2AAgent;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.models.Gemini;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
@@ -47,24 +48,28 @@ public final class A2AAgent {
     return ImmutableMap.of("result", result);
   }
 
-  public static final LlmAgent ROLL_AGENT =
-      LlmAgent.builder()
-          .name("roll_agent")
-          .model("gemini-2.0-flash")
-          .description("Handles rolling dice of different sizes.")
-          .instruction(
-              """
-                When asked to roll a die, always call the roll_die tool with the requested number of
-                sides (default to 6 if unspecified). Do not fabricate results.
-              """)
-          .tools(ImmutableList.of(FunctionTool.create(A2AAgent.class, "rollDie")))
-          .build();
-
-  public static LlmAgent createRootAgent(String primeAgentBaseUrl) {
+  /**
+   * Creates the root agent, which calls the model through {@code client} and delegates prime checks
+   * to the A2A agent at {@code primeAgentBaseUrl}.
+   */
+  public static LlmAgent createRootAgent(String primeAgentBaseUrl, com.google.genai.Client client) {
+    Gemini model = new Gemini("gemini-4-hydrogen", client);
+    LlmAgent rollAgent =
+        LlmAgent.builder()
+            .name("roll_agent")
+            .model(model)
+            .description("Handles rolling dice of different sizes.")
+            .instruction(
+                """
+                  When asked to roll a die, always call the roll_die tool with the requested number of
+                  sides (default to 6 if unspecified). Do not fabricate results.
+                """)
+            .tools(ImmutableList.of(FunctionTool.create(A2AAgent.class, "rollDie")))
+            .build();
     BaseAgent primeAgent = createRemoteAgent(primeAgentBaseUrl);
     return LlmAgent.builder()
         .name("root_agent")
-        .model("gemini-2.0-flash")
+        .model(model)
         .instruction(
             """
               You can roll dice locally and delegate prime-checking to the remote prime_agent.
@@ -73,7 +78,7 @@ public final class A2AAgent {
               3. If the user asks to roll and then check, roll_agent first, then prime_agent with the result.
               Always recap the die result before discussing primality.
             """)
-        .subAgents(ImmutableList.of(ROLL_AGENT, primeAgent))
+        .subAgents(ImmutableList.of(rollAgent, primeAgent))
         .build();
   }
 

@@ -22,6 +22,8 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.Node;
@@ -30,6 +32,7 @@ import com.google.adk.workflow.Route;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
@@ -44,12 +47,14 @@ import org.jspecify.annotations.Nullable;
  */
 public final class RequestInputRerunWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
   private static final String DRAFT_KEY = "draft";
 
   /** Builds the workflow, with the drafting agent on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     LlmAgent draftEmail = draftEmailAgent(model);
     Node processInput =
         FunctionNodes.of(
@@ -77,23 +82,26 @@ public final class RequestInputRerunWorkflow {
   /**
    * Runs the workflow on one complaint, asks for a revision, and approves the revised draft,
    * printing each draft and question. It calls Gemini, so it needs the credentials the README
-   * describes; the first argument, if any, overrides the model.
+   * describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("request_input_rerun").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    String interruptId =
-        send(runner, sessionId, Content.fromParts(Part.fromText("The delivery was a week late")));
-    // Each answer reruns the review node, which asks again after a revision.
-    for (String answer :
-        ImmutableList.of("Make it shorter and offer a discount on the next order.", "approve")) {
-      if (interruptId == null) {
-        break;
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("request_input_rerun").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      String interruptId =
+          send(runner, sessionId, Content.fromParts(Part.fromText("The delivery was a week late")));
+      // Each answer reruns the review node, which asks again after a revision.
+      for (String answer :
+          ImmutableList.of("Make it shorter and offer a discount on the next order.", "approve")) {
+        if (interruptId == null) {
+          break;
+        }
+        interruptId = send(runner, sessionId, reviewAnswer(interruptId, answer));
       }
-      interruptId = send(runner, sessionId, reviewAnswer(interruptId, answer));
     }
   }
 
@@ -186,7 +194,7 @@ public final class RequestInputRerunWorkflow {
                 .build());
   }
 
-  private static LlmAgent draftEmailAgent(String model) {
+  private static LlmAgent draftEmailAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("draft_email")
         .model(model)

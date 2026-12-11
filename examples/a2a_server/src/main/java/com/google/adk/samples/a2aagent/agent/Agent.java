@@ -19,10 +19,12 @@ package com.google.adk.samples.a2aagent.agent;
 import static java.util.stream.Collectors.joining;
 
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.models.Gemini;
 import com.google.adk.tools.FunctionTool;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.flogger.GoogleLogger;
+import com.google.genai.Client;
 import io.reactivex.rxjava3.core.Maybe;
 import java.util.HashSet;
 import java.util.List;
@@ -32,6 +34,9 @@ import java.util.Set;
 public final class Agent {
 
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
 
   /**
    * Checks if a list of numbers are prime.
@@ -73,7 +78,10 @@ public final class Agent {
 
   public static final LlmAgent ROOT_AGENT =
       LlmAgent.builder()
-          .model("gemini-2.5-pro")
+          .model(
+              new Gemini(
+                  "gemini-4-hydrogen",
+                  Client.builder().enterprise(true).project(PROJECT).location("global").build()))
           .name("check_prime_agent")
           .description("check prime agent that can check whether numbers are prime.")
           .instruction(
@@ -88,34 +96,31 @@ public final class Agent {
                 number). Never pass strings.
               """)
           // Log the exact contents passed to the LLM request for verification
-          .beforeModelCallback(
-              (callbackContext, llmRequest) -> {
-                try {
-                  logger.atInfo().log(
-                      "Invocation events (count=%d): %s",
-                      callbackContext.events().size(), callbackContext.events());
-                } catch (Throwable t) {
-                  logger.atWarning().withCause(t).log("BeforeModel logging error");
-                }
-                return Maybe.empty();
-              })
-          .afterModelCallback(
-              (callbackContext, llmResponse) -> {
-                try {
-                  String content =
-                      llmResponse.content().map(Object::toString).orElse("<empty content>");
-                  logger.atInfo().log("AfterModel content=%s", content);
-                  llmResponse
-                      .errorMessage()
-                      .ifPresent(
-                          error ->
-                              logger.atInfo().log(
-                                  "AfterModel errorMessage=%s", error.replace("\n", "\\n")));
-                } catch (Throwable t) {
-                  logger.atWarning().withCause(t).log("AfterModel logging error");
-                }
-                return Maybe.empty();
-              })
+          .beforeModelCallback((callbackContext, llmRequest) -> {
+            try {
+              logger.atInfo().log(
+                  "Invocation events (count=%d): %s",
+                  callbackContext.events().size(), callbackContext.events());
+            } catch (Throwable t) {
+              logger.atWarning().withCause(t).log("BeforeModel logging error");
+            }
+            return Maybe.empty();
+          })
+          .afterModelCallback((callbackContext, llmResponse) -> {
+            try {
+              String content =
+                  llmResponse.content().map(Object::toString).orElse("<empty content>");
+              logger.atInfo().log("AfterModel content=%s", content);
+              llmResponse
+                  .errorMessage()
+                  .ifPresent(error ->
+                      logger.atInfo().log(
+                          "AfterModel errorMessage=%s", error.replace("\n", "\\n")));
+            } catch (Throwable t) {
+              logger.atWarning().withCause(t).log("AfterModel logging error");
+            }
+            return Maybe.empty();
+          })
           .tools(ImmutableList.of(FunctionTool.create(Agent.class, "checkPrime")))
           .build();
 

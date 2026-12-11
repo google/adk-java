@@ -21,6 +21,9 @@ ADK runtime.
 -   Maven 3.9+
 -   Node.js 18+ with `npx` available (for
     `@modelcontextprotocol/server-filesystem`)
+-   A Google Cloud project with Vertex AI enabled, set as `PROJECT` in
+    `McpFilesystemRun.java`
+-   Application Default Credentials (`gcloud auth application-default login`)
 
 `npx` downloads the MCP filesystem server on first run. Subsequent executions
 reuse the cached package, so expect a longer startup time the first time you run
@@ -28,19 +31,16 @@ the sample.
 
 ## Build and Run
 
-Set the Gemini environment variables and launch the interactive session from
-this directory. One command compiles and runs the sample:
+Launch the interactive session from this directory. One command compiles and
+runs the sample:
 
 ```bash
-export GOOGLE_GENAI_USE_VERTEXAI=FALSE
-export GOOGLE_API_KEY=your_api_key
 mvn clean compile exec:java
 ```
 
 The runner sends an initial prompt asking the agent to list files. To explore
-additional operations, reuse the same environment and pass the `--run-extended`
-argument (you can keep `clean compile` if you want compilation and execution in
-a single step):
+additional operations, pass the `--run-extended` argument (you can keep
+`clean compile` if you want compilation and execution in a single step):
 
 ```bash
 mvn clean compile exec:java -Dexec.args="--run-extended"
@@ -50,17 +50,12 @@ If you prefer to launch (and build) the sample while staying in the `google_adk`
 root, point Maven at this module’s POM and again use a single command:
 
 ```bash
-export GOOGLE_GENAI_USE_VERTEXAI=FALSE
-export GOOGLE_API_KEY=your_api_key
 mvn -f examples/mcpfilesystem/pom.xml clean compile exec:java
 ```
 
-To run the extended sequence from the repo root, reuse the same environment
-variables and pass `--run-extended`:
+To run the extended sequence from the repo root, pass `--run-extended`:
 
 ```bash
-export GOOGLE_GENAI_USE_VERTEXAI=FALSE
-export GOOGLE_API_KEY=your_api_key
 mvn -f examples/mcpfilesystem/pom.xml clean compile exec:java -Dexec.args="--run-extended"
 ```
 

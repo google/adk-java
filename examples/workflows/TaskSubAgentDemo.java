@@ -22,12 +22,15 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
 import com.google.adk.flows.llmflows.Functions;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.tools.Annotations;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
@@ -48,14 +51,16 @@ import org.jspecify.annotations.Nullable;
  */
 public final class TaskSubAgentDemo {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /**
    * Builds a workflow with the coordinator as its only node, running every agent on {@code model}.
    * A task sub-agent runs as a tool only when its parent runs as a workflow node.
    */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     FoodDelivery delivery = new FoodDelivery();
     LlmAgent coordinator =
         LlmAgent.builder()
@@ -79,29 +84,32 @@ public final class TaskSubAgentDemo {
   /**
    * Runs a conversation in which the user orders food and then pays, printing each message and tool
    * call and approving any tool call that asks. It calls Gemini, so it needs the credentials the
-   * README describes; the first argument, if any, overrides the model.
+   * README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("task_sub_agent").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    Deque<String> replies =
-        new ArrayDeque<>(
-            ImmutableList.of(
-                "I want 4 pizzas and 2 salads.",
-                "That's everything.",
-                "My credit card is 1234-5678-9012-3456 and my CVV is 123."));
-    Content message = Content.fromParts(Part.fromText(replies.removeFirst()));
-    while (message != null) {
-      String confirmationId = send(runner, sessionId, message);
-      // Approves a pending confirmation request, or else sends the next reply.
-      if (confirmationId != null) {
-        message = approval(confirmationId);
-      } else {
-        String reply = replies.poll();
-        message = reply == null ? null : Content.fromParts(Part.fromText(reply));
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("task_sub_agent").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      Deque<String> replies =
+          new ArrayDeque<>(
+              ImmutableList.of(
+                  "I want 4 pizzas and 2 salads.",
+                  "That's everything.",
+                  "My credit card is 1234-5678-9012-3456 and my CVV is 123."));
+      Content message = Content.fromParts(Part.fromText(replies.removeFirst()));
+      while (message != null) {
+        String confirmationId = send(runner, sessionId, message);
+        // Approves a pending confirmation request, or else sends the next reply.
+        if (confirmationId != null) {
+          message = approval(confirmationId);
+        } else {
+          String reply = replies.poll();
+          message = reply == null ? null : Content.fromParts(Part.fromText(reply));
+        }
       }
     }
   }
@@ -147,7 +155,7 @@ public final class TaskSubAgentDemo {
     return Content.fromParts(Part.builder().functionResponse(response).build());
   }
 
-  private static LlmAgent orderCollectorAgent(String model, FoodDelivery delivery) {
+  private static LlmAgent orderCollectorAgent(BaseLlm model, FoodDelivery delivery) {
     return LlmAgent.builder()
         .name("order_collector")
         .model(model)
@@ -170,7 +178,7 @@ public final class TaskSubAgentDemo {
         .build();
   }
 
-  private static LlmAgent paymentCollectorAgent(String model) {
+  private static LlmAgent paymentCollectorAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("payment_collector")
         .model(model)

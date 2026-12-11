@@ -49,9 +49,9 @@ of them port an adk-python sample.
 
 -   Java 17+
 -   Maven 3.9+
--   For the samples that call Gemini, credentials for the Gemini API
-    (`GOOGLE_API_KEY`) or Vertex AI (`GOOGLE_GENAI_USE_VERTEXAI=true`,
-    `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`)
+-   For the samples that call Gemini, a Google Cloud project with Vertex AI
+    enabled, set as `PROJECT` in the sample, and Application Default Credentials
+    (`gcloud auth application-default login`)
 
 ## Build and Run
 
@@ -62,11 +62,5 @@ sample, pass its main class:
 mvn compile exec:java -Dexec.mainClass=com.example.workflows.RouteWorkflow
 ```
 
-The samples that call Gemini use `gemini-3.8-flash`, except
-`SingleTurnSubAgentDemo`, which uses `gemini-4-argon`. To try another model, pass
-its name:
-
-```bash
-mvn compile exec:java -Dexec.mainClass=com.example.workflows.RouteWorkflow \
-    -Dexec.args="<model name>"
-```
+The samples that call Gemini create `gemini-4-hydrogen` on Vertex AI in their
+`main` method. To try another model, change the model name there.

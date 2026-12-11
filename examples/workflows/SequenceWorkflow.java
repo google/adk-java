@@ -18,8 +18,11 @@ package com.example.workflows;
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.Workflow;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 
@@ -29,11 +32,13 @@ import com.google.genai.types.Part;
  */
 public final class SequenceWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /** Builds the workflow, with both agents on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     return Workflow.builder()
         .name("sequence")
         .edges(g -> g.fromStart().chain(generateFruitAgent(model), generateBenefitAgent(model)))
@@ -42,26 +47,29 @@ public final class SequenceWorkflow {
 
   /**
    * Runs the workflow once and prints each agent's answer. It calls Gemini, so it needs the
-   * credentials the README describes; the first argument, if any, overrides the model.
+   * credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("sequence").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    // The workflow needs no input, so any message starts it.
-    runner
-        .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText("go")))
-        .blockingForEach(event -> {
-          String text = event.stringifyContent();
-          if (!text.isBlank()) {
-            System.out.println("[" + event.author() + "] " + text);
-          }
-        });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("sequence").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      // The workflow needs no input, so any message starts it.
+      runner
+          .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText("go")))
+          .blockingForEach(event -> {
+            String text = event.stringifyContent();
+            if (!text.isBlank()) {
+              System.out.println("[" + event.author() + "] " + text);
+            }
+          });
+    }
   }
 
-  private static LlmAgent generateFruitAgent(String model) {
+  private static LlmAgent generateFruitAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("generate_fruit_agent")
         .model(model)
@@ -71,7 +79,7 @@ public final class SequenceWorkflow {
         .build();
   }
 
-  private static LlmAgent generateBenefitAgent(String model) {
+  private static LlmAgent generateBenefitAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("generate_benefit_agent")
         .model(model)

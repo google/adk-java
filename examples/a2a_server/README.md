@@ -33,12 +33,12 @@ You can build the project using Maven:
 mvn clean install
 ```
 
-The Java server can be started using `mvn` as follow (don't forget to set your
-GOOGLE_API_KEY before running the service):
+The agent calls Gemini on Vertex AI. Before you start the server, set `PROJECT`
+in `Agent.java` to your Google Cloud project and sign in with Application
+Default Credentials (`gcloud auth application-default login`). Then start it
+with `mvn`:
 
 ```bash
-export GOOGLE_API_KEY=<YOUR_API_KEY>
-
 cd examples/a2a_server
 mvn quarkus:dev
 ```

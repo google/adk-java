@@ -21,11 +21,14 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.tools.Annotations;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.Part;
@@ -44,15 +47,16 @@ import java.util.Map;
  */
 public final class SingleTurnSubAgentDemo {
 
-  // Avoid gemini-3.8-flash, which often keeps calling check_phone_price instead of answering.
-  private static final String DEFAULT_MODEL = "gemini-4-argon";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /**
    * Builds a workflow with the sales assistant as its only node, running both agents on {@code
    * model}. A single-turn sub-agent runs as a tool only when its parent runs as a workflow node.
    */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     LlmAgent salesAssistant =
         LlmAgent.builder()
             .name("root_agent")
@@ -75,21 +79,23 @@ public final class SingleTurnSubAgentDemo {
 
   /**
    * Runs one recommendation request and prints each message and tool call. It calls Gemini and
-   * requires the credentials described in the README; the first argument, if any, overrides the
-   * model.
+   * requires the credentials described in the README.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("single_turn_sub_agent").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    Content message =
-        Content.fromParts(
-            Part.fromText(
-                "I need a phone mostly for gaming. I have about $1000 to spend, and I prefer large"
-                    + " phones."));
-    runner.runAsync(USER_ID, sessionId, message).blockingForEach(SingleTurnSubAgentDemo::print);
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("single_turn_sub_agent").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      Content message =
+          Content.fromParts(
+              Part.fromText(
+                  "I need a phone mostly for gaming. I have about $1000 to spend, and I prefer"
+                      + " large phones."));
+      runner.runAsync(USER_ID, sessionId, message).blockingForEach(SingleTurnSubAgentDemo::print);
+    }
   }
 
   /** Prints the agent's text and each tool call in the event. */
@@ -112,7 +118,7 @@ public final class SingleTurnSubAgentDemo {
     }
   }
 
-  private static LlmAgent phoneRecommenderAgent(String model) {
+  private static LlmAgent phoneRecommenderAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("phone_recommender")
         .model(model)

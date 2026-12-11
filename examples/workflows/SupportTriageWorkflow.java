@@ -20,6 +20,8 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.apps.App;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.tools.Annotations;
 import com.google.adk.tools.FunctionTool;
@@ -30,6 +32,7 @@ import com.google.adk.workflow.Route;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -43,7 +46,9 @@ import java.util.Map;
  */
 public final class SupportTriageWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /**
@@ -51,7 +56,7 @@ public final class SupportTriageWorkflow {
    * customer's account ID from the {@code account_id} session state key, so pass it with each
    * request.
    */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     LlmAgent billing = billingAgent(model);
     LlmAgent tech = techAgent(model);
     LlmAgent summarize = summaryAgent(model);
@@ -80,31 +85,33 @@ public final class SupportTriageWorkflow {
 
   /**
    * Runs the workflow on one request from a signed-in customer and prints what each node said. It
-   * calls Gemini, so it needs the credentials the README describes; the first argument, if any,
-   * overrides the model.
+   * calls Gemini, so it needs the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("support_triage").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    Content request =
-        Content.fromParts(Part.fromText("I was charged twice for my subscription this month."));
-    // The support app knows who is signed in, so it passes the account ID as session state.
-    Map<String, Object> account = ImmutableMap.of("account_id", "ACC-1042");
-    runner
-        .runAsync(USER_ID, sessionId, request, RunConfig.builder().build(), account)
-        .blockingForEach(event -> {
-          String text = event.stringifyContent();
-          // Skips the specialists' tool calls and results, printing only what nodes said.
-          if (!text.isBlank()
-              && event.functionCalls().isEmpty()
-              && event.functionResponses().isEmpty()) {
-            System.out.println(
-                "[" + event.nodeInfo().map(NodeInfo::path).orElse(null) + "] " + text);
-          }
-        });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("support_triage").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      Content request =
+          Content.fromParts(Part.fromText("I was charged twice for my subscription this month."));
+      // The support app knows who is signed in, so it passes the account ID as session state.
+      Map<String, Object> account = ImmutableMap.of("account_id", "ACC-1042");
+      runner
+          .runAsync(USER_ID, sessionId, request, RunConfig.builder().build(), account)
+          .blockingForEach(event -> {
+            String text = event.stringifyContent();
+            // Skips the specialists' tool calls and results, printing only what nodes said.
+            if (!text.isBlank()
+                && event.functionCalls().isEmpty()
+                && event.functionResponses().isEmpty()) {
+              System.out.println(
+                  "[" + event.nodeInfo().map(NodeInfo::path).orElse(null) + "] " + text);
+            }
+          });
+    }
   }
 
   /** A charge on a customer's account. */
@@ -161,7 +168,7 @@ public final class SupportTriageWorkflow {
     return null;
   }
 
-  private static LlmAgent classifierAgent(String model) {
+  private static LlmAgent classifierAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("classifier")
         .model(model)
@@ -172,7 +179,7 @@ public final class SupportTriageWorkflow {
         .build();
   }
 
-  private static LlmAgent billingAgent(String model) {
+  private static LlmAgent billingAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("billing")
         .model(model)
@@ -188,7 +195,7 @@ public final class SupportTriageWorkflow {
         .build();
   }
 
-  private static LlmAgent techAgent(String model) {
+  private static LlmAgent techAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("tech")
         .model(model)
@@ -205,7 +212,7 @@ public final class SupportTriageWorkflow {
         .build();
   }
 
-  private static LlmAgent summaryAgent(String model) {
+  private static LlmAgent summaryAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("summary")
         .model(model)

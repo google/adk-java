@@ -35,23 +35,22 @@ until you reload. Sessions are kept in memory until the app stops.
 -   A Google Cloud project with Vertex AI enabled, and Application Default
     Credentials (`gcloud auth application-default login`).
 
-The app uses Vertex AI by default. Set `GOOGLE_CLOUD_PROJECT`, and optionally
-`GOOGLE_CLOUD_LOCATION` (default `global`) and `GEMINI_MODEL`. To use the Gemini
-Developer API instead, set `GOOGLE_GENAI_USE_VERTEXAI=false` and
-`GOOGLE_API_KEY`.
+The app calls `gemini-4-hydrogen` on Vertex AI. Set
+`spring.ai.google.genai.project-id` in
+`src/main/resources/application.properties` to your project ID; the same file
+sets the model and location.
 
 ## Run
 
 From the repository root:
 
 ```bash
-export GOOGLE_CLOUD_PROJECT=your-project-id
 ./mvnw install -DskipTests -pl examples/spring_chat_advanced -am
 ./mvnw spring-boot:run -pl examples/spring_chat_advanced
 ```
 
 Then open http://localhost:8080 and ask, for example, "When do orders 1001 and
 1002 arrive?". The chat endpoint has no authentication, so the app listens on
-`localhost` only, which keeps other machines out. Set `SERVER_ADDRESS=0.0.0.0`
-to accept connections from other hosts. Don't expose it beyond a trusted
-environment without adding authentication.
+`localhost` only, which keeps other machines out. Set `server.address=0.0.0.0`
+in `application.properties` to accept connections from other hosts. Don't expose
+it beyond a trusted environment without adding authentication.

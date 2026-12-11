@@ -23,6 +23,7 @@ import com.google.adk.events.Event;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.common.collect.ImmutableList;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
@@ -34,6 +35,9 @@ import java.util.concurrent.TimeUnit;
 
 /** Main class to demonstrate running the A2A agent with sequential inputs. */
 public final class A2AAgentRun {
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private final String userId;
   private final String sessionId;
   private final Runner runner;
@@ -91,17 +95,28 @@ public final class A2AAgentRun {
 
   public static void main(String[] args) {
     String primeAgentUrl = args.length > 0 ? args[0] : "http://localhost:8081/a2a/remote/v1";
-    BaseAgent agent = A2AAgent.createRootAgent(primeAgentUrl);
-    A2AAgentRun a2aRun = new A2AAgentRun(agent);
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      BaseAgent agent = A2AAgent.createRootAgent(primeAgentUrl, client);
+      A2AAgentRun a2aRun = new A2AAgentRun(agent);
 
-    List<Event> events =
-        a2aRun.run("Roll a dice of 6 sides.").toList().timeout(90, TimeUnit.SECONDS).blockingGet();
+      List<Event> events =
+          a2aRun
+              .run("Roll a dice of 6 sides.")
+              .toList()
+              .timeout(90, TimeUnit.SECONDS)
+              .blockingGet();
 
-    events.forEach(A2AAgentRun::printOutEvent);
+      events.forEach(A2AAgentRun::printOutEvent);
 
-    events =
-        a2aRun.run("Is this a prime number?").toList().timeout(90, TimeUnit.SECONDS).blockingGet();
+      events =
+          a2aRun
+              .run("Is this a prime number?")
+              .toList()
+              .timeout(90, TimeUnit.SECONDS)
+              .blockingGet();
 
-    events.forEach(A2AAgentRun::printOutEvent);
+      events.forEach(A2AAgentRun::printOutEvent);
+    }
   }
 }

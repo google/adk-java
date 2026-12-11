@@ -18,13 +18,13 @@ package com.example.contextcaching;
 import com.google.adk.agents.ContextCacheConfig;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
+import com.google.adk.models.Gemini;
 import com.google.common.collect.ImmutableList;
+import com.google.genai.Client;
 import java.time.Duration;
 
 /** A weather assistant whose large, shared instruction makes it a good fit for context caching. */
 public final class ContextCachingAgent {
-
-  static final String DEFAULT_MODEL = "gemini-3.8-flash";
 
   /**
    * The shortest TTL Vertex AI accepts, so the demo can let the cache expire and create it again.
@@ -40,13 +40,14 @@ public final class ContextCachingAgent {
 
   private ContextCachingAgent() {}
 
-  /** Returns an app that enables context caching for all its agents. */
-  public static App createApp(String model) {
+  /** Returns an app that runs its agent through {@code client} and caches the agent's context. */
+  public static App createApp(Client client) {
     LlmAgent agent =
         LlmAgent.builder()
             .name("weather_assistant")
             .description("Answers weather questions from a large shared reference.")
-            .model(model)
+            // Not gemini-4-hydrogen, which does not support explicit context caching.
+            .model(new Gemini("gemini-3.8-flash", client))
             .instruction(WEATHER_REFERENCE)
             .build();
     return App.builder()

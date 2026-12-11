@@ -22,6 +22,8 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.Node;
@@ -29,6 +31,7 @@ import com.google.adk.workflow.Route;
 import com.google.adk.workflow.Workflow;
 import com.google.common.base.CharMatcher;
 import com.google.common.base.Splitter;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import java.util.Locale;
@@ -40,7 +43,9 @@ import java.util.Locale;
  */
 public final class MessageTriageWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /** The characters the model may wrap a label in. */
@@ -48,7 +53,7 @@ public final class MessageTriageWorkflow {
       CharMatcher.whitespace().or(CharMatcher.anyOf("\"'."));
 
   /** Builds the workflow, with the classifier on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     return Workflow.builder()
         .name("routing_workflow")
         .edges(g ->
@@ -72,25 +77,28 @@ public final class MessageTriageWorkflow {
 
   /**
    * Runs the workflow on one message and prints each reply. It calls Gemini, so it needs the
-   * credentials the README describes; the first argument, if any, overrides the model.
+   * credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("routing_workflow").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    Content message =
-        Content.fromParts(
-            Part.fromText("The app crashes when I open my order, and my parcel is late."));
-    runner
-        .runAsync(USER_ID, sessionId, message)
-        .blockingForEach(event -> {
-          String text = event.stringifyContent();
-          if (!text.isBlank()) {
-            System.out.println("[" + event.author() + "] " + text);
-          }
-        });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("routing_workflow").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      Content message =
+          Content.fromParts(
+              Part.fromText("The app crashes when I open my order, and my parcel is late."));
+      runner
+          .runAsync(USER_ID, sessionId, message)
+          .blockingForEach(event -> {
+            String text = event.stringifyContent();
+            if (!text.isBlank()) {
+              System.out.println("[" + event.author() + "] " + text);
+            }
+          });
+    }
   }
 
   /** Emits a route for each label in the classifier's answer; several routes fan out. */
@@ -118,7 +126,7 @@ public final class MessageTriageWorkflow {
                 .build());
   }
 
-  private static LlmAgent processMessageAgent(String model) {
+  private static LlmAgent processMessageAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("process_message")
         .model(model)

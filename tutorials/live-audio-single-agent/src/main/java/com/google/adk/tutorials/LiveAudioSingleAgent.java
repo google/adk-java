@@ -17,17 +17,30 @@ package com.google.adk.tutorials;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.models.Gemini;
 import com.google.adk.tools.Annotations.Schema;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.web.AdkWebServer;
+import com.google.genai.Client;
 import java.util.Map;
 
 public class LiveAudioSingleAgent {
 
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   public static final BaseAgent WEATHER_AGENT =
       LlmAgent.builder()
           .name("weather_agent")
-          .model("gemini-2.0-flash-live-001")
+          // The Live API is served from regional locations, not global.
+          .model(
+              new Gemini(
+                  "gemini-3.8-live",
+                  Client.builder()
+                      .enterprise(true)
+                      .project(PROJECT)
+                      .location("us-central1")
+                      .build()))
           .description("A helpful weather assistant that provides weather information.")
           .instruction(
               "You are a friendly weather assistant. When users ask about weather, you MUST call"
@@ -88,17 +101,16 @@ public class LiveAudioSingleAgent {
 
     String normalizedLocation = location.toLowerCase().trim();
 
-    return weatherData.computeIfAbsent(
+    return weatherData.getOrDefault(
         normalizedLocation,
-        unused ->
-            Map.of(
-                "status",
-                "error",
-                "report",
-                String.format(
-                    "Weather information for '%s' is not available. Try New York, London, Tokyo,"
-                        + " or Sydney.",
-                    location)));
+        Map.of(
+            "status",
+            "error",
+            "report",
+            String.format(
+                "Weather information for '%s' is not available. Try New York, London, Tokyo,"
+                    + " or Sydney.",
+                location)));
   }
 
   public static void main(String[] args) {

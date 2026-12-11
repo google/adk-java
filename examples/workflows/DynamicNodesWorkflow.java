@@ -19,12 +19,15 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -38,11 +41,13 @@ import java.util.Map;
  */
 public final class DynamicNodesWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /** Builds the workflow, with both agents on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     LlmAgent generateHeadline = generateHeadlineAgent(model);
     LlmAgent evaluateHeadline = evaluateHeadlineAgent(model);
     Node orchestrate =
@@ -61,26 +66,28 @@ public final class DynamicNodesWorkflow {
 
   /**
    * Runs the workflow on one topic and prints each headline, each grade, and the result. It calls
-   * Gemini, so it needs the credentials the README describes; the first argument, if any, overrides
-   * the model.
+   * Gemini, so it needs the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("dynamic_nodes").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    runner
-        .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText("flower")))
-        .blockingForEach(event -> {
-          String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
-          String text = event.stringifyContent();
-          if (!text.isBlank()) {
-            System.out.println("[" + path + "] " + text);
-          } else {
-            event.output().ifPresent(output -> System.out.println("[" + path + "] " + output));
-          }
-        });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("dynamic_nodes").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      runner
+          .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText("flower")))
+          .blockingForEach(event -> {
+            String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
+            String text = event.stringifyContent();
+            if (!text.isBlank()) {
+              System.out.println("[" + path + "] " + text);
+            } else {
+              event.output().ifPresent(output -> System.out.println("[" + path + "] " + output));
+            }
+          });
+    }
   }
 
   /**
@@ -103,7 +110,7 @@ public final class DynamicNodesWorkflow {
     return headline;
   }
 
-  private static LlmAgent generateHeadlineAgent(String model) {
+  private static LlmAgent generateHeadlineAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("generate_headline")
         .model(model)
@@ -118,7 +125,7 @@ public final class DynamicNodesWorkflow {
         .build();
   }
 
-  private static LlmAgent evaluateHeadlineAgent(String model) {
+  private static LlmAgent evaluateHeadlineAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("evaluate_headline")
         .model(model)

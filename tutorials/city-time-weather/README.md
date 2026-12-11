@@ -2,10 +2,14 @@
 
 A tutorial demonstrating how to build an AI agent that provides current time and weather information for cities using the Google ADK (Agent Development Kit). The agent can answer questions like "What time is it in New York?"
 
-## Setup API Key
+## Set Up Vertex AI
+
+The agent calls `gemini-4-hydrogen` on Vertex AI. Set `PROJECT` in
+`CityTimeWeather.java` to a Google Cloud project with Vertex AI enabled, and
+sign in with Application Default Credentials:
 
 ```shell
-GEMINI_API_KEY={YOUR-KEY}
+gcloud auth application-default login
 ```
 
 ## Go to example directory
@@ -23,10 +27,11 @@ This tutorial demonstrates two different agent loading approaches:
 Automatically discovers agents with `ROOT_AGENT` fields in compiled classes:
 
 ```shell
-mvn exec:java -Dadk.agents.source-dir=$PWD
+mvn compile exec:java -Dadk.agents.source-dir=$PWD
 ```
 
 This approach:
+
 - Uses Spring Boot to start `AdkWebServer` directly
 - `CompiledAgentLoader` scans `target/classes` for `ROOT_AGENT` fields
 - Automatically loads the `CityTimeWeather.ROOT_AGENT`
@@ -36,11 +41,13 @@ This approach:
 Explicitly provides pre-created agent instances:
 
 With custom port:
+
 ```shell
-mvn exec:java -Dexec.mainClass="com.google.adk.tutorials.CityTimeWeather" -Dserver.port=8081
+mvn compile exec:java -Dexec.mainClass="com.google.adk.tutorials.CityTimeWeather" -Dserver.port=8081
 ```
 
 This approach:
+
 - Calls `CityTimeWeather.main()` which executes `AdkWebServer.start(ROOT_AGENT)`
 - Directly provides the agent instance programmatically
 - Uses `AgentStaticLoader` with the provided agent
@@ -48,6 +55,7 @@ This approach:
 ## Usage
 
 Once running, you can interact with the agent through:
+
 - Web interface: `http://localhost:8080`
 - API endpoints for city time and weather queries
 - Agent name: `multi_tool_agent`

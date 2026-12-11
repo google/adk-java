@@ -24,11 +24,14 @@ import com.google.adk.classifiers.ClassifierNode;
 import com.google.adk.classifiers.LlmClassifier;
 import com.google.adk.classifiers.Question;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import java.text.NumberFormat;
@@ -43,12 +46,14 @@ import java.util.Map;
  */
 public final class ClassifierNodeWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
   private static final String URGENCY_KEY = "urgency_answer";
 
   /** Builds the workflow using {@code model} for the classifier and both agents. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     // Any Classifier works here, such as a dedicated decision model.
     Classifier classifier = LlmClassifier.builder().model(model).build();
     ClassifierNode triage =
@@ -106,31 +111,33 @@ public final class ClassifierNodeWorkflow {
 
   /**
    * Runs the workflow on four tickets, each in its own session, and prints each reply. It calls
-   * Gemini, so it needs the credentials the README describes; the first argument, if any, overrides
-   * the model.
+   * Gemini, so it needs the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("classifier_node").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    ImmutableList<String> tickets =
-        ImmutableList.of(
-            "My invoice charged me twice this month.",
-            "The checkout API returns 500 for every request and production is down.",
-            "There is a typo on the pricing page.",
-            "Do you have a dark mode?");
-    for (String ticket : tickets) {
-      System.out.println("\n=== " + ticket);
-      String sessionId =
-          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-      runner
-          .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(ticket)))
-          .blockingForEach(event -> {
-            String text = event.stringifyContent();
-            if (!text.isBlank()) {
-              System.out.println("[" + event.author() + "] " + text);
-            }
-          });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("classifier_node").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      ImmutableList<String> tickets =
+          ImmutableList.of(
+              "My invoice charged me twice this month.",
+              "The checkout API returns 500 for every request and production is down.",
+              "There is a typo on the pricing page.",
+              "Do you have a dark mode?");
+      for (String ticket : tickets) {
+        System.out.println("\n=== " + ticket);
+        String sessionId =
+            runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+        runner
+            .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(ticket)))
+            .blockingForEach(event -> {
+              String text = event.stringifyContent();
+              if (!text.isBlank()) {
+                System.out.println("[" + event.author() + "] " + text);
+              }
+            });
+      }
     }
   }
 
@@ -159,7 +166,7 @@ public final class ClassifierNodeWorkflow {
         .build();
   }
 
-  private static LlmAgent billingAgent(String model) {
+  private static LlmAgent billingAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("billing_agent")
         .model(model)
@@ -169,7 +176,7 @@ public final class ClassifierNodeWorkflow {
         .build();
   }
 
-  private static LlmAgent faqAgent(String model) {
+  private static LlmAgent faqAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("faq_agent")
         .model(model)

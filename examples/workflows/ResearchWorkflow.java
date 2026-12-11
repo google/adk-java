@@ -19,6 +19,8 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.tools.GoogleSearchTool;
 import com.google.adk.workflow.FunctionNodes;
@@ -29,6 +31,7 @@ import com.google.adk.workflow.Route;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -45,7 +48,9 @@ import org.jspecify.annotations.Nullable;
  */
 public final class ResearchWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
   private static final String BRIEF_KEY = "brief";
   private static final String REVIEW_KEY = "review";
@@ -53,7 +58,7 @@ public final class ResearchWorkflow {
   private static final String DOCS_NOTES_KEY = "docs_notes";
 
   /** Builds the workflow, with every agent on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     Node saveQuestion =
         FunctionNodes.of("save_question", String.class, Void.class, ResearchWorkflow::saveQuestion);
     Node briefPublisher =
@@ -78,30 +83,31 @@ public final class ResearchWorkflow {
 
   /**
    * Runs the workflow on one question and prints each step's text and the published brief. It calls
-   * Gemini, so it needs the credentials the README describes; the first argument, if any, overrides
-   * the model.
+   * Gemini, so it needs the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("research").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    Content question =
-        Content.fromParts(Part.fromText("Should a small team adopt Kotlin Multiplatform?"));
-    runner
-        .runAsync(USER_ID, sessionId, question)
-        .blockingForEach(
-            event -> {
-              String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
-              String text = event.stringifyContent();
-              if (!text.isBlank()) {
-                System.out.println("[" + path + "] " + text);
-              }
-              if (Objects.equals(path, "research@1/publisher@1")) {
-                event.output().ifPresent(brief -> System.out.println("\nBrief: " + brief));
-              }
-            });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("research").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      Content question =
+          Content.fromParts(Part.fromText("Should a small team adopt Kotlin Multiplatform?"));
+      runner
+          .runAsync(USER_ID, sessionId, question)
+          .blockingForEach(event -> {
+            String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
+            String text = event.stringifyContent();
+            if (!text.isBlank()) {
+              System.out.println("[" + path + "] " + text);
+            }
+            if (Objects.equals(path, "research@1/publisher@1")) {
+              event.output().ifPresent(brief -> System.out.println("\nBrief: " + brief));
+            }
+          });
+    }
   }
 
   /** Stores the user's question in state, where the planner, writer and reviewer read it. */
@@ -146,7 +152,7 @@ public final class ResearchWorkflow {
         });
   }
 
-  private static LlmAgent plannerAgent(String model) {
+  private static LlmAgent plannerAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("planner")
         .model(model)
@@ -164,7 +170,7 @@ public final class ResearchWorkflow {
         .build();
   }
 
-  private static LlmAgent webResearcherAgent(String model) {
+  private static LlmAgent webResearcherAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("web_researcher")
         .model(model)
@@ -178,7 +184,7 @@ public final class ResearchWorkflow {
         .build();
   }
 
-  private static LlmAgent docsResearcherAgent(String model) {
+  private static LlmAgent docsResearcherAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("docs_researcher")
         .model(model)
@@ -192,7 +198,7 @@ public final class ResearchWorkflow {
         .build();
   }
 
-  private static LlmAgent writerAgent(String model) {
+  private static LlmAgent writerAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("writer")
         .model(model)
@@ -232,7 +238,7 @@ public final class ResearchWorkflow {
           .required("verdict", "feedback")
           .build();
 
-  private static LlmAgent reviewerAgent(String model) {
+  private static LlmAgent reviewerAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("reviewer")
         .model(model)

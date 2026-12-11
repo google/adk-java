@@ -24,7 +24,8 @@ returns `structuredContent` and repeats it as text, so the callback keeps only
 
 -   Java 17+
 -   Maven 3.9+
--   A Google Cloud project with the BigQuery and Vertex AI APIs enabled
+-   A Google Cloud project with the BigQuery and Vertex AI APIs enabled, set as
+    `PROJECT` in `McpFullResultRun.java`
 -   The MCP Tool User role (`roles/mcp.toolUser`) on that project, as the
     [BigQuery MCP server guide](https://docs.cloud.google.com/bigquery/docs/use-bigquery-mcp)
     describes
@@ -32,14 +33,10 @@ returns `structuredContent` and repeats it as text, so the callback keeps only
 
 ## Build and Run
 
-Set the Gemini and MCP environment variables and run the sample from this
-directory:
+Run the sample from this directory. It calls Gemini on Vertex AI and the
+BigQuery MCP server with your Application Default Credentials:
 
 ```bash
-export GOOGLE_GENAI_USE_VERTEXAI=TRUE
-export GOOGLE_CLOUD_PROJECT=your-project
-export GOOGLE_CLOUD_LOCATION=global
-export MCP_ACCESS_TOKEN=$(gcloud auth application-default print-access-token)
 mvn clean compile exec:java
 ```
 

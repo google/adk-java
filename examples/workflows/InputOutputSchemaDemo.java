@@ -21,10 +21,13 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.Part;
@@ -39,14 +42,16 @@ import java.util.List;
  */
 public final class InputOutputSchemaDemo {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /**
    * Builds a workflow with the weather concierge as its only node, running both agents on {@code
    * model}. A single-turn sub-agent runs as a tool only when its parent runs as a workflow node.
    */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     LlmAgent concierge =
         LlmAgent.builder()
             .name("root_agent")
@@ -65,24 +70,26 @@ public final class InputOutputSchemaDemo {
 
   /**
    * Asks about three cities in separate sessions and prints each message and tool call. It calls
-   * Gemini and requires the credentials described in the README; the first argument, if any,
-   * overrides the model.
+   * Gemini and requires the credentials described in the README.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("input_output_schema").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    ImmutableList<String> questions =
-        ImmutableList.of(
-            "What is the weather in San Jose?",
-            "Can you check the weather for Cupertino?",
-            "What is the weather in Tokyo?");
-    for (String question : questions) {
-      System.out.println("\n=== " + question);
-      String sessionId =
-          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-      Content message = Content.fromParts(Part.fromText(question));
-      runner.runAsync(USER_ID, sessionId, message).blockingForEach(InputOutputSchemaDemo::print);
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("input_output_schema").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      ImmutableList<String> questions =
+          ImmutableList.of(
+              "What is the weather in San Jose?",
+              "Can you check the weather for Cupertino?",
+              "What is the weather in Tokyo?");
+      for (String question : questions) {
+        System.out.println("\n=== " + question);
+        String sessionId =
+            runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+        Content message = Content.fromParts(Part.fromText(question));
+        runner.runAsync(USER_ID, sessionId, message).blockingForEach(InputOutputSchemaDemo::print);
+      }
     }
   }
 
@@ -106,7 +113,7 @@ public final class InputOutputSchemaDemo {
     }
   }
 
-  private static LlmAgent weatherAgent(String model) {
+  private static LlmAgent weatherAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("weather_agent")
         .model(model)

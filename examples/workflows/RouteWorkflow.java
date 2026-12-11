@@ -20,6 +20,8 @@ import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.Node;
@@ -27,6 +29,7 @@ import com.google.adk.workflow.Route;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
@@ -39,11 +42,13 @@ import com.google.genai.types.Type;
  */
 public final class RouteWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /** Builds the workflow, with every agent on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     Node processInput =
         FunctionNodes.of("process_input", String.class, Void.class, RouteWorkflow::processInput);
     Node routeOnCategory =
@@ -66,31 +71,32 @@ public final class RouteWorkflow {
 
   /**
    * Runs the workflow on a question, a statement, and a request, each in its own session, and
-   * prints each reply. It calls Gemini, so it needs the credentials the README describes; the first
-   * argument, if any, overrides the model.
+   * prints each reply. It calls Gemini, so it needs the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("route").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    ImmutableList<String> inputs =
-        ImmutableList.of(
-            "What is the capital of France?",
-            "The weather is very nice today.",
-            "Translate bonjour to english");
-    for (String input : inputs) {
-      System.out.println("\n=== " + input);
-      String sessionId =
-          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-      runner
-          .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(input)))
-          .blockingForEach(
-              event -> {
-                String text = event.stringifyContent();
-                if (!text.isBlank()) {
-                  System.out.println("[" + event.author() + "] " + text);
-                }
-              });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("route").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      ImmutableList<String> inputs =
+          ImmutableList.of(
+              "What is the capital of France?",
+              "The weather is very nice today.",
+              "Translate bonjour to english");
+      for (String input : inputs) {
+        System.out.println("\n=== " + input);
+        String sessionId =
+            runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+        runner
+            .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(input)))
+            .blockingForEach(event -> {
+              String text = event.stringifyContent();
+              if (!text.isBlank()) {
+                System.out.println("[" + event.author() + "] " + text);
+              }
+            });
+      }
     }
   }
 
@@ -131,7 +137,7 @@ public final class RouteWorkflow {
           .required("category")
           .build();
 
-  private static LlmAgent classifyInputAgent(String model) {
+  private static LlmAgent classifyInputAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("classify_input")
         .model(model)
@@ -143,7 +149,7 @@ public final class RouteWorkflow {
         .build();
   }
 
-  private static LlmAgent answerQuestionAgent(String model) {
+  private static LlmAgent answerQuestionAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("answer_question")
         .model(model)
@@ -153,7 +159,7 @@ public final class RouteWorkflow {
         .build();
   }
 
-  private static LlmAgent commentOnStatementAgent(String model) {
+  private static LlmAgent commentOnStatementAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("comment_on_statement")
         .model(model)

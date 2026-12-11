@@ -8,6 +8,11 @@ These examples differ from the
 [google/adk-samples](https://github.com/google/adk-samples) repository, which
 contains more complete end-to-end samples for customers to use or modify.
 
+The examples call Gemini on Vertex AI with Application Default Credentials
+(`gcloud auth application-default login`). Each one sets its Google Cloud
+project in code, or in `application.properties` for the Spring Boot samples:
+replace `your-project-id` with your own project ID before you run it.
+
 -   [`a2a_basic`](a2a_basic/README.md): an ADK agent that calls a remote agent
     over A2A.
 -   [`a2a_server`](a2a_server/README.md): an ADK agent served over A2A with

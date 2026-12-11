@@ -110,21 +110,21 @@ transport-agnostic `a2a/src/...` tree described above.
 
 ### Quick Start
 
-All commands below assume you are in `google_adk`.
+All commands below assume you are in `google_adk`. Both samples call Gemini on
+Vertex AI: set `PROJECT` in `examples/a2a_server`'s `Agent.java` and in
+`examples/a2a_basic/A2AAgentRun.java` to your Google Cloud project, and sign in
+with Application Default Credentials (`gcloud auth application-default login`).
 
 1.  **Start the A2A server sample (`a2a_server`)** (run in its own terminal)
 
     ```bash
-    GOOGLE_API_KEY=your_api_key \
     ./mvnw -f examples/a2a_server/pom.xml quarkus:dev
     ```
 
 2.  **Run the basic client sample (`a2a_basic`)** (from another terminal)
 
     ```bash
-    GOOGLE_GENAI_USE_VERTEXAI=FALSE \
-    GOOGLE_API_KEY=your_api_key \
-    ./mvnw -f examples/a2a_basic/pom.xml exec:java \
+    ./mvnw -f examples/a2a_basic/pom.xml compile exec:java \
      -Dexec.args="http://localhost:9090"
     ```
 
@@ -138,9 +138,7 @@ All commands below assume you are in `google_adk`.
     Background option:
 
     ```bash
-    nohup env GOOGLE_GENAI_USE_VERTEXAI=FALSE \
-     GOOGLE_API_KEY=your_api_key \
-     ./mvnw -f examples/a2a_basic/pom.xml exec:java \
+    nohup ./mvnw -f examples/a2a_basic/pom.xml compile exec:java \
      -Dexec.args="http://localhost:9090" \
      > /tmp/a2a_basic.log 2>&1 & echo $!
     ```

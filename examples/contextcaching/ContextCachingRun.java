@@ -20,6 +20,7 @@ import com.google.adk.events.Event;
 import com.google.adk.models.CacheMetadata;
 import com.google.adk.runner.Runner;
 import com.google.common.collect.ImmutableList;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import java.time.Duration;
@@ -31,6 +32,9 @@ import org.jspecify.annotations.Nullable;
  * Exact turn-by-turn output depends on model latency, since a slow turn can outlast the TTL.
  */
 public final class ContextCachingRun {
+
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
 
   private static final ImmutableList<String> PROMPTS =
       ImmutableList.of(
@@ -49,48 +53,47 @@ public final class ContextCachingRun {
   private ContextCachingRun() {}
 
   public static void main(String[] args) throws InterruptedException {
-    String model = args.length > 0 ? args[0] : ContextCachingAgent.DEFAULT_MODEL;
-    App app = ContextCachingAgent.createApp(model);
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      App app = ContextCachingAgent.createApp(client);
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
 
-    System.out.printf(
-        "Context caching demo on %s, cache TTL %ds.%n",
-        model, ContextCachingAgent.CACHE_TTL.toSeconds());
+      System.out.printf(
+          "Context caching demo, cache TTL %ds.%n", ContextCachingAgent.CACHE_TTL.toSeconds());
 
-    String activeCacheName = null;
-    for (int turn = 0; turn < PROMPTS.size(); turn++) {
-      String prompt = PROMPTS.get(turn);
-      System.out.printf("%n===== Turn %d: %s =====%n", turn + 1, prompt);
-      Event answer =
-          runner
-              .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(prompt)))
-              .blockingLast();
-      System.out.println("assistant> " + answer.stringifyContent().strip());
+      String activeCacheName = null;
+      for (int turn = 0; turn < PROMPTS.size(); turn++) {
+        String prompt = PROMPTS.get(turn);
+        System.out.printf("%n===== Turn %d: %s =====%n", turn + 1, prompt);
+        Event answer =
+            runner
+                .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(prompt)))
+                .blockingLast();
+        System.out.println("assistant> " + answer.stringifyContent().strip());
 
-      CacheMetadata cache = answer.cacheMetadata().orElse(null);
-      if (cache != null) {
-        System.out.printf(
-            "  cache: %s | cachedContents=%d invocationsUsed=%d%n",
-            describe(cache, activeCacheName),
-            cache.contentsCount(),
-            cache.invocationsUsed().orElse(0));
-        activeCacheName = cache.cacheName().orElse(activeCacheName);
-      }
-      answer
-          .usageMetadata()
-          .ifPresent(
-              usage ->
-                  System.out.printf(
-                      "  prompt tokens: %d, served from cache: %d%n",
-                      usage.promptTokenCount().orElse(0),
-                      usage.cachedContentTokenCount().orElse(0)));
+        CacheMetadata cache = answer.cacheMetadata().orElse(null);
+        if (cache != null) {
+          System.out.printf(
+              "  cache: %s | cachedContents=%d invocationsUsed=%d%n",
+              describe(cache, activeCacheName),
+              cache.contentsCount(),
+              cache.invocationsUsed().orElse(0));
+          activeCacheName = cache.cacheName().orElse(activeCacheName);
+        }
+        answer
+            .usageMetadata()
+            .ifPresent(usage ->
+                System.out.printf(
+                    "  prompt tokens: %d, served from cache: %d%n",
+                    usage.promptTokenCount().orElse(0), usage.cachedContentTokenCount().orElse(0)));
 
-      if (turn == EXPIRY_AFTER_TURN) {
-        Duration wait = ContextCachingAgent.CACHE_TTL.plusSeconds(2);
-        System.out.printf("%n... waiting %ds so the cache expires ...%n", wait.toSeconds());
-        Thread.sleep(wait.toMillis());
+        if (turn == EXPIRY_AFTER_TURN) {
+          Duration wait = ContextCachingAgent.CACHE_TTL.plusSeconds(2);
+          System.out.printf("%n... waiting %ds so the cache expires ...%n", wait.toSeconds());
+          Thread.sleep(wait.toMillis());
+        }
       }
     }
   }

@@ -19,12 +19,15 @@ import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.apps.App;
+import com.google.adk.models.BaseLlm;
+import com.google.adk.models.Gemini;
 import com.google.adk.runner.Runner;
 import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.RunNodeConfig;
 import com.google.adk.workflow.Workflow;
+import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 
@@ -35,11 +38,13 @@ import com.google.genai.types.Part;
  */
 public final class UseAsOutputWorkflow {
 
-  private static final String DEFAULT_MODEL = "gemini-3.8-flash";
+  /** Google Cloud project billed for model calls. Replace with your own project ID. */
+  private static final String PROJECT = "your-project-id";
+
   private static final String USER_ID = "user";
 
   /** Builds the workflow, with the agent on {@code model}. */
-  public static Workflow create(String model) {
+  public static Workflow create(BaseLlm model) {
     LlmAgent summarizer = summarizerAgent(model);
     Node orchestrate =
         FunctionNodes.builder(String.class, String.class)
@@ -59,28 +64,31 @@ public final class UseAsOutputWorkflow {
 
   /**
    * Runs the workflow on one sentence and prints what each node produced. It calls Gemini, so it
-   * needs the credentials the README describes; the first argument, if any, overrides the model.
+   * needs the credentials the README describes.
    */
   public static void main(String[] args) {
-    String model = args.length > 0 ? args[0] : DEFAULT_MODEL;
-    App app = App.builder().name("use_as_output").rootNode(create(model)).build();
-    Runner runner = Runner.builder().app(app).build();
-    String sessionId =
-        runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
-    String text =
-        "The quick brown fox jumped over the lazy dog near the riverbank on a warm summer"
-            + " afternoon";
-    runner
-        .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(text)))
-        .blockingForEach(event -> {
-          String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
-          String reply = event.stringifyContent();
-          if (!reply.isBlank()) {
-            System.out.println("[" + path + "] " + reply);
-          } else {
-            event.output().ifPresent(output -> System.out.println("[" + path + "] " + output));
-          }
-        });
+    try (Client client =
+        Client.builder().enterprise(true).project(PROJECT).location("global").build()) {
+      Gemini model = new Gemini("gemini-4-hydrogen", client);
+      App app = App.builder().name("use_as_output").rootNode(create(model)).build();
+      Runner runner = Runner.builder().app(app).build();
+      String sessionId =
+          runner.sessionService().createSession(app.name(), USER_ID).blockingGet().id();
+      String text =
+          "The quick brown fox jumped over the lazy dog near the riverbank on a warm summer"
+              + " afternoon";
+      runner
+          .runAsync(USER_ID, sessionId, Content.fromParts(Part.fromText(text)))
+          .blockingForEach(event -> {
+            String path = event.nodeInfo().map(NodeInfo::path).orElse(null);
+            String reply = event.stringifyContent();
+            if (!reply.isBlank()) {
+              System.out.println("[" + path + "] " + reply);
+            } else {
+              event.output().ifPresent(output -> System.out.println("[" + path + "] " + output));
+            }
+          });
+    }
   }
 
   /** Runs {@code summarizer} on the user's text and makes the summary this node's output. */
@@ -95,7 +103,7 @@ public final class UseAsOutputWorkflow {
     return "final: " + summary;
   }
 
-  private static LlmAgent summarizerAgent(String model) {
+  private static LlmAgent summarizerAgent(BaseLlm model) {
     return LlmAgent.builder()
         .name("summarizer")
         .model(model)

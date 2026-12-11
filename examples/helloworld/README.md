@@ -21,6 +21,9 @@ config-based collection in `../configagent/README.md`.
 
 -   Java 17+
 -   Maven 3.9+
+-   A Google Cloud project with Vertex AI enabled, set as `PROJECT` in
+    `HelloWorldRun.java`
+-   Application Default Credentials (`gcloud auth application-default login`)
 
 ## Build and Run
 
@@ -35,7 +38,7 @@ agent's response. To explore additional prompts, pass the `--run-extended`
 argument:
 
 ```bash
-mvn exec:java -Dexec.args="--run-extended"
+mvn compile exec:java -Dexec.args="--run-extended"
 ```
 
 ## Next Steps

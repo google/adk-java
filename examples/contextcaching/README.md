@@ -37,9 +37,9 @@ Caching only starts once the cached prefix reaches the model's minimum size:
 
 -   Java 17+
 -   Maven 3.9+
--   Credentials for the Gemini API (`GOOGLE_API_KEY`) or Vertex AI
-    (`GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT` and
-    `GOOGLE_CLOUD_LOCATION`)
+-   A Google Cloud project with Vertex AI enabled, set as `PROJECT` in
+    `ContextCachingRun.java`
+-   Application Default Credentials (`gcloud auth application-default login`)
 
 ## Build and Run
 
@@ -47,8 +47,6 @@ Caching only starts once the cached prefix reaches the model's minimum size:
 mvn clean compile exec:java
 ```
 
-The sample uses `gemini-3.8-flash`. To try another model, pass its name:
-
-```bash
-mvn compile exec:java -Dexec.args="<model name>"
-```
+The sample uses `gemini-3.8-flash`, since `gemini-4-hydrogen` does not support
+explicit context caching. To try another model, change the model name in
+`ContextCachingAgent.java`.
