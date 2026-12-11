@@ -46,6 +46,9 @@ public class AgentRunRequest {
    * Optional state delta to merge into the session state before running the agent. This allows
    * updating session state dynamically per request, useful for injecting configuration (e.g.,
    * replay mode settings) without modifying the stored session.
+   *
+   * <p>{@code app:} and {@code user:} keys sent back unchanged from a session read are dropped, and
+   * any other such key is refused with 400, since other sessions read that state.
    */
   @JsonProperty("stateDelta")
   public @Nullable Map<String, Object> stateDelta;

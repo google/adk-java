@@ -35,6 +35,7 @@ import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.io.IOException;
 import java.time.InstantSource;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -84,16 +85,18 @@ public class ExecutionController {
     log.info("Request received for POST /run for session: {}", request.sessionId);
 
     Runner runner = this.runnerService.getRunner(request.appName);
+    // Only a delta with a shared key needs the session's state, so only that one reads it here.
+    Map<String, Object> stateDelta =
+        CallerState.writesSharedState(request.stateDelta)
+            ? sessionScopedDelta(
+                request.stateDelta, loadSession(runner, request.userId, request.sessionId).state())
+            : request.stateDelta;
     try {
 
       RunConfig runConfig = RunConfig.builder().setStreamingMode(StreamingMode.NONE).build();
       Flowable<Event> eventStream =
           runner.runAsync(
-              request.userId,
-              request.sessionId,
-              request.getNewMessage(),
-              runConfig,
-              request.stateDelta);
+              request.userId, request.sessionId, request.getNewMessage(), runConfig, stateDelta);
 
       List<Event> events = Lists.newArrayList(eventStream.blockingIterable());
       log.info("Agent run for session {} generated {} events.", request.sessionId, events.size());
@@ -130,9 +133,14 @@ public class ExecutionController {
     final String sessionId = request.sessionId;
     sseExecutor.execute(() -> {
       Runner runner;
+      Map<String, Object> stateDelta;
       try {
         runner = this.runnerService.getRunner(request.appName);
-        checkSessionExists(runner, request.userId, sessionId);
+        Session session = loadSession(runner, request.userId, sessionId);
+        stateDelta =
+            request.stateDelta == null
+                ? null
+                : sessionScopedDelta(request.stateDelta, session.state());
       } catch (ResponseStatusException e) {
         log.warn(
             "Setup failed for SseEmitter request for session {}: {}", sessionId, e.getMessage());
@@ -154,11 +162,7 @@ public class ExecutionController {
 
       Flowable<Event> eventFlowable =
           runner.runAsync(
-              request.userId,
-              request.sessionId,
-              request.getNewMessage(),
-              runConfig,
-              request.stateDelta);
+              request.userId, request.sessionId, request.getNewMessage(), runConfig, stateDelta);
 
       Disposable disposable =
           eventFlowable
@@ -245,8 +249,26 @@ public class ExecutionController {
     return emitter;
   }
 
-  /** Answers 404 before the stream opens, as ADK Python does, if the session does not exist. */
-  private static void checkSessionExists(Runner runner, String userId, String sessionId) {
+  /**
+   * {@code delta} less the shared keys echoed back unchanged from {@code stored}. Answers 400 if a
+   * shared key is still left, since it would change state other sessions read.
+   */
+  private static Map<String, Object> sessionScopedDelta(
+      Map<String, Object> delta, Map<String, Object> stored) {
+    Map<String, Object> kept = CallerState.withoutEchoedSharedKeys(delta, stored);
+    if (CallerState.writesSharedState(kept)) {
+      log.warn("Refusing a run whose stateDelta changes app- or user-scoped state.");
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, CallerState.SHARED_STATE_DELTA_ERROR);
+    }
+    return kept;
+  }
+
+  /**
+   * Reads the session without its events. Answers 404 before the stream opens, as ADK Python does,
+   * if the session does not exist.
+   */
+  private static Session loadSession(Runner runner, String userId, String sessionId) {
     Session session;
     try {
       session =
@@ -260,13 +282,13 @@ public class ExecutionController {
               .blockingGet();
     } catch (RuntimeException e) {
       // The caller logs the reason, so it names only the exception type, never its message.
-      // The caller catches only ResponseStatusException; anything else would hold the stream open.
       throw new ResponseStatusException(
           HttpStatus.INTERNAL_SERVER_ERROR, "Session lookup failed: " + e.getClass().getName(), e);
     }
     if (session == null) {
       throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Session not found.");
     }
+    return session;
   }
 
   /** Builds the final SSE event of a failed run, in the shape ADK Python sends. */
