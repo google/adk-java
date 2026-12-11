@@ -22,6 +22,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.AudioTranscriptionConfig;
 import com.google.genai.types.AvatarConfig;
+import com.google.genai.types.ContextWindowCompressionConfig;
 import com.google.genai.types.Modality;
 import com.google.genai.types.SpeechConfig;
 import java.util.Map;
@@ -73,6 +74,9 @@ public abstract class RunConfig {
   public abstract ImmutableList<Modality> responseModalities();
 
   public abstract @Nullable AvatarConfig avatarConfig();
+
+  /** Returns the live context window compression settings, or {@code null} if unset. */
+  public abstract @Nullable ContextWindowCompressionConfig contextWindowCompression();
 
   public abstract boolean saveInputBlobsAsArtifacts();
 
@@ -150,6 +154,7 @@ public abstract class RunConfig {
         .responseModalities(runConfig.responseModalities())
         .speechConfig(runConfig.speechConfig())
         .avatarConfig(runConfig.avatarConfig())
+        .contextWindowCompression(runConfig.contextWindowCompression())
         .outputAudioTranscription(runConfig.outputAudioTranscription())
         .inputAudioTranscription(runConfig.inputAudioTranscription())
         .autoCreateSession(runConfig.autoCreateSession())
@@ -183,6 +188,11 @@ public abstract class RunConfig {
 
     @CanIgnoreReturnValue
     public abstract Builder avatarConfig(@Nullable AvatarConfig avatarConfig);
+
+    /** Configures context window compression for live sessions. */
+    @CanIgnoreReturnValue
+    public abstract Builder contextWindowCompression(
+        @Nullable ContextWindowCompressionConfig contextWindowCompression);
 
     @Deprecated
     @CanIgnoreReturnValue
