@@ -1,5 +1,95 @@
 # Changelog
 
+## [2.0.0](https://github.com/google/adk-java/compare/v1.16.0...v2.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **codeexecutors:** ContainerCodeExecutor now runs each execution in a fresh hardened container by default (no network, read-only rootfs with 64 MiB /tmp, 512 MiB memory, 128 PIDs, 60s timeout, all Linux capabilities dropped). Call setNetworkEnabled(true) to allow network access or setStrictSandbox(false) to restore the previous shared unrestricted container.
+* **agents:** `config_path` in YAML agent configs (`AgentTool` and `sub_agents`) now rejects absolute paths (including paths inside the agent directory), relative paths escaping the parent directory, and symlinks whose target resolves outside the parent directory (for example, Bazel runfiles trees). Previously, in-bounds absolute paths and escaping symlinks loaded without a deprecation warning. In-bounds symlinked config files also now resolve nested relative `config_path` values from the symlink target's canonical directory. Migration: replace absolute `config_path` values with paths relative to the parent config, and keep referenced YAML files (and symlink targets) inside the agent directory rather than symlinking outside it.
+* **dev:** adk.agents.confine-to-source-dir now defaults to true, so CompiledAgentLoader skips compiled class directories whose real path is outside source-dir (including symlinks and out-of-tree build-output-dirs). Set adk.agents.confine-to-source-dir=false to opt out.
+
+### Features
+
+* **a2a:** add a policy for which file URIs reach the model ([f876bbf](https://github.com/google/adk-java/commit/f876bbfe6d0039fc8c6aa9c9cf2e5459aabe9757))
+* **a2a:** allow file URIs that point at the session's own artifacts ([1af9718](https://github.com/google/adk-java/commit/1af971890998ed14f65854d944047a019178d26f))
+* **a2a:** let agents choose which file URIs reach the model ([4c7ff26](https://github.com/google/adk-java/commit/4c7ff26c6a4a968533a8999efa29aefb2bc60348))
+* **codeexecutors:** enable ContainerCodeExecutor strict sandbox by default ([7225159](https://github.com/google/adk-java/commit/722515948565c7c5a4a6486239653c6386ccc1b0))
+* **dev:** confine CompiledAgentLoader to source-dir by default ([e84e8cc](https://github.com/google/adk-java/commit/e84e8cc832aedce598da3c07d06efcb9467d934c))
+* let a file URI policy trust the app's own URI schemes ([e163eba](https://github.com/google/adk-java/commit/e163ebae6160a6ebbcf5d53c81cd6207affd0fd0))
+* let a Runner subclass set the file URI policy ([b0d2b76](https://github.com/google/adk-java/commit/b0d2b76f1884a2ec68c3f618d17c2dccf56795aa))
+* **models:** tag the hosting runtime in tracking headers to Google APIs ([13ce6e3](https://github.com/google/adk-java/commit/13ce6e3d96ebaa9b9ad84198e50ed81e6aab14f3))
+* support Gemini 3.x computer use actions and safety confirmation ([5038674](https://github.com/google/adk-java/commit/5038674a6ee35afa8c1068fdb7acac2d010dcfa0))
+* **telemetry:** trace each model call in a generate_content span ([7a89f3f](https://github.com/google/adk-java/commit/7a89f3fddadadd7a010561113c1a9305b2c2d7a3))
+* **tokt:** upgrade to ADK Kotlin 2.0.0 and map code execution and response scheduling ([8277bea](https://github.com/google/adk-java/commit/8277beaac531d67246715149cb76e12c7ee0bb99))
+* upgrade google-genai to 2.7.0 ([daa5eba](https://github.com/google/adk-java/commit/daa5eba5a383006f1d638adbb0a2190d2b21e8a0))
+* **workflow:** compact history per isolation scope ([012c1f8](https://github.com/google/adk-java/commit/012c1f80ff300c0e02b888d0f104329d2b7c1313))
+* **workflow:** default an `LlmAgent` node without a mode to single-turn or chat ([d178488](https://github.com/google/adk-java/commit/d178488573fe32c9808ca1e43caee9fa7fceb238))
+* **workflow:** let a delegator go on after its task hands off ([7a24630](https://github.com/google/adk-java/commit/7a246303c2d677f92ea78a03eb67b655bd261496))
+* **workflow:** let LlmAgent nodes set a retry policy and timeout ([4209d9d](https://github.com/google/adk-java/commit/4209d9d12ada2cd46b0b2ad7b6cc8929c7843178))
+* **workflow:** mark the workflow, node and agent mode APIs stable ([777f98e](https://github.com/google/adk-java/commit/777f98ef43030f3209ce60eca39e044667bb2a7d))
+* **workflow:** resume a paused task under a root agent through the agent that delegated it ([055eeea](https://github.com/google/adk-java/commit/055eeeade8119cdf6533567cfffb22b847f606f3))
+* **workflow:** run a transfer beside task delegations once the tasks answer ([14cb410](https://github.com/google/adk-java/commit/14cb410e38dfcf1a045bc74f5fc765e33d0374f9))
+* **workflow:** run agent trees with modes in AgentTool as workflow nodes ([0434e4b](https://github.com/google/adk-java/commit/0434e4be402dd9cd32c11a11c9e30197738164f3))
+* **workflow:** run an `LlmAgent` passed as the app's root node as a workflow node ([76be580](https://github.com/google/adk-java/commit/76be5807b5370e60f82211d1ada865ed8a9f488d))
+* **workflow:** scope a task root node's run to its task ([d455a4b](https://github.com/google/adk-java/commit/d455a4b2712b28a9287dd49d8c1b06c5da6d219c))
+* **workflow:** trace workflows and nodes as invoke_workflow and invoke_node spans ([dc74171](https://github.com/google/adk-java/commit/dc741710bf044f6cb5a3a0184d91d1a960f3b86a))
+
+
+### Bug Fixes
+
+* **a2a:** call the remote agent after a callback that only updates state ([7e0aec9](https://github.com/google/adk-java/commit/7e0aec96469081643cea3bcc520f23f97a882407))
+* **a2a:** carry thought signatures on typed data parts ([edfe4bd](https://github.com/google/adk-java/commit/edfe4bdf74a69e829b923346530413490207f6a7))
+* **a2a:** convert server-side tool call and response parts ([e8a88b1](https://github.com/google/adk-java/commit/e8a88b1cd452a310bbd7baf6d0bea9e498451fb6))
+* **a2a:** keep A2A data out of PartConverter exceptions ([74aec1e](https://github.com/google/adk-java/commit/74aec1ecead6916f64b9a67570fcdf33eb30ea88))
+* **a2a:** keep an update's error code when none of its parts convert ([e7b7439](https://github.com/google/adk-java/commit/e7b743981424c7dcf3649f708965e2a81fe16ad9))
+* **a2a:** keep peer bytes out of the dropped-metadata debug log ([b0403d7](https://github.com/google/adk-java/commit/b0403d7fdfa8d4a6fb8d87cdc0b97716f1fe6b02))
+* **a2a:** keep streamed chunks' metadata on the merged event ([0239ff0](https://github.com/google/adk-java/commit/0239ff08a4f8e52500cecd47b91fe905b5444f26))
+* **a2a:** log only the exception type when JSON parsing or serializing fails ([7340495](https://github.com/google/adk-java/commit/73404953c102ac7dd523defa226c256d731a2eae))
+* **a2a:** resume a paused remote task on a text reply ([0a0c617](https://github.com/google/adk-java/commit/0a0c617754e3d7e65762fc3c111c9772c717a677))
+* **a2a:** send on parts read from a peer ([5fe2bfb](https://github.com/google/adk-java/commit/5fe2bfb48de8622785efd10ab3402946b0a68e50))
+* **a2a:** stop passing caller-chosen file URIs to the model by default ([5a246ce](https://github.com/google/adk-java/commit/5a246ce414b0adfc671e4ffe965b8e75c6c16441))
+* **agents:** block path traversal in config_path resolution ([280ae21](https://github.com/google/adk-java/commit/280ae211be9b3f237d7d2ee13a896df0a73dd2b5))
+* **agents:** list transfer targets in `transfer_to_agent` for node agents ([91214e3](https://github.com/google/adk-java/commit/91214e37865a75423b9337ac0408b510a19fb93b))
+* **artifacts:** ensure thread safety in InMemoryArtifactService under concurrent access ([cc2afc0](https://github.com/google/adk-java/commit/cc2afc0e66493f3042bc9f088616893850df4740))
+* check caller file URIs against a policy before they reach the model ([84bf62e](https://github.com/google/adk-java/commit/84bf62efa8d62a995dcda380e05f0905ac2df5ff))
+* check live content and history against the file URI policy ([e893db0](https://github.com/google/adk-java/commit/e893db0fd452e9574e14c52338df17c7724d6605))
+* **core:** preserve nested null values when deep-merging state deltas ([3501200](https://github.com/google/adk-java/commit/35012001a177e4618cfb3ac0af2ea232706fb58e))
+* **dev:** keep caller state out of app- and user-scoped state ([da1c35d](https://github.com/google/adk-java/commit/da1c35d3d68d8d27c11bb216058e436e3febc62a))
+* **dev:** show runs without a model call in the session trace view ([a1ad163](https://github.com/google/adk-java/commit/a1ad163666eaef35c9843a2bd6874852014ae35a))
+* **live:** send tracking headers on connections through caller-supplied clients ([c18808c](https://github.com/google/adk-java/commit/c18808cdbf4994da453ee127e4cd98d0a91ed8b2))
+* **models:** end a streamed Chat Completions turn with one final response ([5753fed](https://github.com/google/adk-java/commit/5753fed7dc2197824f84a04fafad59b42dd64ad0))
+* **models:** keep tracking headers working when getenv is denied ([6cf13c8](https://github.com/google/adk-java/commit/6cf13c84fad4e6521f76a730a4b85f12ad9ccaa4))
+* **models:** leave part metadata out of Vertex AI requests ([844d724](https://github.com/google/adk-java/commit/844d7244ac7139234417fa9e678d2b6e7d0cc905))
+* **models:** use the shared StreamingResponseAggregator in Spring AI ([0545e27](https://github.com/google/adk-java/commit/0545e2760d5e8d6e0da3052d2cf386573746603b))
+* **plugins:** close BigQuery llm_request spans in live and short-circuited runs ([75d4c62](https://github.com/google/adk-java/commit/75d4c6291e3c2a0d21939e6b79a2eecb8451c261))
+* **plugins:** prevent BigQuery model error self-loops and preserve 0ms latency ([036cdce](https://github.com/google/adk-java/commit/036cdce4a9deca0094b92f29cb0da3d47d2f310e))
+* **runner:** route the next turn to a transfer target that has not replied ([6c60422](https://github.com/google/adk-java/commit/6c604227f00326352b195d0059603ff22863b8c6))
+* **skills:** treat YAML and UTF-8 skill resources as text ([4157f4a](https://github.com/google/adk-java/commit/4157f4ab705eb475ce6c1b0cd449169bb5feb583))
+* **spring-ai:** warn when a ChatModel's default options are not ToolCallingChatOptions ([805b4bd](https://github.com/google/adk-java/commit/805b4bd1256730ddeeb58f7399e6b1e2921aa0bf)), closes [#1731](https://github.com/google/adk-java/issues/1731)
+* **telemetry:** describe a failed span's ERROR status as class and message ([81bf7b8](https://github.com/google/adk-java/commit/81bf7b83e5bfb2887116cdbd5bba2a830b31c42a))
+* **telemetry:** match Python's schema v1 span attributes ([bf83902](https://github.com/google/adk-java/commit/bf83902127adebb194d5ed8dc7e8bbecf4616738))
+* **tokt:** preserve Java-added tools on Kotlin requests ([59f5891](https://github.com/google/adk-java/commit/59f5891c9cd4a003cfa7262c4748187ded9a3065))
+* **tools:** include code and code output in AgentTool's result ([c35ee94](https://github.com/google/adk-java/commit/c35ee94528b306a0a8ff423ac774e10f5f2e23c9))
+* **tools:** let set_model_response retry a value outside its enum ([015d2c8](https://github.com/google/adk-java/commit/015d2c8fd956796ecd022dc0a653a88f122accd9))
+* **tools:** read AgentTool's result from the run's last content and error ([1d60d33](https://github.com/google/adk-java/commit/1d60d33f4ccf923fd23ae89bfa756f59f1c6a665))
+* **tools:** return a sub-agent's error message from AgentTool ([9153d34](https://github.com/google/adk-java/commit/9153d34488d45d57abb67d00aa07bb763bb34ef0))
+* **workflow:** don't wait on a call that an agent node's own tool answered ([4fa69e9](https://github.com/google/adk-java/commit/4fa69e93aad838a8d16e93c4a96429676888e0d2))
+* **workflow:** keep an earlier call's answer in a mode agent's history ([05fb3ba](https://github.com/google/adk-java/commit/05fb3ba868ba7f64729079ee02ddc91780bae2cb))
+* **workflow:** keep the node's branch for agents run inside a node ([1d852e5](https://github.com/google/adk-java/commit/1d852e543f88a8e60ec26d432b467b89c1c01f60))
+* **workflow:** let a reply join any scoped run that waits on the user ([fda71a2](https://github.com/google/adk-java/commit/fda71a2ea6609c19500b169b7d8896208c0d8c56))
+* **workflow:** pass a reply to a task while its delegator's call is open ([b6ab6b4](https://github.com/google/adk-java/commit/b6ab6b479b5ced8b8ad1e2173046709bd0193fec))
+* **workflow:** read a small whole number in a message's JSON as an Integer ([1e3840a](https://github.com/google/adk-java/commit/1e3840a9a0f1399afa66fd12c70c54e93670ffbf))
+* **workflow:** reject INTEGER outputs connected to NUMBER inputs ([91eeda3](https://github.com/google/adk-java/commit/91eeda346ac1f4c46d3527f503a694b8f0f7bd68))
+* **workflow:** run chat and task agents in nested workflows ([06c871a](https://github.com/google/adk-java/commit/06c871a3b79b0d728cb4029d200fafddecace9fd))
+* **workflow:** start the next delegation round only after the task's answer is stored ([15f6046](https://github.com/google/adk-java/commit/15f604648cfbc626b5833a9e86623deef8e07682))
+* **workflow:** stop rerunning finished waitForOutput nodes on every resume ([218b66d](https://github.com/google/adk-java/commit/218b66daaa49bf383c1d2c07444e35f322105347))
+
+
+### Documentation
+
+* **examples:** run Gemini examples with gemini-4-hydrogen on Vertex AI ([ee60bcc](https://github.com/google/adk-java/commit/ee60bcc19fc7e640e107085b617c8825ce6b14da))
+
 ## [1.16.0](https://github.com/google/adk-java/compare/v1.15.0...v1.16.0) (2026-11-30)
 
 
