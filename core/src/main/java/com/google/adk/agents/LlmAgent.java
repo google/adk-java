@@ -1080,11 +1080,14 @@ public class LlmAgent extends BaseAgent {
       }
       DelegationRun run = new DelegationRun(context, agentContext, tools, finishTool);
       // A rerun for a task's reply runs the flow, whose step pauses on the agent's own open call.
-      return answers.concatWith(
-          Flowable.defer(() ->
-              unansweredDeferredTransfer(context, tools, ownScopeOnly)
-                  .map(transfer -> handOffAfterDelegations(run, transfer))
-                  .orElseGet(() -> delegationRounds(run))));
+      return answers
+          // The handoff check and the next round read the answers from the session.
+          .compose(completeAfterPersisted(agentContext))
+          .concatWith(
+              Flowable.defer(() ->
+                  unansweredDeferredTransfer(context, tools, ownScopeOnly)
+                      .map(transfer -> handOffAfterDelegations(run, transfer))
+                      .orElseGet(() -> delegationRounds(run))));
     });
   }
 
@@ -1201,6 +1204,8 @@ public class LlmAgent extends BaseAgent {
             // Rejected first, so a task that waits leaves no other call open.
             return rejectCalls(context, round.rejectedCalls)
                 .concatWith(answerDelegations(context, round.delegations))
+                // The next round builds its request from the session, so answers must be saved.
+                .compose(completeAfterPersisted(run.agentContext()))
                 .concatWith(
                     Flowable.defer(() -> {
                       // A long-running call beside the handoff holds it, as it holds the round.
