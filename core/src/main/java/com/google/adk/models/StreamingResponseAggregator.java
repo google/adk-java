@@ -17,7 +17,9 @@
 package com.google.adk.models;
 
 import com.google.adk.annotations.Experimental;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.Ints;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
@@ -28,6 +30,7 @@ import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.PartialArg;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,6 +41,8 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Aggregates the chunks of one streamed model turn into partial responses and one final response
@@ -50,6 +55,8 @@ import org.jspecify.annotations.Nullable;
  */
 @Experimental
 public final class StreamingResponseAggregator {
+  private static final Logger logger = LoggerFactory.getLogger(StreamingResponseAggregator.class);
+
   /** The largest list index a streamed argument path may set, as in ADK Python. */
   private static final int MAX_ARRAY_INDEX = 10_000;
 
@@ -227,15 +234,52 @@ public final class StreamingResponseAggregator {
     Set<String> seenModelIds = new HashSet<>();
     List<Part> result = new ArrayList<>(parts.size());
     for (Part part : parts) {
-      String id = part.functionCall().flatMap(FunctionCall::id).orElse("");
-      if (!id.isEmpty()
-          && !FunctionCallIds.isClientGeneratedFunctionCallId(id)
-          && !seenModelIds.add(id)) {
+      String id = modelProvidedId(part);
+      if (id != null && !seenModelIds.add(id)) {
         continue;
       }
       result.add(part);
     }
+    // A different call under a kept ID won't run; ADK Python drops it without a log.
+    int conflicting = droppedConflictingCalls(parts);
+    if (conflicting > 0) {
+      logger.warn(
+          "Dropped {} function call(s) that share a model-provided ID with a different call.",
+          conflicting);
+    }
     return result;
+  }
+
+  /**
+   * Returns how many of the calls {@link #deduplicateFunctionCalls} drops have another name or
+   * other arguments than the call kept under their model-provided ID.
+   */
+  @VisibleForTesting
+  static int droppedConflictingCalls(List<Part> parts) {
+    Map<String, FunctionCall> firstByModelId = new HashMap<>();
+    int conflicting = 0;
+    for (Part part : parts) {
+      String id = modelProvidedId(part);
+      if (id == null) {
+        continue;
+      }
+      FunctionCall call = part.functionCall().get();
+      FunctionCall first = firstByModelId.putIfAbsent(id, call);
+      if (first != null && !sameNameAndArgs(first, call)) {
+        conflicting++;
+      }
+    }
+    return conflicting;
+  }
+
+  private static boolean sameNameAndArgs(FunctionCall a, FunctionCall b) {
+    return a.name().equals(b.name())
+        && a.args().orElse(ImmutableMap.of()).equals(b.args().orElse(ImmutableMap.of()));
+  }
+
+  private static @Nullable String modelProvidedId(Part part) {
+    String id = part.functionCall().flatMap(FunctionCall::id).orElse("");
+    return id.isEmpty() || FunctionCallIds.isClientGeneratedFunctionCallId(id) ? null : id;
   }
 
   /**
