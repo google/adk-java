@@ -24,6 +24,7 @@ import com.google.genai.types.AudioTranscriptionConfig;
 import com.google.genai.types.AvatarConfig;
 import com.google.genai.types.CustomizedAvatar;
 import com.google.genai.types.Modality;
+import com.google.genai.types.SessionResumptionConfig;
 import com.google.genai.types.SpeechConfig;
 import java.util.Optional;
 import org.junit.Test;
@@ -195,5 +196,15 @@ public final class RunConfigTest {
     assertThat(runConfig.avatarConfig().customizedAvatar()).hasValue(customizedAvatar);
     assertThat(runConfig.avatarConfig().customizedAvatar().get().imageMimeType())
         .hasValue("image/jpeg");
+  }
+
+  @Test
+  public void sessionResumption_defaultsToUnsetAndIsPreservedByCopies() {
+    SessionResumptionConfig resumption = SessionResumptionConfig.builder().handle("saved").build();
+    RunConfig source = RunConfig.builder().sessionResumption(resumption).build();
+
+    assertThat(RunConfig.builder().build().sessionResumption()).isNull();
+    assertThat(RunConfig.builder(source).build().sessionResumption()).isEqualTo(resumption);
+    assertThat(source.toBuilder().build().sessionResumption()).isEqualTo(resumption);
   }
 }

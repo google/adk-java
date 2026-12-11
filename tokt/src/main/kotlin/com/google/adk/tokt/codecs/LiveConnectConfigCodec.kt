@@ -41,6 +41,7 @@ import com.google.genai.types.SlidingWindow as GenaiSlidingWindow
 import com.google.genai.types.StartSensitivity as GenaiStartSensitivity
 import com.google.genai.types.TranslationConfig as GenaiTranslationConfig
 import com.google.genai.types.TurnCoverage as GenaiTurnCoverage
+import kotlin.jvm.optionals.getOrNull
 
 /**
  * Converts the Kotlin [KtLiveConnectConfig] to the genai [GenaiLiveConnectConfig] an ADK Java model
@@ -86,12 +87,15 @@ internal object LiveConnectConfigCodec {
   }
 }
 
-private fun KtSessionResumptionConfig.toGenai(): GenaiSessionResumptionConfig {
+internal fun KtSessionResumptionConfig.toGenai(): GenaiSessionResumptionConfig {
   val builder = GenaiSessionResumptionConfig.builder()
   handle?.let { builder.handle(it) }
   transparent?.let { builder.transparent(it) }
   return builder.build()
 }
+
+internal fun GenaiSessionResumptionConfig.toKt(): KtSessionResumptionConfig =
+  KtSessionResumptionConfig(handle = handle().getOrNull(), transparent = transparent().getOrNull())
 
 private fun KtRealtimeInputConfig.toGenai(): GenaiRealtimeInputConfig {
   val builder = GenaiRealtimeInputConfig.builder()

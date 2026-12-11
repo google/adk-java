@@ -23,6 +23,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.AudioTranscriptionConfig;
 import com.google.genai.types.AvatarConfig;
 import com.google.genai.types.Modality;
+import com.google.genai.types.SessionResumptionConfig;
 import com.google.genai.types.SpeechConfig;
 import java.util.Map;
 import java.util.Optional;
@@ -81,6 +82,9 @@ public abstract class RunConfig {
   public abstract ToolExecutionMode toolExecutionMode();
 
   public abstract @Nullable AudioTranscriptionConfig outputAudioTranscription();
+
+  /** Returns the live session resumption settings, or {@code null} if unset. */
+  public abstract @Nullable SessionResumptionConfig sessionResumption();
 
   public abstract @Nullable AudioTranscriptionConfig inputAudioTranscription();
 
@@ -151,6 +155,7 @@ public abstract class RunConfig {
         .speechConfig(runConfig.speechConfig())
         .avatarConfig(runConfig.avatarConfig())
         .outputAudioTranscription(runConfig.outputAudioTranscription())
+        .sessionResumption(runConfig.sessionResumption())
         .inputAudioTranscription(runConfig.inputAudioTranscription())
         .autoCreateSession(runConfig.autoCreateSession())
         .dollarEscapedPlaceholders(runConfig.dollarEscapedPlaceholders())
@@ -221,6 +226,10 @@ public abstract class RunConfig {
     @CanIgnoreReturnValue
     public abstract Builder outputAudioTranscription(
         @Nullable AudioTranscriptionConfig outputAudioTranscription);
+
+    /** Enables live session resumption, optionally starting from a previous session handle. */
+    @CanIgnoreReturnValue
+    public abstract Builder sessionResumption(@Nullable SessionResumptionConfig sessionResumption);
 
     @Deprecated
     @CanIgnoreReturnValue

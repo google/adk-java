@@ -2727,6 +2727,19 @@ class KtRunnerInteropTest {
   }
 
   @Test
+  fun runConfigFromJavaLive_preservesSessionResumptionOnRoundTrip() {
+    val emptyConfig = GenaiSessionResumptionConfig.builder().build()
+    val withHandle = GenaiSessionResumptionConfig.builder().handle("saved").transparent(false).build()
+
+    for (resumption in listOf(emptyConfig, withHandle)) {
+      val java = JavaRunConfig.builder().sessionResumption(resumption).build()
+      val kt = RunConfigCodec.fromJavaLive(java)
+
+      assertThat(RunConfigCodec.toJava(kt).sessionResumption()).isEqualTo(resumption)
+    }
+  }
+
+  @Test
   fun runConfigFromJavaLive_ignoresSaveInputBlobsAsArtifacts() {
     // ADK Java's own live run never reads it, so a live run it would start must start here too.
     val kt =
