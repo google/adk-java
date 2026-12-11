@@ -44,6 +44,8 @@ public final class McpTool extends AbstractMcpTool<McpSyncClient> {
 
   private static final Logger logger = LoggerFactory.getLogger(McpTool.class);
 
+  private final @Nullable HeaderScopedMcpSessions headerSessions;
+
   /**
    * Creates a new McpTool with the default ObjectMapper.
    *
@@ -53,7 +55,7 @@ public final class McpTool extends AbstractMcpTool<McpSyncClient> {
    * @throws IllegalArgumentException If mcpTool or mcpSession are null.
    */
   public McpTool(Tool mcpTool, McpSyncClient mcpSession, McpSessionManager mcpSessionManager) {
-    super(mcpTool, mcpSession, mcpSessionManager, JsonBaseModel.getMapper());
+    this(mcpTool, mcpSession, mcpSessionManager, JsonBaseModel.getMapper());
   }
 
   /**
@@ -70,7 +72,7 @@ public final class McpTool extends AbstractMcpTool<McpSyncClient> {
       McpSyncClient mcpSession,
       McpSessionManager mcpSessionManager,
       ObjectMapper objectMapper) {
-    super(mcpTool, mcpSession, mcpSessionManager, objectMapper);
+    this(mcpTool, mcpSession, mcpSessionManager, objectMapper, /* callToolResultMapper= */ null);
   }
 
   /** Creates a tool that maps call results with {@code callToolResultMapper} unless it is null. */
@@ -80,22 +82,62 @@ public final class McpTool extends AbstractMcpTool<McpSyncClient> {
       McpSessionManager mcpSessionManager,
       ObjectMapper objectMapper,
       @Nullable CallToolResultMapper callToolResultMapper) {
+    this(
+        mcpTool,
+        mcpSession,
+        mcpSessionManager,
+        objectMapper,
+        callToolResultMapper,
+        /* headerSessions= */ null);
+  }
+
+  /**
+   * Creates a tool that, when {@code headerSessions} is set, calls the server on the session for
+   * the headers its toolset's header provider returns for each call's context.
+   */
+  McpTool(
+      Tool mcpTool,
+      McpSyncClient mcpSession,
+      McpSessionManager mcpSessionManager,
+      ObjectMapper objectMapper,
+      @Nullable CallToolResultMapper callToolResultMapper,
+      @Nullable HeaderScopedMcpSessions headerSessions) {
     super(mcpTool, mcpSession, mcpSessionManager, objectMapper, callToolResultMapper);
+    this.headerSessions = headerSessions;
   }
 
   private void reinitializeSession() {
-    this.mcpSession = this.mcpSessionManager.createSession();
+    if (headerSessions == null) {
+      this.mcpSession = this.mcpSessionManager.createSession();
+    }
+  }
+
+  private @Nullable CallToolResult callTool(CallToolRequest request, ToolContext toolContext) {
+    if (headerSessions == null) {
+      return mcpSession.callTool(request);
+    }
+    try (HeaderScopedMcpSessions.Lease lease =
+        headerSessions.acquire(headerSessions.headersFor(toolContext))) {
+      try {
+        return lease.client().callTool(request);
+      } catch (RuntimeException e) {
+        // Let the retry open a new session for the same headers.
+        lease.discard();
+        throw e;
+      }
+    }
   }
 
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
     return Single.<Optional<CallToolResult>>fromCallable(() ->
             Optional.ofNullable(
-                mcpSession.callTool(
+                callTool(
                     new CallToolRequest(
                         this.name(),
                         Collections.unmodifiableMap(new LinkedHashMap<>(args)),
-                        /* meta= */ null))))
+                        /* meta= */ null),
+                    toolContext)))
         .retryWhen(errors ->
             errors
                 .delay(100, MILLISECONDS)

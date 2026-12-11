@@ -22,6 +22,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -522,5 +523,166 @@ public class McpToolsetTest {
     assertThrows(
         IllegalStateException.class,
         () -> McpToolset.resolveConnectionParameters(new McpToolsetConfig()));
+  }
+
+  @Test
+  public void headerProvider_listsAndCallsToolsOnSessionForEachUsersHeaders() {
+    McpSyncClient aliceSession = mock(McpSyncClient.class);
+    McpSyncClient bobSession = mock(McpSyncClient.class);
+    ImmutableMap<String, String> aliceHeaders = ImmutableMap.of("Authorization", "Bearer alice");
+    ImmutableMap<String, String> bobHeaders = ImmutableMap.of("Authorization", "Bearer bob");
+    McpSchema.ListToolsResult toolList =
+        McpSchema.ListToolsResult.builder(
+                ImmutableList.of(McpSchema.Tool.builder("tool1", jsonMapper, "{}").build()))
+            .build();
+    when(mockMcpSessionManager.supportsHeaders()).thenReturn(true);
+    when(mockMcpSessionManager.createSession(aliceHeaders)).thenReturn(aliceSession);
+    when(mockMcpSessionManager.createSession(bobHeaders)).thenReturn(bobSession);
+    when(aliceSession.listTools()).thenReturn(toolList);
+    when(bobSession.callTool(any())).thenReturn(textResult("{\"user\": \"bob\"}"));
+
+    McpToolset toolset =
+        McpToolset.builder()
+            .mcpSessionManager(mockMcpSessionManager)
+            .headerProvider(
+                context -> ImmutableMap.of("Authorization", "Bearer " + context.userId()))
+            .build();
+    BaseTool tool =
+        getOnlyElement(toolset.getTools(readonlyContextFor("alice")).toList().blockingGet());
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of(), toolContextFor("bob")).blockingGet();
+
+    // Tools listed for one user still call the server with the caller's own headers.
+    assertThat(result)
+        .containsExactly("text_output", ImmutableList.of(ImmutableMap.of("user", "bob")));
+    verify(aliceSession).listTools();
+    verify(aliceSession, never()).callTool(any());
+    verify(bobSession).callTool(any());
+    verify(mockMcpSessionManager, never()).createSession();
+  }
+
+  @Test
+  public void headerProvider_reusesSessionForSameHeaders() {
+    ImmutableMap<String, String> headers = ImmutableMap.of("Authorization", "Bearer alice");
+    when(mockMcpSessionManager.supportsHeaders()).thenReturn(true);
+    when(mockMcpSessionManager.createSession(headers)).thenReturn(mockMcpSyncClient);
+    when(mockMcpSyncClient.listTools())
+        .thenReturn(
+            McpSchema.ListToolsResult.builder(
+                    ImmutableList.of(McpSchema.Tool.builder("tool1", jsonMapper, "{}").build()))
+                .build());
+    when(mockMcpSyncClient.callTool(any())).thenReturn(textResult("ok"));
+    McpToolset toolset =
+        McpToolset.builder()
+            .mcpSessionManager(mockMcpSessionManager)
+            .headerProvider(context -> headers)
+            .build();
+
+    BaseTool tool =
+        getOnlyElement(toolset.getTools(readonlyContextFor("alice")).toList().blockingGet());
+    toolset.getTools(readonlyContextFor("alice")).toList().blockingGet();
+    tool.runAsync(ImmutableMap.of(), toolContextFor("alice")).blockingGet();
+
+    verify(mockMcpSessionManager).createSession(headers);
+    verify(mockMcpSyncClient, times(2)).listTools();
+    verify(mockMcpSyncClient).callTool(any());
+  }
+
+  @Test
+  public void headerProvider_failedCallRetriesOnNewSessionWithSameHeaders() {
+    ImmutableMap<String, String> headers = ImmutableMap.of("Authorization", "Bearer alice");
+    McpSyncClient brokenSession = mock(McpSyncClient.class);
+    McpSyncClient freshSession = mock(McpSyncClient.class);
+    when(mockMcpSessionManager.supportsHeaders()).thenReturn(true);
+    when(mockMcpSessionManager.createSession(headers)).thenReturn(brokenSession, freshSession);
+    when(brokenSession.listTools())
+        .thenReturn(
+            McpSchema.ListToolsResult.builder(
+                    ImmutableList.of(McpSchema.Tool.builder("tool1", jsonMapper, "{}").build()))
+                .build());
+    when(brokenSession.callTool(any())).thenThrow(new RuntimeException("connection reset"));
+    when(freshSession.callTool(any())).thenReturn(textResult("ok"));
+    McpToolset toolset =
+        McpToolset.builder()
+            .mcpSessionManager(mockMcpSessionManager)
+            .headerProvider(context -> headers)
+            .build();
+    BaseTool tool =
+        getOnlyElement(toolset.getTools(readonlyContextFor("alice")).toList().blockingGet());
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of(), toolContextFor("alice")).blockingGet();
+
+    assertThat(result)
+        .containsExactly("text_output", ImmutableList.of(ImmutableMap.of("text", "ok")));
+    verify(brokenSession).close();
+    verify(freshSession).callTool(any());
+    verify(mockMcpSessionManager, never()).createSession();
+  }
+
+  @Test
+  public void headerProvider_close_closesEveryUsersSession() {
+    McpSyncClient aliceSession = mock(McpSyncClient.class);
+    McpSyncClient bobSession = mock(McpSyncClient.class);
+    McpSchema.ListToolsResult noTools =
+        McpSchema.ListToolsResult.builder(ImmutableList.of()).build();
+    when(mockMcpSessionManager.supportsHeaders()).thenReturn(true);
+    when(mockMcpSessionManager.createSession(ImmutableMap.of("X-User", "alice")))
+        .thenReturn(aliceSession);
+    when(mockMcpSessionManager.createSession(ImmutableMap.of("X-User", "bob")))
+        .thenReturn(bobSession);
+    when(aliceSession.listTools()).thenReturn(noTools);
+    when(bobSession.listTools()).thenReturn(noTools);
+    McpToolset toolset =
+        McpToolset.builder()
+            .mcpSessionManager(mockMcpSessionManager)
+            .headerProvider(context -> ImmutableMap.of("X-User", context.userId()))
+            .build();
+    toolset.getTools(readonlyContextFor("alice")).toList().blockingGet();
+    toolset.getTools(readonlyContextFor("bob")).toList().blockingGet();
+
+    toolset.close();
+
+    verify(aliceSession).close();
+    verify(bobSession).close();
+  }
+
+  @Test
+  public void headerProvider_stdioConnection_usesOneSessionWithoutCallingProvider() {
+    when(mockMcpSessionManager.supportsHeaders()).thenReturn(false);
+    when(mockMcpSessionManager.createSession(ImmutableMap.of())).thenReturn(mockMcpSyncClient);
+    when(mockMcpSyncClient.listTools())
+        .thenReturn(McpSchema.ListToolsResult.builder(ImmutableList.of()).build());
+    McpToolset toolset =
+        McpToolset.builder()
+            .mcpSessionManager(mockMcpSessionManager)
+            .headerProvider(
+                context -> {
+                  throw new AssertionError("provider should not be called for stdio");
+                })
+            .build();
+
+    toolset.getTools(readonlyContextFor("alice")).toList().blockingGet();
+    toolset.getTools(readonlyContextFor("bob")).toList().blockingGet();
+
+    verify(mockMcpSessionManager).createSession(ImmutableMap.of());
+  }
+
+  private static McpSchema.CallToolResult textResult(String text) {
+    return McpSchema.CallToolResult.builder(
+            ImmutableList.of(McpSchema.TextContent.builder(text).build()))
+        .build();
+  }
+
+  private static ReadonlyContext readonlyContextFor(String userId) {
+    ReadonlyContext context = mock(ReadonlyContext.class);
+    when(context.userId()).thenReturn(userId);
+    return context;
+  }
+
+  private static ToolContext toolContextFor(String userId) {
+    ToolContext context = mock(ToolContext.class);
+    when(context.userId()).thenReturn(userId);
+    return context;
   }
 }
