@@ -266,7 +266,7 @@ final class StepResume {
     Multiset<String> answeredNames = HashMultiset.create();
     for (Event event : laterEvents) {
       for (FunctionResponse response : event.functionResponses()) {
-        String name = response.name().orElse("");
+        String name = response.name().filter(n -> !n.isEmpty()).orElse(Functions.UNNAMED_TOOL);
         if (response.id().isPresent()) {
           answeredNamesById.put(response.id().get(), name);
         } else {
@@ -283,7 +283,7 @@ final class StepResume {
         continue;
       }
       FunctionCall call = part.functionCall().get();
-      String name = call.name().orElse("");
+      String name = call.name().filter(n -> !n.isEmpty()).orElse(Functions.UNNAMED_TOOL);
       // An id match takes precedence, leaving name-only responses for other calls.
       boolean answeredById =
           call.id().map(id -> answeredNamesById.containsEntry(id, name)).orElse(false);
