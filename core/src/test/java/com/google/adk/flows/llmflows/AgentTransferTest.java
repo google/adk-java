@@ -22,10 +22,12 @@ import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.adk.testing.TestUtils.simplifyEvents;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LiveRequest;
@@ -35,7 +37,9 @@ import com.google.adk.agents.LoopAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.StreamingMode;
 import com.google.adk.agents.SequentialAgent;
+import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.runner.Runner;
@@ -174,6 +178,69 @@ public final class AgentTransferTest {
 
     assertThat(AgentTransfer.transferTargets(subject).stream().map(BaseAgent::name))
         .containsExactly("child");
+  }
+
+  @Test
+  public void transferToAgent_onTheNodePath_offersOnlyItsTargetsAsAgentNames() {
+    TestLlm testLlm =
+        createTestLlm(
+            createLlmResponse(Content.fromParts(createTransferCallPart("subject"))),
+            createTextLlmResponse("done"));
+    LlmAgent child = createTestAgentBuilder(testLlm).name("child").build();
+    LlmAgent peer = createTestAgentBuilder(testLlm).name("peer").build();
+    LlmAgent booker = createTestAgentBuilder(testLlm).name("booker").mode(AgentMode.TASK).build();
+    LlmAgent subject = createTestAgentBuilder(testLlm).name("subject").subAgents(child).build();
+    LlmAgent parent =
+        createTestAgentBuilder(testLlm).name("parent").subAgents(subject, peer, booker).build();
+    Runner runner =
+        Runner.builder().app(App.builder().name("app").rootNode(parent).build()).build();
+    Session session = runner.sessionService().createSession("app", "user").blockingGet();
+
+    runner
+        .runAsync(session.userId(), session.id(), Content.fromParts(Part.fromText("hi")))
+        .blockingSubscribe();
+
+    // As in Python, the model can only name allowed transfer targets, not a task agent.
+    assertThat(transferAgentNames(testLlm.getRequests().get(0)))
+        .hasValue(ImmutableList.of("subject", "peer"));
+    assertThat(transferAgentNames(testLlm.getRequests().get(1)))
+        .hasValue(ImmutableList.of("child", "parent", "peer"));
+  }
+
+  @Test
+  public void transferToAgent_onTheClassicFlow_keepsItsDeclaration() {
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("done"));
+    LlmAgent child = createTestAgentBuilder(testLlm).name("child").build();
+    LlmAgent parent = createTestAgentBuilder(testLlm).name("parent").subAgents(child).build();
+    InMemoryRunner runner = new InMemoryRunner(parent);
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    runner
+        .runAsync(session.userId(), session.id(), Content.fromParts(Part.fromText("hi")))
+        .blockingSubscribe();
+
+    assertThat(transferDeclaration(testLlm.getRequests().get(0)))
+        .isEqualTo(
+            FunctionTool.create(AgentTransfer.class, "transferToAgent")
+                .declaration()
+                .orElseThrow());
+  }
+
+  private static FunctionDeclaration transferDeclaration(LlmRequest request) {
+    return request.config().orElseThrow().tools().orElseThrow().stream()
+        .flatMap(tool -> tool.functionDeclarations().orElse(ImmutableList.of()).stream())
+        .filter(declaration -> declaration.name().filter("transfer_to_agent"::equals).isPresent())
+        .collect(onlyElement());
+  }
+
+  private static Optional<List<String>> transferAgentNames(LlmRequest request) {
+    return transferDeclaration(request)
+        .parameters()
+        .orElseThrow()
+        .properties()
+        .orElseThrow()
+        .get("agent_name")
+        .enum_();
   }
 
   @Test

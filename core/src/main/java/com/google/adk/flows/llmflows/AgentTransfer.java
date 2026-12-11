@@ -16,20 +16,27 @@
 
 package com.google.adk.flows.llmflows;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.events.EventActions;
 import com.google.adk.models.LlmRequest;
-import com.google.adk.tools.Annotations.Schema;
+import com.google.adk.tools.Annotations;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
+import com.google.genai.types.FunctionDeclaration;
+import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Single;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 /** {@link RequestProcessor} that handles agent transfer for LLM flow. */
 public final class AgentTransfer implements RequestProcessor {
@@ -60,21 +67,52 @@ public final class AgentTransfer implements RequestProcessor {
       builder.appendInstructions(ImmutableList.of(buildTargetAgentsInstructions(agent, targets)));
     }
 
-    FunctionTool agentTransferTool = createTransferToAgentTool();
+    // Keep the plain declaration on the classic flow; apps compare it to recognize this tool.
+    FunctionTool agentTransferTool =
+        context.nodePath().isPresent()
+            ? new TransferToAgentTool(
+                targets.stream().map(BaseAgent::name).collect(toImmutableList()))
+            : FunctionTool.create(transferToAgentMethod());
     agentTransferTool.processLlmRequest(builder, ToolContext.builder(context).build());
     return Single.just(
         RequestProcessor.RequestProcessingResult.create(builder.build(), ImmutableList.of()));
   }
 
-  private FunctionTool createTransferToAgentTool() {
-    Method transferToAgentMethod;
+  private static Method transferToAgentMethod() {
     try {
-      transferToAgentMethod =
-          AgentTransfer.class.getMethod("transferToAgent", String.class, ToolContext.class);
+      return AgentTransfer.class.getMethod("transferToAgent", String.class, ToolContext.class);
     } catch (NoSuchMethodException e) {
       throw new IllegalStateException(e);
     }
-    return FunctionTool.create(transferToAgentMethod);
+  }
+
+  /**
+   * The {@code transfer_to_agent} tool for an agent on the node path. As in Python ADK, {@code
+   * agent_name} lists the allowed transfer targets so the model can only name those.
+   */
+  private static final class TransferToAgentTool extends FunctionTool {
+    private final Optional<FunctionDeclaration> declaration;
+
+    TransferToAgentTool(ImmutableList<String> agentNames) {
+      super(/* instance= */ null, transferToAgentMethod(), /* isLongRunning= */ false);
+      this.declaration =
+          super.declaration()
+              .map(base -> {
+                Schema parameters = base.parameters().orElseThrow();
+                Map<String, Schema> properties =
+                    new LinkedHashMap<>(parameters.properties().orElseThrow());
+                properties.computeIfPresent(
+                    "agent_name", (name, schema) -> schema.toBuilder().enum_(agentNames).build());
+                return base.toBuilder()
+                    .parameters(parameters.toBuilder().properties(properties).build())
+                    .build();
+              });
+    }
+
+    @Override
+    public Optional<FunctionDeclaration> declaration() {
+      return declaration;
+    }
   }
 
   /** Builds a string with the target agent’s name and description. */
@@ -129,7 +167,7 @@ public final class AgentTransfer implements RequestProcessor {
     return agent.transferTargets();
   }
 
-  @Schema(
+  @Annotations.Schema(
       name = "transfer_to_agent",
       description =
           """
@@ -143,8 +181,8 @@ public final class AgentTransfer implements RequestProcessor {
             \
           """)
   public static void transferToAgent(
-      @Schema(name = "agent_name") String agentName,
-      @Schema(optional = true) ToolContext toolContext) {
+      @Annotations.Schema(name = "agent_name") String agentName,
+      @Annotations.Schema(optional = true) ToolContext toolContext) {
     EventActions eventActions = toolContext.eventActions();
     toolContext.setActions(eventActions.toBuilder().transferToAgent(agentName).build());
   }
