@@ -127,8 +127,8 @@ public final class FileUriPolicy {
     }
   }
 
-  // The schemes model backends fetch; allowAll() admits no others.
-  private static final ImmutableSet<String> ALLOW_ALL_SCHEMES =
+  // The schemes model backends fetch; allowStandardUris() admits no others.
+  private static final ImmutableSet<String> STANDARD_SCHEMES =
       ImmutableSet.of("gs", "http", "https");
   // Never fetched for a model, whichever policy is set.
   private static final ImmutableSet<String> DENIED_SCHEMES =
@@ -176,14 +176,31 @@ public final class FileUriPolicy {
 
   private static final FileUriPolicy DENY_ALL =
       new FileUriPolicy(
-          false, ImmutableList.of(), ImmutableSet.of(), null, DisallowedAction.PLACEHOLDER, false);
-  private static final FileUriPolicy ALLOW_ALL =
+          false,
+          ImmutableList.of(),
+          ImmutableSet.of(),
+          ImmutableSet.of(),
+          null,
+          DisallowedAction.PLACEHOLDER,
+          false);
+  private static final FileUriPolicy ALLOW_STANDARD =
       new FileUriPolicy(
-          true, ImmutableList.of(), ImmutableSet.of(), null, DisallowedAction.PLACEHOLDER, false);
+          true,
+          ImmutableList.of(),
+          ImmutableSet.of(),
+          ImmutableSet.of(),
+          null,
+          DisallowedAction.PLACEHOLDER,
+          false);
+  // ADK's own artifact references, which only the session-scoped check may admit.
+  private static final String ARTIFACT_SCHEME = "artifact";
+  // A scheme name: a letter, then letters, digits, "+", "-" or ".".
+  private static final Pattern SCHEME = Pattern.compile("[a-z][a-z0-9+.-]*");
 
-  private final boolean allowAll;
+  private final boolean allowStandard;
   private final ImmutableList<URI> allowedPrefixes;
   private final ImmutableSet<String> ownArtifactBuckets;
+  private final ImmutableSet<String> trustedSchemes;
   private final @Nullable Predicate<FileUriContext> predicate;
   private final DisallowedAction onDisallowed;
   private final boolean checkAllContent;
@@ -191,16 +208,18 @@ public final class FileUriPolicy {
   private final @Nullable FileUriContext boundSession;
 
   private FileUriPolicy(
-      boolean allowAll,
+      boolean allowStandard,
       ImmutableList<URI> allowedPrefixes,
       ImmutableSet<String> ownArtifactBuckets,
+      ImmutableSet<String> trustedSchemes,
       @Nullable Predicate<FileUriContext> predicate,
       DisallowedAction onDisallowed,
       boolean checkAllContent) {
     this(
-        allowAll,
+        allowStandard,
         allowedPrefixes,
         ownArtifactBuckets,
+        trustedSchemes,
         predicate,
         onDisallowed,
         checkAllContent,
@@ -208,16 +227,18 @@ public final class FileUriPolicy {
   }
 
   private FileUriPolicy(
-      boolean allowAll,
+      boolean allowStandard,
       ImmutableList<URI> allowedPrefixes,
       ImmutableSet<String> ownArtifactBuckets,
+      ImmutableSet<String> trustedSchemes,
       @Nullable Predicate<FileUriContext> predicate,
       DisallowedAction onDisallowed,
       boolean checkAllContent,
       @Nullable FileUriContext boundSession) {
-    this.allowAll = allowAll;
+    this.allowStandard = allowStandard;
     this.allowedPrefixes = allowedPrefixes;
     this.ownArtifactBuckets = ownArtifactBuckets;
+    this.trustedSchemes = trustedSchemes;
     this.predicate = predicate;
     this.onDisallowed = onDisallowed;
     this.checkAllContent = checkAllContent;
@@ -247,8 +268,8 @@ public final class FileUriPolicy {
    *
    * <p>Use this only when every caller and remote agent is trusted with the agent's access.
    */
-  public static FileUriPolicy allowAll() {
-    return ALLOW_ALL;
+  public static FileUriPolicy allowStandardUris() {
+    return ALLOW_STANDARD;
   }
 
   /** Admits file URIs under any of {@code prefixes}; see {@link Builder#allowPrefix(String)}. */
@@ -278,7 +299,7 @@ public final class FileUriPolicy {
    * Whether the file reference in {@code context} may be passed to the model.
    *
    * <p>A Gemini Files API name such as {@code files/abc-123} has no scheme or authority, so only
-   * {@link #allowAll()} or a predicate can admit it.
+   * {@link #allowStandardUris()} or a predicate can admit it.
    */
   public boolean isAllowed(FileUriContext context) {
     if (boundSession != null && context.sessionId() == null) {
@@ -290,15 +311,18 @@ public final class FileUriPolicy {
       return true;
     }
     if (FILES_API_NAME.matcher(context.uri()).matches()) {
-      return allowAll || (predicate != null && predicate.test(context));
+      return allowStandard || (predicate != null && predicate.test(context));
+    }
+    if (!trustedSchemes.isEmpty() && isTrustedSchemeUri(context.uri())) {
+      return true;
     }
     Optional<URI> parsed = parseSafe(context.uri());
     if (parsed.isEmpty()) {
       return false;
     }
     URI uri = parsed.get();
-    if (allowAll) {
-      return ALLOW_ALL_SCHEMES.contains(Ascii.toLowerCase(uri.getScheme()));
+    if (allowStandard) {
+      return STANDARD_SCHEMES.contains(Ascii.toLowerCase(uri.getScheme()));
     }
     for (URI prefix : allowedPrefixes) {
       if (isUnder(uri, prefix)) {
@@ -385,9 +409,10 @@ public final class FileUriPolicy {
     return onDisallowed == DisallowedAction.PLACEHOLDER
         ? this
         : new FileUriPolicy(
-            allowAll,
+            allowStandard,
             allowedPrefixes,
             ownArtifactBuckets,
+            trustedSchemes,
             predicate,
             DisallowedAction.PLACEHOLDER,
             checkAllContent,
@@ -409,9 +434,10 @@ public final class FileUriPolicy {
       return this;
     }
     return new FileUriPolicy(
-        allowAll,
+        allowStandard,
         allowedPrefixes,
         ImmutableSet.<String>builder().addAll(ownArtifactBuckets).add(bucket).build(),
+        trustedSchemes,
         predicate,
         onDisallowed,
         checkAllContent,
@@ -427,13 +453,51 @@ public final class FileUriPolicy {
    */
   public FileUriPolicy forSession(String appName, String userId, String sessionId) {
     return new FileUriPolicy(
-        allowAll,
+        allowStandard,
         allowedPrefixes,
         ownArtifactBuckets,
+        trustedSchemes,
         predicate,
         onDisallowed,
         checkAllContent,
         FileUriContext.of("", null, null).withSession(appName, userId, sessionId));
+  }
+
+  /**
+   * Whether {@code raw} is {@code scheme://host/path} or {@code scheme:///path} for one of {@link
+   * #trustedSchemes}, and passes the checks that hold whatever the scheme: a safe host if it names
+   * one, or else a path that cannot be read as naming another host; no query or fragment, which a
+   * storage backend may read as part of the path; and no path that climbs out of its directory.
+   */
+  private boolean isTrustedSchemeUri(String raw) {
+    int colon = raw.indexOf(':');
+    if (colon <= 0 || !raw.startsWith("://", colon)) {
+      return false;
+    }
+    URI uri;
+    try {
+      uri = new URI(encodeIllegalPathChars(raw));
+    } catch (URISyntaxException e) {
+      return false;
+    }
+    String scheme = uri.getScheme();
+    if (scheme == null
+        || uri.isOpaque()
+        || !trustedSchemes.contains(Ascii.toLowerCase(scheme))
+        || uri.getRawQuery() != null
+        || uri.getRawFragment() != null) {
+      return false;
+    }
+    String authority = uri.getRawAuthority();
+    String rawPath = uri.getRawPath();
+    if (authority == null) {
+      if (rawPath == null || !rawPath.startsWith("/") || rawPath.startsWith("//")) {
+        return false;
+      }
+    } else if (isDeniedAuthority(Ascii.toLowerCase(scheme), authority)) {
+      return false;
+    }
+    return !isDeniedPath(Ascii.toLowerCase(scheme), uri);
   }
 
   private static boolean isUnder(URI uri, URI prefix) {
@@ -671,6 +735,7 @@ public final class FileUriPolicy {
   public static final class Builder {
     private final ImmutableList.Builder<URI> allowedPrefixes = ImmutableList.builder();
     private final ImmutableSet.Builder<String> ownArtifactBuckets = ImmutableSet.builder();
+    private final ImmutableSet.Builder<String> trustedSchemes = ImmutableSet.builder();
     private @Nullable Predicate<FileUriContext> predicate;
     private DisallowedAction onDisallowed = DisallowedAction.PLACEHOLDER;
     private boolean checkAllContent;
@@ -737,6 +802,40 @@ public final class FileUriPolicy {
       return this;
     }
 
+    /**
+     * Admits every file URI with one of {@code schemes}, such as {@code blobstore}, in the forms
+     * {@code scheme://host/path} and {@code scheme:///path}; the second has no host, so no prefix
+     * or predicate can admit it. URIs with a query or fragment, paths that climb out of their
+     * directory, and hosts that are never safe stay denied. {@code file}, {@code data}, {@code
+     * javascript}, {@code ftp}, {@code jar}, {@code gs}, {@code http}, {@code https} and ADK's own
+     * {@code artifact} cannot be trusted this way.
+     *
+     * <p>The model fetches these URIs with the agent's credentials, so a caller who can choose one
+     * can read anything the agent can under that scheme. Use this only for URIs the app produces
+     * itself, when no caller or remote agent can put one in a message; otherwise attach the app's
+     * files in a plugin, which ADK does not check by default.
+     *
+     * @throws IllegalArgumentException if a scheme is not a valid lowercase scheme name or is one
+     *     that cannot be trusted this way
+     */
+    @Experimental
+    @CanIgnoreReturnValue
+    public Builder trustUriSchemes(String... schemes) {
+      checkNotNull(schemes, "schemes");
+      for (String scheme : schemes) {
+        checkArgument(
+            scheme != null
+                && SCHEME.matcher(scheme).matches()
+                && !DENIED_SCHEMES.contains(scheme)
+                && !STANDARD_SCHEMES.contains(scheme)
+                && !scheme.equals(ARTIFACT_SCHEME),
+            "Trusted file URI scheme must be a lowercase scheme name other than file, data,"
+                + " javascript, ftp, jar, gs, http, https or artifact");
+      }
+      trustedSchemes.add(schemes);
+      return this;
+    }
+
     /** Sets what to do with a file part the policy does not admit; defaults to PLACEHOLDER. */
     @CanIgnoreReturnValue
     public Builder onDisallowed(DisallowedAction onDisallowed) {
@@ -763,6 +862,7 @@ public final class FileUriPolicy {
           false,
           allowedPrefixes.build(),
           ownArtifactBuckets.build(),
+          trustedSchemes.build(),
           predicate,
           onDisallowed,
           checkAllContent);

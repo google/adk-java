@@ -133,10 +133,11 @@ public class PartConverterTest {
                             "http://metadata.google.internal/computeMetadata/v1/token"))))
             .build();
 
-    // Under allowAll(), so this checks never-safe filtering rather than the deny-all default.
+    // Under allowStandardUris(), so this checks never-safe filtering rather than the deny-all
+    // default.
     Content content =
         PartConverter.messageToContent(
-            message, PartConverter.defaultConverter(FileUriPolicy.allowAll()));
+            message, PartConverter.defaultConverter(FileUriPolicy.allowStandardUris()));
 
     ImmutableList<Part> parts = ImmutableList.copyOf(content.parts().get());
     assertThat(parts).hasSize(2);
@@ -166,7 +167,8 @@ public class PartConverterTest {
                 "file.txt",
                 "http://metadata.google.internal/computeMetadata/v1/token"));
 
-    Part result = PartConverter.defaultConverter(FileUriPolicy.allowAll()).convert(filePart).get(0);
+    Part result =
+        PartConverter.defaultConverter(FileUriPolicy.allowStandardUris()).convert(filePart).get(0);
 
     assertThat(result.fileData()).isEmpty();
     assertThat(result.text())
@@ -238,7 +240,7 @@ public class PartConverterTest {
     FilePart filePart = new FilePart(new FileWithUri("text/plain", "file.txt", null));
 
     ImmutableList<Part> result =
-        PartConverter.defaultConverter(FileUriPolicy.allowAll()).convert(filePart);
+        PartConverter.defaultConverter(FileUriPolicy.allowStandardUris()).convert(filePart);
 
     assertThat(result).hasSize(1);
     assertThat(result.get(0).fileData()).isEmpty();
@@ -811,7 +813,7 @@ public class PartConverterTest {
     Part placeholder =
         PartConverter.defaultConverter(FileUriPolicy.denyAll()).convert(filePart).get(0);
     Part allowed =
-        PartConverter.defaultConverter(FileUriPolicy.allowAll()).convert(filePart).get(0);
+        PartConverter.defaultConverter(FileUriPolicy.allowStandardUris()).convert(filePart).get(0);
 
     assertThat(placeholder.fileData()).isEmpty();
     assertThat(placeholder.text()).isPresent();

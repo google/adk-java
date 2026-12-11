@@ -524,7 +524,7 @@ public final class RemoteA2AAgentTest {
   @Test
   public void runAsync_passesAllowedPeerFileUriToModel() {
     RemoteA2AAgent agent =
-        getAgentBuilder().streaming(true).fileUriPolicy(FileUriPolicy.allowAll()).build();
+        getAgentBuilder().streaming(true).fileUriPolicy(FileUriPolicy.allowStandardUris()).build();
     mockStreamResponse(consumer -> {
       consumer.accept(
           createPartialFileEvent("http://example.com/file.txt", "text/plain"), agentCard);
@@ -539,9 +539,10 @@ public final class RemoteA2AAgentTest {
 
   @Test
   public void runAsync_replacesNeverSafePeerFileUriWithPlaceholder() {
-    // Under allowAll(), so this checks never-safe filtering rather than the deny-all default.
+    // Under allowStandardUris(), so this checks never-safe filtering rather than the deny-all
+    // default.
     RemoteA2AAgent agent =
-        getAgentBuilder().streaming(true).fileUriPolicy(FileUriPolicy.allowAll()).build();
+        getAgentBuilder().streaming(true).fileUriPolicy(FileUriPolicy.allowStandardUris()).build();
     mockStreamResponse(consumer -> {
       consumer.accept(
           createPartialFileEvent(
@@ -751,8 +752,8 @@ public final class RemoteA2AAgentTest {
   public void build_withPolicyAndConverter_throws() {
     RemoteA2AAgent.Builder builder =
         getAgentBuilder()
-            .fileUriPolicy(FileUriPolicy.allowAll())
-            .a2aPartConverter(PartConverter.defaultConverter(FileUriPolicy.allowAll()));
+            .fileUriPolicy(FileUriPolicy.allowStandardUris())
+            .a2aPartConverter(PartConverter.defaultConverter(FileUriPolicy.allowStandardUris()));
 
     assertThrows(IllegalStateException.class, builder::build);
   }

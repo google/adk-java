@@ -466,9 +466,11 @@ public final class AgentExecutorTest {
   @Test
   public void execute_withNeverSafeCallerFileUri_doesNotPassUriToAgent() {
     testAgent.setEventsToEmit(Flowable.empty());
-    // Under allowAll(), so this checks never-safe filtering rather than the deny-all default.
+    // Under allowStandardUris(), so this checks never-safe filtering rather than the deny-all
+    // default.
     AgentExecutor executor =
-        executorWith(AgentExecutorConfig.builder().fileUriPolicy(FileUriPolicy.allowAll()).build());
+        executorWith(
+            AgentExecutorConfig.builder().fileUriPolicy(FileUriPolicy.allowStandardUris()).build());
     Message message =
         new Message.Builder()
             .messageId("msg-1")
@@ -499,7 +501,8 @@ public final class AgentExecutorTest {
   public void execute_withAllowedCallerFileUri_passesUriToAgent() {
     testAgent.setEventsToEmit(Flowable.empty());
     AgentExecutor executor =
-        executorWith(AgentExecutorConfig.builder().fileUriPolicy(FileUriPolicy.allowAll()).build());
+        executorWith(
+            AgentExecutorConfig.builder().fileUriPolicy(FileUriPolicy.allowStandardUris()).build());
     Message message =
         new Message.Builder()
             .messageId("msg-1")
@@ -738,8 +741,8 @@ public final class AgentExecutorTest {
   public void config_withPolicyAndConverter_throws() {
     AgentExecutorConfig.Builder builder =
         AgentExecutorConfig.builder()
-            .fileUriPolicy(FileUriPolicy.allowAll())
-            .a2aPartConverter(PartConverter.defaultConverter(FileUriPolicy.allowAll()));
+            .fileUriPolicy(FileUriPolicy.allowStandardUris())
+            .a2aPartConverter(PartConverter.defaultConverter(FileUriPolicy.allowStandardUris()));
 
     assertThrows(IllegalStateException.class, builder::build);
   }
