@@ -76,6 +76,7 @@ public final class StreamingResponseAggregator {
 
   private final List<Part> accumulatedSequence = new ArrayList<>();
   private final StringBuilder currentTextBuffer = new StringBuilder();
+  private final boolean dedupByModelId;
   private boolean currentTextIsThought;
   // Kept apart from the streamed call's signature so interleaved chunks cannot swap them.
   private byte @Nullable [] currentTextThoughtSignature = null;
@@ -99,6 +100,29 @@ public final class StreamingResponseAggregator {
   private byte @Nullable [] currentThoughtSignature = null;
   // Where the call started in accumulatedSequence, so parts that arrive later stay after it.
   private int currentFcIndex = -1;
+
+  /**
+   * Creates an aggregator whose final response keeps one function call per model-provided ID, as
+   * ADK Python's does.
+   */
+  public StreamingResponseAggregator() {
+    this(/* dedupByModelId= */ true);
+  }
+
+  private StreamingResponseAggregator(boolean dedupByModelId) {
+    this.dedupByModelId = dedupByModelId;
+  }
+
+  /**
+   * Returns an aggregator whose final response keeps every function call, for a provider that sends
+   * each call once, keyed by its position, so two calls with one ID are two calls.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public static StreamingResponseAggregator keepingRepeatedModelIds() {
+    return new StreamingResponseAggregator(/* dedupByModelId= */ false);
+  }
 
   /**
    * Accumulates {@code response} and returns it as a partial response in which every function call
@@ -133,12 +157,12 @@ public final class StreamingResponseAggregator {
 
   /**
    * Returns the final, non-partial response: every accumulated part except function calls that
-   * repeat a model-provided ID, or else the latest content made only of stream terminators, with
-   * the latest usage, finish reason and grounding metadata; other fields come from the last chunk.
-   * Once a finish reason is seen, the error code is that reason unless it is STOP, and the error
-   * message is the message of the chunk that set it for an error, or else cleared. Merged plain
-   * text carries {@code thought=false}, where ADK Python leaves the flag unset. Returns empty only
-   * if no chunk was processed.
+   * repeat a model-provided ID (unless created by {@link #keepingRepeatedModelIds}), or else the
+   * latest content made only of stream terminators, with the latest usage, finish reason and
+   * grounding metadata; other fields come from the last chunk. Once a finish reason is seen, the
+   * error code is that reason unless it is STOP, and the error message is the message of the chunk
+   * that set it for an error, or else cleared. Merged plain text carries {@code thought=false},
+   * where ADK Python leaves the flag unset. Returns empty only if no chunk was processed.
    */
   public Optional<LlmResponse> aggregate() {
     if (lastResponse == null) {
@@ -171,7 +195,10 @@ public final class StreamingResponseAggregator {
                     ? terminatorContent
                     : Content.builder()
                         .role("model")
-                        .parts(deduplicateFunctionCalls(accumulatedSequence))
+                        .parts(
+                            dedupByModelId
+                                ? deduplicateFunctionCalls(accumulatedSequence)
+                                : new ArrayList<>(accumulatedSequence))
                         .build())
             .build());
   }

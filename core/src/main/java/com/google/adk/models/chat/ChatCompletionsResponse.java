@@ -22,6 +22,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.models.StreamingResponseAggregator;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
@@ -30,11 +31,15 @@ import com.google.genai.types.FinishReason.Known;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -533,9 +538,16 @@ public final class ChatCompletionsResponse {
     private static final Logger logger =
         LoggerFactory.getLogger(ChatCompletionChunkCollection.class);
 
-    private final StringBuilder contentParts = new StringBuilder();
+    // Keeps every call: calls are keyed by index, so two calls sharing an ID are two calls.
+    private final StreamingResponseAggregator aggregator =
+        StreamingResponseAggregator.keepingRepeatedModelIds();
+    // Whether text or a refusal came, so a later refusal starts on a new line.
+    private boolean hasText;
     private final Map<Integer, Part> toolCallParts = new TreeMap<>();
     private final Map<Integer, StringBuilder> toolCallArgsAccumulator = new HashMap<>();
+    private boolean toolCallsFlushed;
+    // The IDs the model sent; any other call ID in the final is the aggregator's.
+    private final Set<String> modelCallIds = new HashSet<>();
     private String role = "";
     private String model = "";
     private Usage usage;
@@ -563,7 +575,7 @@ public final class ChatCompletionsResponse {
      * Processes a single chunk of a chat completion response.
      *
      * @param chunk the chunk to process, or {@code null}.
-     * @return a list of {@link LlmResponse} objects generated from this chunk.
+     * @return the partial responses for this chunk; the final response comes from {@link #finish}.
      */
     public ImmutableList<LlmResponse> processChunk(ChatCompletionChunk chunk) {
       if (chunk == null) {
@@ -575,6 +587,7 @@ public final class ChatCompletionsResponse {
       ImmutableList.Builder<LlmResponse> responses = ImmutableList.builder();
       if (chunk.choices == null || chunk.choices.isEmpty()) {
         addGenericResponseIfSet(responses);
+        accumulate(ImmutableList.of(), null);
         return responses.build();
       }
 
@@ -586,52 +599,115 @@ public final class ChatCompletionsResponse {
       }
       ChunkChoice choice = chunk.choices.get(0);
 
-      ImmutableList<Part> chunkParts = mapDeltaToParts(choice);
-
-      // Emit a partial response only when this chunk's delta carried actual content. On the
-      // finish chunk, emit TWO non-partial events to mirror Gemini.processStreamingResponses
-      // so consumers (Runner, Web UI, evals, plugins) see the same event sequence regardless of
-      // which model driver produced it:
-      //   (A) An aggregated-text event (only when text was streamed) carrying the full
-      //       accumulated text in a single Part, with NO finishReason. Consumers that present
-      //       streaming output incrementally use this as the "commit" signal for the
-      //       accumulated text bubble.
-      //   (B) A metadata-final event carrying the FinishReason and the accumulated tool_call
-      //       Parts (with args parsed) but NO text. The accumulated text is intentionally
-      //       excluded from the metadata-final so consumers that append on every event do not
-      //       double-render the just-committed text.
+      // The aggregator gets the appended text, which joins a refusal to earlier text with "\n".
+      StringBuilder appendedText = new StringBuilder();
+      ImmutableList<Part> chunkParts = mapDeltaToParts(choice, appendedText);
       if (!chunkParts.isEmpty()) {
         responses.add(buildPartialResponse(chunkParts));
       }
+      accumulate(
+          appendedText.isEmpty()
+              ? ImmutableList.of()
+              : ImmutableList.of(Part.fromText(appendedText.toString())),
+          null);
 
       if (choice.finishReason != null && !choice.finishReason.isEmpty()) {
-        if (contentParts.length() > 0) {
-          responses.add(buildAggregatedTextResponse());
-        }
-        responses.add(buildFinalResponse(choice));
+        flushToolCalls(ChatCompletionsResponse.mapFinishReason(choice.finishReason));
       }
 
       return responses.build();
     }
 
     /**
-     * Builds the aggregated-text event for the finish chunk: a non-partial response whose content
-     * is a single text Part containing the fully-accumulated streamed text, with NO finishReason.
-     * Mirrors {@code Gemini.processStreamingResponses}'s aggregated-text emit at close-of-stream.
-     * See {@link #processChunk} for rationale.
+     * Returns the final response of the stream: the accumulated text and tool calls with the latest
+     * usage and finish reason, or empty if the stream brought none of these. Tool calls run only
+     * after a finish reason, as in ADK Python's ApigeeLlm; unlike ApigeeLlm, a stream cut off
+     * before one still ends with its text and usage.
      */
-    private LlmResponse buildAggregatedTextResponse() {
-      Part textPart = Part.fromText(contentParts.toString());
-      if (accumulatedTextThoughtSignature != null) {
-        textPart = textPart.toBuilder().thoughtSignature(accumulatedTextThoughtSignature).build();
+    Optional<LlmResponse> finish() {
+      return aggregator
+          .aggregate()
+          // Nothing to report: the runner would save an empty final as an empty model event.
+          .filter(aggregated ->
+              aggregated.content().isPresent()
+                  || aggregated.finishReason().isPresent()
+                  || aggregated.usageMetadata().isPresent())
+          .map(this::toFinalResponse);
+    }
+
+    /** Passes the chunk's state, with {@code parts} as its content, to the aggregator. */
+    private void accumulate(List<Part> parts, @Nullable FinishReason finishReason) {
+      LlmResponse.Builder response =
+          LlmResponse.builder()
+              .modelVersion(this.model)
+              .usageMetadata(mapUsage(this.usage))
+              .customMetadata(getCustomMetadataList());
+      if (!parts.isEmpty()) {
+        response.content(Content.builder().role("model").parts(parts).build());
       }
-      ImmutableList<Part> parts = ImmutableList.of(textPart);
-      return LlmResponse.builder()
-          .content(Content.builder().role(this.role).parts(parts).build())
-          .modelVersion(this.model)
-          .usageMetadata(mapUsage(this.usage))
-          .customMetadata(getCustomMetadataList())
+      if (finishReason != null) {
+        response.finishReason(finishReason);
+      }
+      var unused = aggregator.processResponse(response.build());
+    }
+
+    /**
+     * Passes the tool calls, at the first finish reason only, and {@code finishReason} to the
+     * aggregator.
+     */
+    private void flushToolCalls(@Nullable FinishReason finishReason) {
+      List<Part> parts = toolCallsFlushed ? ImmutableList.of() : getFinalToolCallParts();
+      toolCallsFlushed = true;
+      parts.forEach(part ->
+          part.functionCall()
+              .flatMap(FunctionCall::id)
+              .filter(id -> !id.isEmpty())
+              .ifPresent(modelCallIds::add));
+      accumulate(parts, finishReason);
+    }
+
+    private LlmResponse toFinalResponse(LlmResponse aggregated) {
+      // Mutable, like the aggregator's own parts: callbacks may edit them.
+      List<Part> parts = new ArrayList<>();
+      aggregated
+          .content()
+          .flatMap(Content::parts)
+          .orElse(ImmutableList.of())
+          .forEach(part ->
+              parts.add(withoutClientCallId(withMessageSignature(withoutThoughtFalse(part)))));
+      // Kept even without parts: BaseLlmFlow drops a final without content, and its usage too.
+      return aggregated.toBuilder()
+          .content(Content.builder().role("model").parts(parts).build())
+          // The aggregator makes a finish reason other than STOP an error code; as in ADK Python's
+          // ApigeeLlm, Chat Completions keeps it a finish reason only.
+          .errorCode(null)
           .build();
+    }
+
+    // As in ADK Python, plain text carries no thought flag; the aggregator sets it to false.
+    private static Part withoutThoughtFalse(Part part) {
+      return part.thought().equals(Optional.of(false))
+          ? part.toBuilder().clearThought().build()
+          : part;
+    }
+
+    // Partials carry no calls, so a call the model sent without an ID needs none until the runner
+    // names it from its UuidProvider; the aggregator's ID would ignore that provider.
+    private Part withoutClientCallId(Part part) {
+      return part.functionCall()
+          .filter(fc -> fc.id().filter(id -> !modelCallIds.contains(id)).isPresent())
+          .map(fc -> part.toBuilder().functionCall(fc.toBuilder().clearId().build()).build())
+          .orElse(part);
+    }
+
+    /** Puts the message-level signature on text, which Gemini may send in a text-less chunk. */
+    private Part withMessageSignature(Part part) {
+      if (accumulatedTextThoughtSignature == null
+          || part.text().isEmpty()
+          || part.thoughtSignature().isPresent()) {
+        return part;
+      }
+      return part.toBuilder().thoughtSignature(accumulatedTextThoughtSignature).build();
     }
 
     /**
@@ -686,15 +762,16 @@ public final class ChatCompletionsResponse {
      * Maps the choice's delta to a list of parts and updates state.
      *
      * @param choice the choice to map.
+     * @param appendedText receives the chunk's text and refusal, as the final response joins them.
      * @return a list of {@link Part}s for this chunk.
      */
-    private ImmutableList<Part> mapDeltaToParts(ChunkChoice choice) {
+    private ImmutableList<Part> mapDeltaToParts(ChunkChoice choice, StringBuilder appendedText) {
       ImmutableList.Builder<Part> chunkParts = ImmutableList.builder();
       if (choice.delta != null) {
         updateRole(choice.delta.role);
         captureMessageThoughtSignature(choice.delta.extraContent);
-        appendContent(choice.delta.content, chunkParts);
-        appendRefusal(choice.delta.refusal, chunkParts);
+        appendContent(choice.delta.content, chunkParts, appendedText);
+        appendRefusal(choice.delta.refusal, chunkParts, appendedText);
         accumulateToolCalls(choice.delta.toolCalls);
       }
       return chunkParts.build();
@@ -735,30 +812,41 @@ public final class ChatCompletionsResponse {
     }
 
     /**
-     * Appends content to the accumulator and adds it to the chunk parts.
+     * Adds content to the chunk parts and to the chunk's appended text.
      *
      * @param content the content string, or {@code null}.
      * @param chunkParts the list of parts for this chunk.
+     * @param appendedText the chunk's text for the final response.
      */
-    private void appendContent(@Nullable String content, ImmutableList.Builder<Part> chunkParts) {
+    private void appendContent(
+        @Nullable String content,
+        ImmutableList.Builder<Part> chunkParts,
+        StringBuilder appendedText) {
       if (content != null && !content.isEmpty()) {
-        contentParts.append(content);
+        hasText = true;
+        appendedText.append(content);
         chunkParts.add(Part.fromText(content));
       }
     }
 
     /**
-     * Appends refusal to the accumulator and adds it to the chunk parts.
+     * Adds a refusal to the chunk parts and to the chunk's appended text, after a newline if text
+     * came before it.
      *
      * @param refusal the refusal string, or {@code null}.
      * @param chunkParts the list of parts for this chunk.
+     * @param appendedText the chunk's text for the final response.
      */
-    private void appendRefusal(@Nullable String refusal, ImmutableList.Builder<Part> chunkParts) {
+    private void appendRefusal(
+        @Nullable String refusal,
+        ImmutableList.Builder<Part> chunkParts,
+        StringBuilder appendedText) {
       if (refusal != null && !refusal.isEmpty()) {
-        if (contentParts.length() > 0) {
-          contentParts.append("\n");
+        if (hasText) {
+          appendedText.append("\n");
         }
-        contentParts.append(refusal);
+        hasText = true;
+        appendedText.append(refusal);
         chunkParts.add(Part.fromText(refusal));
       }
     }
@@ -766,7 +854,8 @@ public final class ChatCompletionsResponse {
     /**
      * Accumulates streaming tool calls across multiple chunks. To prevent downstream flows from
      * dispatching the same tool multiple times, partial tool calls are NOT emitted. The
-     * fully-accumulated tool call is emitted exactly once via {@link #buildFinalResponse}.
+     * fully-accumulated tool call reaches only the final response, at the first finish reason
+     * ({@link #flushToolCalls}).
      *
      * @param toolCalls the list of tool calls, or {@code null}.
      */
@@ -795,28 +884,8 @@ public final class ChatCompletionsResponse {
     }
 
     /**
-     * Builds the final non-partial {@link LlmResponse} for a streaming turn. Carries the
-     * FinishReason and the accumulated tool calls, but excludes the accumulated text (which is
-     * delivered exclusively via per-chunk partial responses). See {@link #processChunk} for the
-     * rationale.
-     *
-     * @param choice the choice containing the finish reason.
-     * @return the final response.
-     */
-    private LlmResponse buildFinalResponse(ChunkChoice choice) {
-      ImmutableList<Part> finalParts = getFinalToolCallParts();
-      return LlmResponse.builder()
-          .content(Content.builder().role(this.role).parts(finalParts).build())
-          .finishReason(ChatCompletionsResponse.mapFinishReason(choice.finishReason))
-          .modelVersion(this.model)
-          .usageMetadata(mapUsage(this.usage))
-          .customMetadata(getCustomMetadataList())
-          .build();
-    }
-
-    /**
-     * Returns ONLY the accumulated tool_call Parts. Used by {@link #buildFinalResponse}; the
-     * accumulated text is emitted via per-chunk partial responses.
+     * Returns the accumulated tool_call Parts, which {@link #flushToolCalls} passes to the
+     * aggregator after the text.
      *
      * <p>If a server emits non-contiguous tool_call indices (e.g. keys 0 and 2 but not 1), the
      * present keys are iterated in sorted order and squashed into dense list positions (0 and 1) in
@@ -841,9 +910,11 @@ public final class ChatCompletionsResponse {
                   ChatCompletionsCommon.parseToolCallArguments(argsSb.toString(), objectMapper);
               fc = fc.toBuilder().args(args).build();
               part = part.toBuilder().functionCall(fc).build();
-            } catch (JsonProcessingException e) {
+            } catch (JsonProcessingException unused) {
+              // Names the tool only: the arguments are model output.
               throw new IllegalArgumentException(
-                  "Failed to parse final tool call arguments: " + argsSb, e);
+                  "Failed to parse the streamed arguments of tool call "
+                      + fc.name().filter(name -> !name.isEmpty()).orElse("<unnamed>"));
             }
           }
         }
@@ -860,7 +931,7 @@ public final class ChatCompletionsResponse {
     /**
      * Upserts a tool call from a chunk into the accumulated state. Partial tool calls are NOT
      * emitted per chunk (see {@link #accumulateToolCalls} for the rationale -- the
-     * fully-accumulated tool call is emitted exactly once via {@link #buildFinalResponse}).
+     * fully-accumulated tool call reaches only the final response, from {@link #finish}).
      *
      * @param toolCall the tool call from the chunk.
      */

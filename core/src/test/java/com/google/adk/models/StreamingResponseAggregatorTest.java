@@ -628,6 +628,20 @@ public final class StreamingResponseAggregatorTest {
   }
 
   @Test
+  public void aggregate_keepingRepeatedModelIds_keepsEveryCall() {
+    StreamingResponseAggregator aggregator = StreamingResponseAggregator.keepingRepeatedModelIds();
+    Part first = functionCallPart(FunctionCall.builder().id("call-1").name("send_email").build());
+    Part repeat = functionCallPart(FunctionCall.builder().id("call-1").name("send_sms").build());
+    process(aggregator, chunk(first), chunk(repeat));
+
+    List<Part> parts = aggregatedParts(aggregator);
+
+    assertThat(parts).containsExactly(first, repeat).inOrder();
+    // Mutable, as with the dedup: callbacks may edit the final's parts.
+    parts.add(Part.fromText("edited"));
+  }
+
+  @Test
   public void aggregate_identicalCallsWithoutModelIds_areKept() {
     StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
     process(

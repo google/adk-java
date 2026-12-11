@@ -16,6 +16,7 @@
 
 package com.google.adk.models.chat;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.junit.Assert.assertThrows;
@@ -30,16 +31,23 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.agents.RunConfig;
+import com.google.adk.events.Event;
 import com.google.adk.models.BaseLlm;
 import com.google.adk.models.BaseLlmConnection;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
+import com.google.adk.platform.UuidProvider;
 import com.google.adk.runner.InMemoryRunner;
+import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
+import com.google.adk.tools.BaseTool;
+import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.mcp.McpSessionManager;
 import com.google.adk.tools.mcp.McpTool;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
@@ -53,7 +61,11 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -389,11 +401,13 @@ public final class ChatCompletionsHttpClientTest {
     testSubscriber.await(AWAIT_TIMEOUT.toMillis(), MILLISECONDS);
 
     testSubscriber.assertNoErrors();
-    testSubscriber.assertValueCount(2);
+    // Two partials, then the final response with both texts.
+    testSubscriber.assertValueCount(3);
     assertThat(testSubscriber.values().get(0).content().get().parts().get().get(0).text())
         .hasValue("Good1");
     assertThat(testSubscriber.values().get(1).content().get().parts().get().get(0).text())
         .hasValue("Good2");
+    assertThat(testSubscriber.values().get(2).content().get().text()).isEqualTo("Good1Good2");
   }
 
   /**
@@ -422,7 +436,8 @@ public final class ChatCompletionsHttpClientTest {
     testSubscriber.await(AWAIT_TIMEOUT.toMillis(), MILLISECONDS);
 
     testSubscriber.assertNoErrors();
-    testSubscriber.assertValueCount(1);
+    // The partial, then the final response.
+    testSubscriber.assertValueCount(2);
     assertThat(testSubscriber.values().get(0).content().get().parts().get().get(0).text())
         .hasValue("NoSpace");
   }
@@ -870,5 +885,637 @@ public final class ChatCompletionsHttpClientTest {
     Part decodedToolPart = response.content().get().parts().get().get(0);
     assertThat(decodedToolPart.functionCall().get().id()).hasValue("call_rt");
     assertThat(decodedToolPart.thoughtSignature().get()).isEqualTo(httpSigBytes);
+  }
+
+  // -- One final response per streamed turn. ---------------------------------------------
+
+  @Test
+  public void complete_streamingText_emitsPartialsThenOneFinalWithTextAndStop() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant","content":"Hello "}}]}
+
+            data: {"choices":[{"delta":{"content":"World!"}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(responses.stream().map(r -> r.partial().orElse(false)))
+        .containsExactly(true, true, false)
+        .inOrder();
+    LlmResponse finalResponse = responses.get(2);
+    assertThat(finalResponse.content().get().parts().get())
+        .containsExactly(Part.fromText("Hello World!"));
+    assertThat(finalResponse.finishReason().get().knownEnum()).isEqualTo(FinishReason.Known.STOP);
+    assertThat(finalResponse.errorCode()).isEmpty();
+  }
+
+  @Test
+  public void complete_streamingTwoToolCalls_emitsOneFinalWithBothCalls() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"getWeather","arguments":"{\\"city\\":"}}]}}]}
+
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"Paris\\"}"}}]}}]}
+
+            data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"getWeather","arguments":"{\\"city\\":\\"Rome\\"}"}}]}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getOnlyElement(responses);
+    assertThat(finalResponse.partial().orElse(false)).isFalse();
+    assertThat(
+            finalResponse.content().get().parts().get().stream()
+                .map(part -> part.functionCall().get()))
+        .containsExactly(
+            FunctionCall.builder()
+                .id("call_a")
+                .name("getWeather")
+                .args(ImmutableMap.of("city", "Paris"))
+                .build(),
+            FunctionCall.builder()
+                .id("call_b")
+                .name("getWeather")
+                .args(ImmutableMap.of("city", "Rome"))
+                .build())
+        .inOrder();
+    assertThat(finalResponse.finishReason().get().knownEnum()).isEqualTo(FinishReason.Known.STOP);
+  }
+
+  @Test
+  public void complete_streamingTextThenToolCall_emitsOneFinalWithTextBeforeTheCall()
+      throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant","content":"Checking."}}]}
+
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"getWeather","arguments":"{}"}}]}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(responses).hasSize(2);
+    List<Part> parts = responses.get(1).content().get().parts().get();
+    assertThat(parts).hasSize(2);
+    assertThat(parts.get(0).text()).hasValue("Checking.");
+    assertThat(parts.get(1).functionCall().get().id()).hasValue("call_a");
+  }
+
+  @Test
+  public void complete_streamingUsageAfterFinishReason_putsTheUsageOnTheFinal() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant","content":"Hi"}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+            data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getLast(responses);
+    assertThat(finalResponse.partial().orElse(false)).isFalse();
+    assertThat(finalResponse.usageMetadata().get().totalTokenCount()).hasValue(11);
+    assertThat(responses.stream().filter(r -> !r.partial().orElse(false))).hasSize(1);
+  }
+
+  @Test
+  public void complete_streamingLength_finalHasTheFinishReasonButNoError() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant","content":"Cut sho"}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getLast(responses);
+    assertThat(finalResponse.finishReason())
+        .hasValue(new FinishReason(FinishReason.Known.MAX_TOKENS));
+    assertThat(finalResponse.errorCode()).isEmpty();
+    assertThat(finalResponse.errorMessage()).isEmpty();
+    assertThat(finalResponse.content().get().parts().get())
+        .containsExactly(Part.fromText("Cut sho"));
+  }
+
+  @Test
+  public void complete_streamingContentFilter_finalHasTheFinishReasonButNoError() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant","content":"Hm"}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getLast(responses);
+    assertThat(finalResponse.finishReason()).hasValue(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(finalResponse.errorCode()).isEmpty();
+    assertThat(finalResponse.errorMessage()).isEmpty();
+  }
+
+  @Test
+  public void complete_streamCutOffWithACall_endsWithoutAFinal() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_5","type":"function","function":{"name":"ping","arguments":"{}"}}]}}]}
+            """);
+
+    assertThat(responses).isEmpty();
+  }
+
+  @Test
+  public void complete_streamingCallWithoutAnId_finalLeavesTheIdToTheRunner() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"first","arguments":"{}"}},{"index":1,"id":"call_b","type":"function","function":{"name":"second","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(
+            Iterables.getLast(responses).content().get().parts().get().stream()
+                .map(part -> part.functionCall().get().id().orElse("<none>")))
+        .containsExactly("<none>", "call_b")
+        .inOrder();
+  }
+
+  @Test
+  public void complete_streamingCallWithAModelIdInTheAdkFormat_keepsIt() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"adk-from-the-model","type":"function","function":{"name":"first","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(
+            Iterables.getLast(responses)
+                .content()
+                .get()
+                .parts()
+                .get()
+                .get(0)
+                .functionCall()
+                .get()
+                .id())
+        .hasValue("adk-from-the-model");
+  }
+
+  @Test
+  public void complete_streamingCallsRepeatingAProviderId_finalKeepsBoth() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"first","arguments":"{}"}},{"index":1,"id":"call_x","type":"function","function":{"name":"second","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(
+            Iterables.getLast(responses).content().get().parts().get().stream()
+                .map(part -> part.functionCall().get().name().get()))
+        .containsExactly("first", "second")
+        .inOrder();
+  }
+
+  @Test
+  public void complete_streamingCallWithoutName_isLeftOutOfTheFinal() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_y","type":"function","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getLast(responses);
+    assertThat(finalResponse.partial().orElse(false)).isFalse();
+    assertThat(finalResponse.content().get().parts().get()).isEmpty();
+  }
+
+  @Test
+  public void complete_streamingCallWithAnEmptyName_isLeftOutOfTheFinal() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_y","type":"function","function":{"name":"","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getLast(responses);
+    assertThat(finalResponse.partial().orElse(false)).isFalse();
+    assertThat(finalResponse.content().get().parts().get()).isEmpty();
+  }
+
+  @Test
+  public void complete_streamingCallAfterTheFinishReason_isLeftOutOfTheFinal() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"first","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+            data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"second","arguments":"{}"}}]}}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(
+            Iterables.getLast(responses).content().get().parts().get().stream()
+                .map(part -> part.functionCall().get().name().get()))
+        .containsExactly("first");
+  }
+
+  @Test
+  public void complete_streamCutOffWithInvalidArgs_endsWithoutAFinalOrAnError() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"do_thing","arguments":"not json at all"}}]}}]}
+            """);
+
+    assertThat(responses).isEmpty();
+  }
+
+  @Test
+  public void complete_streamingStopWithoutContent_finalKeepsAnEmptyContentAndTheUsage()
+      throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getLast(responses);
+    assertThat(finalResponse.partial().orElse(false)).isFalse();
+    assertThat(finalResponse.content().get().parts().get()).isEmpty();
+    assertThat(finalResponse.finishReason().get().knownEnum()).isEqualTo(FinishReason.Known.STOP);
+    assertThat(finalResponse.usageMetadata().get().totalTokenCount()).hasValue(3);
+  }
+
+  @Test
+  public void complete_streamingToolCallWithInvalidArgs_failsWithoutTheArgsInTheMessage()
+      throws Exception {
+    Throwable error =
+        streamError(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"do_thing","arguments":"not json at all"}}]}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(error).isInstanceOf(IllegalArgumentException.class);
+    assertThat(error).hasMessageThat().contains("do_thing");
+    assertThat(error).hasMessageThat().doesNotContain("not json at all");
+    // Jackson's message quotes the arguments too.
+    assertThat(error).hasCauseThat().isNull();
+  }
+
+  @Test
+  public void complete_streamingToolCallWithAnEmptyNameAndInvalidArgs_failsNamingItUnnamed()
+      throws Exception {
+    Throwable error =
+        streamError(
+            """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"","arguments":"not json"}}]},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(error).hasMessageThat().endsWith("tool call <unnamed>");
+  }
+
+  @Test
+  public void complete_streamingEmptyFinishReason_isIgnoredUntilTheRealOne() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant","content":"A"},"finish_reason":""}]}
+
+            data: {"choices":[{"delta":{"content":"B"}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+            data: [DONE]
+            """);
+
+    assertThat(responses.stream().filter(r -> !r.partial().orElse(false))).hasSize(1);
+    assertThat(Iterables.getLast(responses).content().get().text()).isEqualTo("AB");
+  }
+
+  @Test
+  public void complete_streamEndingOnAnEmptyFinishReason_finalHasNoFinishReasonOrError()
+      throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant","content":"A"},"finish_reason":""}]}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getLast(responses);
+    assertThat(finalResponse.partial().orElse(false)).isFalse();
+    assertThat(finalResponse.finishReason()).isEmpty();
+    assertThat(finalResponse.errorCode()).isEmpty();
+  }
+
+  @Test
+  public void complete_streaming_finalPartsAreMutable() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[{"delta":{"role":"assistant","content":"Hello"}}]}
+
+            data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+            data: [DONE]
+            """);
+
+    List<Part> parts = Iterables.getLast(responses).content().get().parts().get();
+    parts.add(Part.fromText(" there"));
+    assertThat(parts).hasSize(2);
+  }
+
+  @Test
+  public void runner_streamedTextTurn_savesOneModelEvent() throws Exception {
+    String sse =
+        """
+        data: {"choices":[{"delta":{"role":"assistant","content":"Hello "}}]}
+
+        data: {"choices":[{"delta":{"content":"World!"}}]}
+
+        data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+        data: [DONE]
+        """;
+
+    Session session = runStreamedTurn(sse);
+
+    Event modelEvent =
+        Iterables.getOnlyElement(
+            session.immutableEvents().stream()
+                .filter(event -> event.author().equals("agent"))
+                .toList());
+    assertThat(modelEvent.content().get().text()).isEqualTo("Hello World!");
+    assertThat(modelEvent.finishReason().get().knownEnum()).isEqualTo(FinishReason.Known.STOP);
+  }
+
+  @Test
+  public void runner_streamedStopWithoutContent_savesTheEventWithItsUsage() throws Exception {
+    String sse =
+        """
+        data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}
+
+        data: [DONE]
+        """;
+
+    Session session = runStreamedTurn(sse);
+
+    assertThat(
+            session.immutableEvents().stream()
+                .filter(event -> event.author().equals("agent"))
+                .map(event -> event.usageMetadata().get().totalTokenCount().get()))
+        .containsExactly(3);
+  }
+
+  @Test
+  public void runner_streamedTurnWithNothingToReport_savesNoModelEvent() throws Exception {
+    String sse =
+        """
+        data: {"choices":[{"delta":{"role":"assistant"}}]}
+
+        data: [DONE]
+        """;
+
+    Session session = runStreamedTurn(sse);
+
+    assertThat(session.immutableEvents().stream().filter(event -> event.author().equals("agent")))
+        .isEmpty();
+  }
+
+  @Test
+  public void runner_streamedCallsRepeatingAProviderId_runsBothTools() throws Exception {
+    RecordingTools tools = new RecordingTools();
+    String sse =
+        """
+        data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"first","arguments":"{}"}},{"index":1,"id":"call_x","type":"function","function":{"name":"second","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+        data: [DONE]
+        """;
+
+    Session unused =
+        runStreamedTurn(
+            sse, FunctionTool.create(tools, "first"), FunctionTool.create(tools, "second"));
+
+    assertThat(tools.calls).containsExactly("first", "second");
+  }
+
+  @Test
+  public void runner_streamedCallWithoutAnId_isNamedByTheRunnersUuidProvider() throws Exception {
+    RecordingTools tools = new RecordingTools();
+    String sse =
+        """
+        data: {"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"first","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+        data: [DONE]
+        """;
+
+    Session session =
+        runStreamedTurnWithUuids(sse, () -> "fixed", FunctionTool.create(tools, "first"));
+
+    ImmutableList<Event> events = session.immutableEvents();
+    assertThat(
+            events.stream()
+                .flatMap(event -> event.functionCalls().stream())
+                .map(call -> call.id().get()))
+        .containsExactly("adk-fixed");
+    assertThat(
+            events.stream()
+                .flatMap(event -> event.functionResponses().stream())
+                .map(response -> response.id().get()))
+        .containsExactly("adk-fixed");
+  }
+
+  @Test
+  public void runner_streamCutOffWithTextAndACall_savesTheTextAndRunsNoTool() throws Exception {
+    RecordingTools tools = new RecordingTools();
+    String sse =
+        """
+        data: {"choices":[{"delta":{"role":"assistant","content":"Checking."}}]}
+
+        data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"first","arguments":"{}"}}]}}]}
+        """;
+
+    Session session = runStreamedTurn(sse, FunctionTool.create(tools, "first"));
+
+    assertThat(tools.calls).isEmpty();
+    assertThat(
+            session.immutableEvents().stream()
+                .filter(event -> event.author().equals("agent"))
+                .map(event ->
+                    event.content().get().parts().get().stream()
+                        .map(part -> part.text().orElse("<call>"))
+                        .collect(toImmutableList())))
+        .containsExactly(ImmutableList.of("Checking."));
+  }
+
+  @Test
+  public void complete_streamingMetadataOnly_endsWithoutAFinal() throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"id":"chatcmpl-1","choices":[]}
+
+            data: [DONE]
+            """);
+
+    assertThat(responses.stream().filter(r -> !r.partial().orElse(false))).isEmpty();
+  }
+
+  @Test
+  public void complete_streamingUsageWithoutAFinishReason_endsWithAFinalWithTheUsage()
+      throws Exception {
+    ImmutableList<LlmResponse> responses =
+        stream(
+            """
+            data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}
+
+            data: [DONE]
+            """);
+
+    LlmResponse finalResponse = Iterables.getLast(responses);
+    assertThat(finalResponse.partial().orElse(false)).isFalse();
+    assertThat(finalResponse.usageMetadata().get().totalTokenCount()).hasValue(3);
+  }
+
+  /** Streams {@code sse} through {@link #client} and returns every response it emits. */
+  private ImmutableList<LlmResponse> stream(String sse) throws Exception {
+    ArgumentCaptor<Callback> callbackCaptor = ArgumentCaptor.forClass(Callback.class);
+    doNothing().when(mockCall).enqueue(callbackCaptor.capture());
+
+    TestSubscriber<LlmResponse> testSubscriber = client.complete(minimalRequest(), true).test();
+    callbackCaptor.getValue().onResponse(mockCall, createMockResponse(sse, EVENT_STREAM));
+    testSubscriber.await(AWAIT_TIMEOUT.toMillis(), MILLISECONDS);
+
+    testSubscriber.assertComplete();
+    testSubscriber.assertNoErrors();
+    return ImmutableList.copyOf(testSubscriber.values());
+  }
+
+  /** Streams {@code sse} through {@link #client} and returns the error it ends with. */
+  private Throwable streamError(String sse) throws Exception {
+    ArgumentCaptor<Callback> callbackCaptor = ArgumentCaptor.forClass(Callback.class);
+    doNothing().when(mockCall).enqueue(callbackCaptor.capture());
+    return captureError(
+        client.complete(minimalRequest(), true),
+        callbackCaptor,
+        createMockResponse(sse, EVENT_STREAM));
+  }
+
+  /**
+   * Runs one SSE turn of an agent with {@code tools} on {@link #client}: its model streams {@code
+   * sse}, then answers "done" to every later request. Returns the saved session.
+   */
+  private Session runStreamedTurn(String sse, BaseTool... tools) {
+    return runStreamedTurnWithUuids(sse, UuidProvider.SYSTEM, tools);
+  }
+
+  /** As {@link #runStreamedTurn}, on a runner that names calls from {@code uuidProvider}. */
+  private Session runStreamedTurnWithUuids(
+      String sse, UuidProvider uuidProvider, BaseTool... tools) {
+    BaseLlm model =
+        new BaseLlm("test-model") {
+          @Override
+          public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
+            return client.complete(llmRequest, stream);
+          }
+
+          @Override
+          public BaseLlmConnection connect(LlmRequest llmRequest) {
+            throw new UnsupportedOperationException();
+          }
+        };
+    AtomicInteger requests = new AtomicInteger();
+    doAnswer(invocation -> {
+          String body =
+              requests.getAndIncrement() == 0
+                  ? sse
+                  : """
+                  data: {"choices":[{"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}
+
+                  data: [DONE]
+                  """;
+          invocation
+              .<Callback>getArgument(0)
+              .onResponse(mockCall, createMockResponse(body, EVENT_STREAM));
+          return null;
+        })
+        .when(mockCall)
+        .enqueue(any());
+    Runner runner =
+        Runner.builder()
+            .agent(
+                LlmAgent.builder()
+                    .name("agent")
+                    .model(model)
+                    .tools(ImmutableList.copyOf(tools))
+                    .build())
+            .appName("app")
+            .uuidProvider(uuidProvider)
+            .build();
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    runner
+        .runAsync(
+            "user",
+            session.id(),
+            Content.fromParts(Part.fromText("hi")),
+            RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+        .ignoreElements()
+        .blockingAwait();
+    return runner
+        .sessionService()
+        .getSession(runner.appName(), "user", session.id(), Optional.empty())
+        .blockingGet();
+  }
+
+  /** The tools of one runner test turn; records each call. */
+  public static final class RecordingTools {
+    private final List<String> calls = new CopyOnWriteArrayList<>();
+
+    public ImmutableMap<String, Object> first() {
+      calls.add("first");
+      return ImmutableMap.of();
+    }
+
+    public ImmutableMap<String, Object> second() {
+      calls.add("second");
+      return ImmutableMap.of();
+    }
   }
 }
