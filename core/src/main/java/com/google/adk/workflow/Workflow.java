@@ -32,9 +32,11 @@ import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /**
- * A graph of nodes that is itself a node, so a workflow can go wherever a node can, including in
- * another workflow. Building a workflow validates its graph and throws {@link
- * GraphValidationException} for a malformed one.
+ * A graph of nodes that is itself a node, so it can be used wherever a node can, including in
+ * another workflow. A nested workflow ends while a chat or task agent inside it waits for the user,
+ * so its successors run without that agent's output; to wait instead, run it with {@link
+ * RunNodeConfig#raiseOnWait} enabled. Building a workflow validates its graph and throws {@link
+ * GraphValidationException} if it is malformed.
  */
 public final class Workflow extends BaseNode {
 
@@ -80,14 +82,13 @@ public final class Workflow extends BaseNode {
   }
 
   /**
-   * Runs the graph from its start node, which hands {@code nodeInput} to its successors. The output
-   * of the sole terminal node that produces one becomes the workflow's output. The returned {@code
-   * Flowable} fails with {@link WorkflowConfigurationException} if more than one terminal node
-   * produces an output, or with {@link GraphValidationException}, before any node runs, if a chat
-   * agent follows a node other than {@link Start}, the workflow runs inside another one, or an
-   * agent that a graph agent node hands off to has a name that cannot be a node name. If the
-   * workflow has an output schema, the terminal output is checked against it, and a mismatch fails
-   * the {@code Flowable} with {@link IllegalArgumentException}.
+   * Runs the graph from its start node, which hands {@code nodeInput} to its successors, and makes
+   * the output of the sole terminal node that produces one the workflow's output. The returned
+   * {@code Flowable} fails with {@link WorkflowConfigurationException} if more than one terminal
+   * node produces an output, with {@link GraphValidationException}, before any node runs, if a chat
+   * agent follows a node other than {@link Start} or an agent that a graph agent node hands off to
+   * has a name that cannot be a node name, and with {@link IllegalArgumentException} if the
+   * terminal output does not match the workflow's output schema.
    */
   @Override
   public Flowable<?> runNode(Context context, @Nullable Object nodeInput) {
@@ -98,22 +99,12 @@ public final class Workflow extends BaseNode {
     return Completable.defer(
             () -> {
               GraphValidation.validateChatAgentWiring(runGraph.edges());
-              // A nested workflow ends with its chat agent still open, so its successors would
-              // run while the conversation goes on.
-              if (nestedInWorkflow(context)) {
-                GraphValidation.validateNoChatAgentInNestedWorkflow(name(), runGraph.edges());
-              }
               GraphValidation.validateChildNodeAgentNames(runGraph.nodes());
               // Inner nodes inherit the workflow as event author; agent nodes keep their own.
               context.requireNodeState().eventAuthor(name());
               return new Scheduler(this, runGraph, context).run(nodeInput);
             })
         .toFlowable();
-  }
-
-  /** Returns whether a workflow is among the nodes that {@code context}'s run is nested in. */
-  private static boolean nestedInWorkflow(Context context) {
-    return context.requireNodeState().parent().map(Workflow::enclosedByWorkflow).orElse(false);
   }
 
   /** Returns whether {@code parent}'s node, or any node it is nested in, is a workflow. */

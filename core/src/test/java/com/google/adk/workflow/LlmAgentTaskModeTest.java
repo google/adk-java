@@ -443,17 +443,18 @@ public final class LlmAgentTaskModeTest {
   }
 
   @Test
-  public void taskNodeInANestedWorkflow_failsTheRunBeforeTheOuterSuccessorRuns() {
+  public void taskNodeInANestedWorkflow_leavesTheOuterSuccessorWithoutItsResult() {
     TestLlm model = TestLlm.create(createTextLlmResponse("Which day?"));
     Node inner = workflow("inner", new Edge(START, task(model).build()));
     Node after = captureInput("after");
 
-    var failed =
-        new WorkflowSession(workflow(new Edge(START, inner), new Edge(inner, after)))
-            .failingTurn(go());
+    var events =
+        new WorkflowSession(workflow(new Edge(START, inner), new Edge(inner, after))).turn(go());
 
-    assertThat(failed.error()).hasMessageThat().contains("AgentMode.TASK");
-    assertThat(pathsOf(failed.events())).doesNotContain("wf@1/after@1");
+    // As in ADK Kotlin and Python, the nested workflow ends while its task still waits.
+    assertThat(pathsOf(events)).contains("wf@1/inner@1/task@1");
+    assertThat(outputEventAt(events, "wf@1/after@1").output())
+        .hasValue(Collections.singletonMap("received", null));
   }
 
   @Test

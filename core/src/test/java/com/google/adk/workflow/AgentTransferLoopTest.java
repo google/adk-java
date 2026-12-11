@@ -984,7 +984,6 @@ public final class AgentTransferLoopTest {
   public void terminalNodeHandoffInANestedWorkflow_carriesTheOutputForTheCaller() {
     // A single-turn node runs its transfer target inside the node, so the target is an LLM agent.
     LlmAgent child = LlmAgent.builder().name("child").model(says("from child")).build();
-    // A chat agent cannot run in a nested workflow, so this one is single-turn.
     LlmAgent coordinator =
         LlmAgent.builder()
             .name("coordinator")

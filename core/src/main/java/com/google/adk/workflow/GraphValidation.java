@@ -160,27 +160,6 @@ final class GraphValidation {
     }
   }
 
-  /**
-   * Rejects a chat or task agent in a workflow that runs inside another one, since the nested
-   * workflow ends while the agent still waits for an output.
-   */
-  static void validateNoChatAgentInNestedWorkflow(String workflowName, List<Edge> edges) {
-    for (Edge edge : edges) {
-      if (edge.to() instanceof LlmAgent agent && agent.waitForOutput()) {
-        throw invalid(
-            "The agent '"
-                + agent.name()
-                + "' runs with AgentMode."
-                + (agent.isChatNode() ? "CHAT" : "TASK")
-                + " in workflow '"
-                + workflowName
-                + "', which runs inside another workflow. This is not supported because the nested"
-                + " workflow ends while the agent still waits for an output. Run the agent in the"
-                + " outer workflow, or change its mode to AgentMode.SINGLE_TURN.");
-      }
-    }
-  }
-
   private static GraphValidationException invalid(String message) {
     return new GraphValidationException("Graph validation failed. " + message);
   }
