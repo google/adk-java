@@ -23,6 +23,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.AudioTranscriptionConfig;
 import com.google.genai.types.AvatarConfig;
 import com.google.genai.types.Modality;
+import com.google.genai.types.RealtimeInputConfig;
 import com.google.genai.types.SpeechConfig;
 import java.util.Map;
 import java.util.Optional;
@@ -83,6 +84,9 @@ public abstract class RunConfig {
   public abstract @Nullable AudioTranscriptionConfig outputAudioTranscription();
 
   public abstract @Nullable AudioTranscriptionConfig inputAudioTranscription();
+
+  /** Returns the live audio input settings, or {@code null} to use the model's defaults. */
+  public abstract @Nullable RealtimeInputConfig realtimeInputConfig();
 
   public abstract int maxLlmCalls();
 
@@ -152,6 +156,7 @@ public abstract class RunConfig {
         .avatarConfig(runConfig.avatarConfig())
         .outputAudioTranscription(runConfig.outputAudioTranscription())
         .inputAudioTranscription(runConfig.inputAudioTranscription())
+        .realtimeInputConfig(runConfig.realtimeInputConfig())
         .autoCreateSession(runConfig.autoCreateSession())
         .dollarEscapedPlaceholders(runConfig.dollarEscapedPlaceholders())
         .groupFunctionResponsesInHistoryOverride(
@@ -232,6 +237,10 @@ public abstract class RunConfig {
     @CanIgnoreReturnValue
     public abstract Builder inputAudioTranscription(
         @Nullable AudioTranscriptionConfig inputAudioTranscription);
+
+    /** Sets the live audio input settings, including automatic voice activity detection. */
+    @CanIgnoreReturnValue
+    public abstract Builder realtimeInputConfig(@Nullable RealtimeInputConfig realtimeInputConfig);
 
     @Deprecated
     @CanIgnoreReturnValue
