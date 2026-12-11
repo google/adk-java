@@ -2149,6 +2149,32 @@ public class Runner {
         });
   }
 
+  /** Returns whether {@code event} records an error and carries no content. */
+  private static boolean isContentlessError(Event event) {
+    return event.errorCode().isPresent()
+        && event.content().flatMap(Content::parts).map(List::isEmpty).orElse(true);
+  }
+
+  /**
+   * Returns the agent that {@code event} transfers to if it is a transfer target of the event's
+   * author and can be routed to. This ensures a transfer the workflow rejected routes nowhere.
+   */
+  private Optional<BaseAgent> transferTargetOf(Event event, BaseAgent rootAgent) {
+    Optional<String> targetName = event.actions().transferToAgent();
+    if (targetName.isEmpty()) {
+      return Optional.empty();
+    }
+    return rootAgent
+        .findAgent(event.author())
+        .filter(LlmAgent.class::isInstance)
+        .flatMap(source ->
+            ((LlmAgent) source)
+                .transferTargets().stream()
+                    .filter(target -> target.name().equals(targetName.get()))
+                    .findFirst())
+        .filter(this::isTransferableAcrossAgentTree);
+  }
+
   /**
    * Checks if the agent and its parent chain allow transfer up the tree.
    *
@@ -2293,6 +2319,18 @@ public class Runner {
       if (isResumable()
           && (event.actions().endOfAgent() || event.actions().agentState().isPresent())) {
         continue;
+      }
+
+      if (asNode) {
+        // A failed node's error event is not a reply and may carry its parent's author.
+        if (isContentlessError(event)) {
+          continue;
+        }
+        // The target of a transfer owns the turn until it replies, as in Python.
+        Optional<BaseAgent> target = transferTargetOf(event, rootAgent);
+        if (target.isPresent()) {
+          return target.get();
+        }
       }
 
       if (author.equals(rootAgent.name())) {
