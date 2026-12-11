@@ -224,6 +224,49 @@ public final class HeaderScopedMcpSessionsTest {
     assertThat(sessions.size()).isEqualTo(0);
   }
 
+  @Test
+  public void close_duringSessionCreation_closesNewSessionWhenReleased() {
+    // close() runs while the session is being opened outside the lock.
+    when(sessionManager.createSession(ALICE))
+        .thenAnswer(
+            invocation -> {
+              sessions.close();
+              return aliceClient;
+            });
+
+    HeaderScopedMcpSessions.Lease lease = sessions.acquire(ALICE);
+
+    assertThat(lease.client()).isSameInstanceAs(aliceClient);
+    assertThat(sessions.size()).isEqualTo(0);
+    verify(aliceClient, never()).close();
+
+    lease.close();
+
+    verify(aliceClient).close();
+    assertThat(sessions.size()).isEqualTo(0);
+  }
+
+  @Test
+  public void close_duringSessionCreation_laterAcquireOpensFreshSession() {
+    McpSyncClient freshClient = mock(McpSyncClient.class);
+    when(sessionManager.createSession(ALICE))
+        .thenAnswer(
+            invocation -> {
+              sessions.close();
+              return aliceClient;
+            })
+        .thenReturn(freshClient);
+
+    sessions.acquire(ALICE).close();
+    try (HeaderScopedMcpSessions.Lease lease = sessions.acquire(ALICE)) {
+      assertThat(lease.client()).isSameInstanceAs(freshClient);
+    }
+
+    verify(aliceClient).close();
+    verify(freshClient, never()).close();
+    assertThat(sessions.size()).isEqualTo(1);
+  }
+
   private static ReadonlyContext contextFor(String userId) {
     ReadonlyContext context = mock(ReadonlyContext.class);
     when(context.userId()).thenReturn(userId);

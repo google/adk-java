@@ -56,6 +56,9 @@ final class HeaderScopedMcpSessions implements AutoCloseable {
   // Guarded by this.
   private final Map<ImmutableMap<String, String>, Entry> sessions = new HashMap<>();
 
+  // Guarded by this. Bumped by close(), so a session opened while close() ran is not pooled.
+  private long generation = 0;
+
   HeaderScopedMcpSessions(
       McpSessionManager sessionManager,
       Function<ReadonlyContext, Map<String, String>> headerProvider) {
@@ -90,7 +93,9 @@ final class HeaderScopedMcpSessions implements AutoCloseable {
   Lease acquire(ImmutableMap<String, String> headers) {
     List<McpSyncClient> idle = new ArrayList<>();
     Entry entry;
+    long openedInGeneration;
     synchronized (this) {
+      openedInGeneration = generation;
       collectIdle(headers, idle);
       entry = sessions.get(headers);
       if (entry != null) {
@@ -107,6 +112,14 @@ final class HeaderScopedMcpSessions implements AutoCloseable {
     McpSyncClient created = sessionManager.createSession(headers);
     McpSyncClient extra = null;
     synchronized (this) {
+      if (generation != openedInGeneration) {
+        // close() ran while the session was opening. Let this call use it, but keep it out of the
+        // pool so it is closed when the call ends instead of outliving the close.
+        entry = new Entry(created);
+        entry.retired = true;
+        entry.inFlight++;
+        return new Lease(headers, entry);
+      }
       entry = sessions.get(headers);
       if (entry == null) {
         entry = new Entry(created);
@@ -124,14 +137,15 @@ final class HeaderScopedMcpSessions implements AutoCloseable {
   }
 
   /**
-   * Closes every pooled session. Sessions with a call in flight are closed when that call ends. The
-   * pool stays usable: a later lease opens a new session, like {@link McpToolset#getTools} does
-   * after {@link McpToolset#close}.
+   * Closes every pooled session. Sessions with a call in flight, including one still being opened
+   * when this runs, are closed when that call ends. The pool stays usable: a later lease opens a
+   * new session, like {@link McpToolset#getTools} does after {@link McpToolset#close}.
    */
   @Override
   public void close() {
     List<McpSyncClient> toClose = new ArrayList<>();
     synchronized (this) {
+      generation++;
       for (Entry entry : sessions.values()) {
         entry.retired = true;
         if (entry.inFlight == 0) {
