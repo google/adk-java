@@ -23,6 +23,7 @@ import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 import com.google.adk.agents.AgentMode;
@@ -586,6 +587,48 @@ final class WorkflowResumeTesting {
                           .collect(toImmutableList()))
                   .lastUpdateTime(session.lastUpdateTime())
                   .build());
+    }
+
+    @Override
+    public Single<ListSessionsResponse> listSessions(String appName, String userId) {
+      return delegate.listSessions(appName, userId);
+    }
+
+    @Override
+    public Completable deleteSession(String appName, String userId, String sessionId) {
+      return delegate.deleteSession(appName, userId, sessionId);
+    }
+
+    @Override
+    public Single<ListEventsResponse> listEvents(String appName, String userId, String sessionId) {
+      return delegate.listEvents(appName, userId, sessionId);
+    }
+  }
+
+  /** Stores each event on another thread shortly after the append starts, as a remote store can. */
+  static final class SlowAppendSessionService implements BaseSessionService {
+    private final InMemorySessionService delegate = new InMemorySessionService();
+
+    @Override
+    public Single<Event> appendEvent(Session session, Event event) {
+      return Single.timer(10, MILLISECONDS).flatMap(unused -> delegate.appendEvent(session, event));
+    }
+
+    // BaseSessionService's only abstract createSession overload is deprecated.
+    @SuppressWarnings("deprecation")
+    @Override
+    public Single<Session> createSession(
+        String appName,
+        String userId,
+        @Nullable ConcurrentMap<String, Object> state,
+        @Nullable String sessionId) {
+      return delegate.createSession(appName, userId, state, sessionId);
+    }
+
+    @Override
+    public Maybe<Session> getSession(
+        String appName, String userId, String sessionId, Optional<GetSessionConfig> config) {
+      return delegate.getSession(appName, userId, sessionId, config);
     }
 
     @Override

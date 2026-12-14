@@ -642,6 +642,55 @@ public final class StreamingResponseAggregatorTest {
   }
 
   @Test
+  public void droppedConflictingCalls_otherCallsRepeatingAModelId_countsEach() {
+    Part first =
+        functionCallPart(
+            FunctionCall.builder()
+                .id("call-1")
+                .name("get_weather")
+                .args(ImmutableMap.of("city", "Paris"))
+                .build());
+    Part otherName =
+        functionCallPart(
+            FunctionCall.builder()
+                .id("call-1")
+                .name("get_time")
+                .args(ImmutableMap.of("city", "Paris"))
+                .build());
+    Part otherArgs =
+        functionCallPart(
+            FunctionCall.builder()
+                .id("call-1")
+                .name("get_weather")
+                .args(ImmutableMap.of("city", "Rome"))
+                .build());
+
+    int dropped =
+        StreamingResponseAggregator.droppedConflictingCalls(
+            ImmutableList.of(Part.fromText("Checking."), first, otherName, otherArgs, first));
+
+    assertThat(dropped).isEqualTo(2);
+  }
+
+  @Test
+  public void droppedConflictingCalls_sameCallsOrClientIds_countsNone() {
+    Part withoutArgs = functionCallPart(FunctionCall.builder().id("call-1").name("ping").build());
+    Part withEmptyArgs =
+        functionCallPart(
+            FunctionCall.builder().id("call-1").name("ping").args(ImmutableMap.of()).build());
+    String clientId = FunctionCallIds.generateClientFunctionCallId();
+    Part clientCall = functionCallPart(FunctionCall.builder().id(clientId).name("ping").build());
+    Part otherClientCall =
+        functionCallPart(FunctionCall.builder().id(clientId).name("get_time").build());
+
+    int dropped =
+        StreamingResponseAggregator.droppedConflictingCalls(
+            ImmutableList.of(withoutArgs, withEmptyArgs, clientCall, otherClientCall));
+
+    assertThat(dropped).isEqualTo(0);
+  }
+
+  @Test
   public void aggregate_identicalCallsWithoutModelIds_areKept() {
     StreamingResponseAggregator aggregator = new StreamingResponseAggregator();
     process(

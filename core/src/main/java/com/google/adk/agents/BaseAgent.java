@@ -520,11 +520,12 @@ public abstract class BaseAgent extends BaseNode {
   }
 
   /**
-   * Delays a sub-agent's completion until the {@code Runner} has saved its last non-partial event
-   * that has an id; partial events are not appended to the session, and {@link PersistBarrier}
-   * tracks events by id. The {@code Runner} saves events in order, so once that event is saved the
-   * earlier ones are too, and the next sub-agent sees their state. That event must reach the {@code
-   * Runner} as it is emitted, or the returned stream never completes.
+   * Delays stream completion until the {@code Runner} has saved the stream's last non-partial event
+   * with an id; partial events are not appended to the session, and {@link PersistBarrier} tracks
+   * events by id. Because the {@code Runner} saves events in order, once that event is saved, the
+   * earlier ones are saved too, so what runs next (such as the next sub-agent) sees their state.
+   * That event must reach the {@code Runner} as it is emitted, or the returned stream never
+   * completes.
    */
   static FlowableTransformer<Event, Event> completeAfterPersisted(InvocationContext context) {
     return events ->
