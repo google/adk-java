@@ -345,8 +345,16 @@ final class StepResume {
     }
     Set<String> answered = new HashSet<>();
     for (Event event : events) {
+      // An agent asking for approval still owes its own tool result. Keep the existing
+      // response semantics for workflow nodes and other agents on the same branch.
+      boolean ownResponse =
+          context.nodePath().isEmpty() && context.agent().name().equals(event.author());
       for (FunctionResponse response : event.functionResponses()) {
-        response.id().ifPresent(answered::add);
+        response
+            .id()
+            .filter(
+                id -> !ownResponse || !event.actions().requestedToolConfirmations().containsKey(id))
+            .ifPresent(answered::add);
       }
     }
     // A partially answered pause keeps waiting.
