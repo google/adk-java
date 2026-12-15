@@ -17,6 +17,7 @@
 package com.google.adk.tools;
 
 import static com.google.common.base.Strings.isNullOrEmpty;
+import static java.util.stream.Collectors.joining;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.adk.agents.ConfigAgentUtils.ConfigurationException;
@@ -26,6 +27,8 @@ import com.google.adk.examples.ExampleUtils;
 import com.google.adk.models.LlmRequest;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.genai.types.Content;
+import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -63,31 +66,25 @@ public final class ExampleTool extends BaseTool {
   @Override
   public Completable processLlmRequest(
       LlmRequest.Builder llmRequestBuilder, ToolContext toolContext) {
-    // Do not add anything if no user text
+    List<Part> parts = toolContext.userContent().flatMap(Content::parts).orElse(ImmutableList.of());
+    if (parts.isEmpty()) {
+      return Completable.complete();
+    }
     String query =
-        toolContext
-            .userContent()
-            .flatMap(content -> content.parts().flatMap(parts -> parts.stream().findFirst()))
-            .flatMap(part -> part.text())
-            .orElse("");
-    if (query.isEmpty()) {
+        parts.stream()
+            .filter(part -> !part.thought().orElse(false))
+            .flatMap(part -> part.text().stream())
+            .filter(text -> !text.isEmpty())
+            .collect(joining(" "));
+    // A static list needs no query; a provider has nothing to search for without one.
+    if (query.isEmpty() && exampleProvider.isPresent()) {
       return Completable.complete();
     }
 
-    final String examplesBlock;
-    if (exampleProvider.isPresent()) {
-      examplesBlock = ExampleUtils.buildExampleSi(exampleProvider.get(), query);
-    } else if (!examples.isEmpty()) {
-      // Adapter provider that returns a fixed list irrespective of query
-      BaseExampleProvider provider = (unusedQuery) -> examples;
-      examplesBlock = ExampleUtils.buildExampleSi(provider, query);
-    } else {
-      return Completable.complete();
-    }
-
-    if (!examplesBlock.isEmpty()) {
-      llmRequestBuilder.appendInstructions(ImmutableList.of(examplesBlock));
-    }
+    BaseExampleProvider provider = exampleProvider.orElse(unusedQuery -> examples);
+    String model = llmRequestBuilder.build().model().orElse(null);
+    llmRequestBuilder.appendInstructions(
+        ImmutableList.of(ExampleUtils.buildExampleSi(provider, query, model)));
     // Delegate to BaseTool to keep any declaration bookkeeping (none for this tool)
     return super.processLlmRequest(llmRequestBuilder, toolContext);
   }
