@@ -67,6 +67,10 @@ public final class LlmEventSummarizer implements BaseEventSummarizer {
       {conversation_history}
       """;
 
+  // Tool call arguments and responses can be large, such as search results. Cap how much of each
+  // the prompt carries, so compaction does not inflate the context it exists to shrink.
+  private static final int MAX_TOOL_CONTENT_CHARS = 2000;
+
   private final BaseLlm baseLlm;
   private final String promptTemplate;
   private final InstantSource instantSource;
@@ -211,12 +215,24 @@ public final class LlmEventSummarizer implements BaseEventSummarizer {
   private String formatFunctionCallToString(String role, FunctionCall f) {
     return String.format(
         "%s: [FUNCTION_CALL: %s(%s)]",
-        role, f.name().orElse("unknown"), toJson(f.args().orElse(ImmutableMap.of())));
+        role, f.name().orElse("unknown"), truncate(toJson(f.args().orElse(ImmutableMap.of()))));
   }
 
   private String formatFunctionResponseToString(String role, FunctionResponse f) {
     return String.format(
         "%s: [FUNCTION_RESPONSE: %s -> %s]",
-        role, f.name().orElse("unknown"), toJson(f.response().orElse(ImmutableMap.of())));
+        role, f.name().orElse("unknown"), truncate(toJson(f.response().orElse(ImmutableMap.of()))));
+  }
+
+  /** Caps {@code text} at the tool content limit, in code points, noting how many it drops. */
+  private static String truncate(String text) {
+    int length = text.codePointCount(0, text.length());
+    if (length <= MAX_TOOL_CONTENT_CHARS) {
+      return text;
+    }
+    return text.substring(0, text.offsetByCodePoints(0, MAX_TOOL_CONTENT_CHARS))
+        + "... [truncated "
+        + (length - MAX_TOOL_CONTENT_CHARS)
+        + " chars]";
   }
 }
