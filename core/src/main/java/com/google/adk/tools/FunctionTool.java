@@ -34,6 +34,7 @@ import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -340,12 +341,17 @@ public class FunctionTool extends BaseTool {
   @SuppressWarnings("unchecked") // For tool parameter type casting.
   private @Nullable Object resolveArgumentValue(
       @Nullable Object argValue, Class<?> paramType, Type parameterizedType, String paramName) {
-    if (paramType.equals(List.class)) {
-      if (argValue instanceof List) {
-        Type type = ((ParameterizedType) parameterizedType).getActualTypeArguments()[0];
-        Class<?> typeArgClass = getTypeClass(type, paramName);
-        return createList((List<Object>) argValue, typeArgClass);
+    if (Collection.class.isAssignableFrom(paramType) && argValue instanceof List<?>) {
+      if (paramType.equals(List.class) && parameterizedType instanceof ParameterizedType pType) {
+        Type elementType = pType.getActualTypeArguments()[0];
+        if (elementType instanceof Class<?> || elementType instanceof ParameterizedType) {
+          Class<?> typeArgClass = getTypeClass(elementType, paramName);
+          return createList((List<Object>) argValue, typeArgClass);
+        }
       }
+      return objectMapper.convertValue(
+          argValue,
+          objectMapper.constructType(parameterizedType != null ? parameterizedType : paramType));
     } else if (argValue instanceof Map) {
       return objectMapper.convertValue(argValue, paramType);
     }
