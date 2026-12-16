@@ -34,9 +34,11 @@ import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -346,6 +348,13 @@ public class FunctionTool extends BaseTool {
         Class<?> typeArgClass = getTypeClass(type, paramName);
         return createList((List<Object>) argValue, typeArgClass);
       }
+    } else if (Set.class.isAssignableFrom(paramType) && argValue instanceof List<?> listValue) {
+      if (parameterizedType instanceof ParameterizedType pType) {
+        Type type = pType.getActualTypeArguments()[0];
+        Class<?> typeArgClass = getTypeClass(type, paramName);
+        return new LinkedHashSet<>(createList((List<Object>) listValue, typeArgClass));
+      }
+      return new LinkedHashSet<>(listValue);
     } else if (argValue instanceof Map) {
       return objectMapper.convertValue(argValue, paramType);
     }
@@ -381,9 +390,10 @@ public class FunctionTool extends BaseTool {
       }
       Annotations.Schema schema = parameters[i].getAnnotation(Annotations.Schema.class);
       Class<?> paramType = parameters[i].getType();
+      boolean isOptionalType = Optional.class.isAssignableFrom(paramType);
       if (!args.containsKey(paramName)) {
-        if (schema != null && schema.optional()) {
-          if (paramType.equals(Optional.class)) {
+        if ((schema != null && schema.optional()) || isOptionalType) {
+          if (isOptionalType) {
             arguments[i] = Optional.empty();
           } else {
             arguments[i] = null;
