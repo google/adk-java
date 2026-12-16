@@ -36,10 +36,13 @@ import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.SortedSet;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1360,4 +1363,100 @@ public final class FunctionToolTest {
   private record ParametrizedCustomType<T>(T value) {}
 
   private record Node(String value, Node next) {}
+
+  public static final class CollectionAndArrayToolMethods {
+    public static ImmutableMap<String, Object> processTagsAndLabels(
+        Set<PojoWithFields> tags, String[] labels) {
+      String firstTagField = tags.iterator().next().field1;
+      return ImmutableMap.of(
+          "tagCount",
+          tags.size(),
+          "firstTagField",
+          firstTagField,
+          "labelsJoined",
+          String.join(",", labels));
+    }
+
+    public static ImmutableMap<String, Object> processSortedAndCollection(
+        SortedSet<String> sortedTags, Collection<String> items) {
+      return ImmutableMap.of(
+          "sortedJoined",
+          String.join(",", sortedTags),
+          "itemCount",
+          items.size());
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static ImmutableMap<String, Object> processRawAndWildcardCollections(
+        List rawList, List<?> wildcardList, Set rawSet, Set<?> wildcardSet) {
+      return ImmutableMap.of(
+          "rawListSize",
+          rawList.size(),
+          "wildcardListSize",
+          wildcardList.size(),
+          "rawSetSize",
+          rawSet.size(),
+          "wildcardSetSize",
+          wildcardSet.size());
+    }
+  }
+
+  @Test
+  public void call_withSetOfPojoAndStringArrayParams_bindsElementsCorrectly() throws Exception {
+    Method method =
+        CollectionAndArrayToolMethods.class.getMethod(
+            "processTagsAndLabels", Set.class, String[].class);
+    FunctionTool tool = FunctionTool.create(null, method);
+
+    Map<String, Object> result =
+        tool.runAsync(
+                ImmutableMap.of(
+                    "tags", ImmutableList.of(ImmutableMap.of("field1", "alpha", "field2", 7)),
+                    "labels", ImmutableList.of("v1", "v2")),
+                toolContext)
+            .blockingGet();
+
+    assertThat(result)
+        .containsExactly("tagCount", 1, "firstTagField", "alpha", "labelsJoined", "v1,v2");
+  }
+
+  @Test
+  public void call_withSortedSetAndCollectionParams_bindsSubtypesCorrectly() throws Exception {
+    Method method =
+        CollectionAndArrayToolMethods.class.getMethod(
+            "processSortedAndCollection", SortedSet.class, Collection.class);
+    FunctionTool tool = FunctionTool.create(null, method);
+
+    Map<String, Object> result =
+        tool.runAsync(
+                ImmutableMap.of(
+                    "sortedTags", ImmutableList.of("zebra", "alpha", "beta"),
+                    "items", ImmutableList.of("one", "two")),
+                toolContext)
+            .blockingGet();
+
+    assertThat(result).containsExactly("sortedJoined", "alpha,beta,zebra", "itemCount", 2);
+  }
+
+  @Test
+  public void call_withRawAndWildcardListAndSetParams_bindsElementsCorrectly() throws Exception {
+    Method method =
+        CollectionAndArrayToolMethods.class.getMethod(
+            "processRawAndWildcardCollections", List.class, List.class, Set.class, Set.class);
+    FunctionTool tool = FunctionTool.create(null, method);
+
+    Map<String, Object> result =
+        tool.runAsync(
+                ImmutableMap.of(
+                    "rawList", ImmutableList.of("a", 1),
+                    "wildcardList", ImmutableList.of("b", 2, true),
+                    "rawSet", ImmutableList.of("x", "x", "y"),
+                    "wildcardSet", ImmutableList.of(10, 20)),
+                toolContext)
+            .blockingGet();
+
+    assertThat(result)
+        .containsExactly(
+            "rawListSize", 2, "wildcardListSize", 3, "rawSetSize", 2, "wildcardSetSize", 2);
+  }
 }
