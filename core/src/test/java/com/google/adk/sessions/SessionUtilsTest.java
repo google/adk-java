@@ -28,6 +28,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
+@SuppressWarnings("deprecation") // Tests the deprecated class itself.
 public class SessionUtilsTest {
 
   private static final byte[] payload = "payload".getBytes(UTF_8);
