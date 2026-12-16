@@ -20,6 +20,7 @@ import com.google.common.annotations.VisibleForTesting;
 import io.modelcontextprotocol.client.McpAsyncClient;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.client.transport.ServerParameters;
 import io.modelcontextprotocol.spec.McpClientTransport;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.McpSchema.ClientCapabilities;
@@ -107,6 +108,12 @@ public class McpSessionManager {
 
   public McpAsyncClient createAsyncSession() {
     return initializeAsyncSession(this.connectionParams, this.transportBuilder);
+  }
+
+  boolean isStdio() {
+    return connectionParams instanceof ServerParameters
+        || connectionParams instanceof StdioConnectionParameters
+        || connectionParams instanceof StdioServerParameters;
   }
 
   public static McpAsyncClient initializeAsyncSession(Object connectionParams) {

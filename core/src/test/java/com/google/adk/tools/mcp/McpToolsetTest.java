@@ -39,6 +39,7 @@ import io.modelcontextprotocol.client.transport.ServerParameters;
 import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.spec.McpSchema;
+import io.modelcontextprotocol.spec.McpTransportSessionNotFoundException;
 import java.util.List;
 import java.util.Map;
 import org.junit.After;
@@ -463,6 +464,125 @@ public class McpToolsetTest {
 
     assertThat(tool.name()).isEqualTo("tool1");
     assertThat(result).containsExactly("structured", ImmutableMap.of("count", 2));
+  }
+
+  @Test
+  public void close_stopsToolsReplacingTheirSession() {
+    McpSchema.Tool tool1 = McpSchema.Tool.builder("tool1", jsonMapper, "{}").build();
+    when(mockMcpSessionManager.createSession()).thenReturn(mockMcpSyncClient);
+    when(mockMcpSyncClient.listTools())
+        .thenReturn(McpSchema.ListToolsResult.builder(ImmutableList.of(tool1)).build());
+    RuntimeException dismissal = new RuntimeException("MCP session with server terminated");
+    when(mockMcpSyncClient.callTool(any())).thenThrow(dismissal);
+    McpToolset toolset = new McpToolset(mockMcpSessionManager, JsonBaseModel.getMapper());
+    BaseTool tool = getOnlyElement(toolset.getTools(mockReadonlyContext).toList().blockingGet());
+
+    toolset.close();
+
+    tool.runAsync(ImmutableMap.of(), mock(ToolContext.class))
+        .test()
+        .awaitDone(5, SECONDS)
+        .assertError(dismissal);
+    verify(mockMcpSessionManager).createSession();
+  }
+
+  @Test
+  public void getTools_toolsOfOneSession_shareItsReplacementAndCloseClosesBoth() {
+    McpSyncClient replacement = mock(McpSyncClient.class);
+    when(mockMcpSessionManager.createSession()).thenReturn(mockMcpSyncClient, replacement);
+    when(mockMcpSyncClient.listTools())
+        .thenReturn(
+            McpSchema.ListToolsResult.builder(
+                    ImmutableList.of(
+                        McpSchema.Tool.builder("tool1", jsonMapper, "{}").build(),
+                        McpSchema.Tool.builder("tool2", jsonMapper, "{}").build()))
+                .build());
+    when(mockMcpSyncClient.callTool(any()))
+        .thenThrow(new McpTransportSessionNotFoundException("sess-1"));
+    when(replacement.callTool(any()))
+        .thenReturn(
+            McpSchema.CallToolResult.builder(ImmutableList.of(new McpSchema.TextContent("ok")))
+                .build());
+    McpToolset toolset = new McpToolset(mockMcpSessionManager, JsonBaseModel.getMapper());
+    List<BaseTool> tools = toolset.getTools(mockReadonlyContext).toList().blockingGet();
+
+    assertThat(tools.get(0).runAsync(ImmutableMap.of(), mock(ToolContext.class)).blockingGet())
+        .containsKey("text_output");
+    assertThat(tools.get(1).runAsync(ImmutableMap.of(), mock(ToolContext.class)).blockingGet())
+        .containsKey("text_output");
+    toolset.close();
+
+    verify(mockMcpSessionManager, times(2)).createSession();
+    verify(mockMcpSyncClient).callTool(any());
+    verify(replacement, times(2)).callTool(any());
+    verify(mockMcpSyncClient).close();
+    verify(replacement).close();
+  }
+
+  @Test
+  public void close_afterListToolsRebuiltSession_stopsToolsOfTheOldSessionToo() {
+    McpSyncClient rebuiltClient = mock(McpSyncClient.class);
+    when(mockMcpSessionManager.createSession()).thenReturn(mockMcpSyncClient, rebuiltClient);
+    McpSchema.ListToolsResult toolsResult =
+        McpSchema.ListToolsResult.builder(
+                ImmutableList.of(McpSchema.Tool.builder("tool1", jsonMapper, "{}").build()))
+            .build();
+    when(mockMcpSyncClient.listTools())
+        .thenReturn(toolsResult)
+        .thenThrow(new IllegalStateException("connection lost"));
+    when(rebuiltClient.listTools()).thenReturn(toolsResult);
+    RuntimeException dismissal = new RuntimeException("MCP session with server terminated");
+    when(mockMcpSyncClient.callTool(any())).thenThrow(dismissal);
+    McpToolset toolset = new McpToolset(mockMcpSessionManager, JsonBaseModel.getMapper());
+    BaseTool oldTool = getOnlyElement(toolset.getTools(mockReadonlyContext).toList().blockingGet());
+    var unused = toolset.getTools(mockReadonlyContext).toList().blockingGet();
+
+    toolset.close();
+
+    oldTool
+        .runAsync(ImmutableMap.of(), mock(ToolContext.class))
+        .test()
+        .awaitDone(5, SECONDS)
+        .assertError(dismissal);
+    verify(mockMcpSessionManager, times(2)).createSession();
+    verify(mockMcpSyncClient).close();
+    verify(rebuiltClient).close();
+  }
+
+  @Test
+  public void close_afterMultipleReplacements_closesEverySession() {
+    McpSyncClient client1 = mock(McpSyncClient.class);
+    McpSyncClient client2 = mock(McpSyncClient.class);
+    when(mockMcpSessionManager.createSession()).thenReturn(mockMcpSyncClient, client1, client2);
+    when(mockMcpSyncClient.listTools())
+        .thenReturn(
+            McpSchema.ListToolsResult.builder(
+                    ImmutableList.of(McpSchema.Tool.builder("tool1", jsonMapper, "{}").build()))
+                .build());
+    when(mockMcpSyncClient.callTool(any()))
+        .thenThrow(new McpTransportSessionNotFoundException("sess-0"));
+    when(client1.callTool(any()))
+        .thenReturn(
+            McpSchema.CallToolResult.builder(ImmutableList.of(new McpSchema.TextContent("s1")))
+                .build())
+        .thenThrow(new McpTransportSessionNotFoundException("sess-1"));
+    when(client2.callTool(any()))
+        .thenReturn(
+            McpSchema.CallToolResult.builder(ImmutableList.of(new McpSchema.TextContent("s2")))
+                .build());
+    McpToolset toolset = new McpToolset(mockMcpSessionManager, JsonBaseModel.getMapper());
+    BaseTool tool = getOnlyElement(toolset.getTools(mockReadonlyContext).toList().blockingGet());
+
+    assertThat(tool.runAsync(ImmutableMap.of(), mock(ToolContext.class)).blockingGet())
+        .containsKey("text_output");
+    assertThat(tool.runAsync(ImmutableMap.of(), mock(ToolContext.class)).blockingGet())
+        .containsKey("text_output");
+    toolset.close();
+
+    verify(mockMcpSessionManager, times(3)).createSession();
+    verify(mockMcpSyncClient).close();
+    verify(client1).close();
+    verify(client2).close();
   }
 
   @Test

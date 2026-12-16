@@ -16,7 +16,7 @@
 
 package com.google.adk.tools.mcp;
 
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.JsonBaseModel;
@@ -24,15 +24,17 @@ import com.google.adk.tools.ToolContext;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.spec.McpSchema.CallToolRequest;
 import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
+import io.modelcontextprotocol.spec.McpSchema.InitializeResult;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
-import java.util.Collections;
-import java.util.LinkedHashMap;
+import io.reactivex.rxjava3.schedulers.Schedulers;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import org.jspecify.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Initializes a MCP tool.
@@ -41,8 +43,6 @@ import org.slf4j.LoggerFactory;
  * executing the tool from remote MCP Session.
  */
 public final class McpTool extends AbstractMcpTool<McpSyncClient> {
-
-  private static final Logger logger = LoggerFactory.getLogger(McpTool.class);
 
   /**
    * Creates a new McpTool with the default ObjectMapper.
@@ -53,7 +53,7 @@ public final class McpTool extends AbstractMcpTool<McpSyncClient> {
    * @throws IllegalArgumentException If mcpTool or mcpSession are null.
    */
   public McpTool(Tool mcpTool, McpSyncClient mcpSession, McpSessionManager mcpSessionManager) {
-    super(mcpTool, mcpSession, mcpSessionManager, JsonBaseModel.getMapper());
+    this(mcpTool, mcpSession, mcpSessionManager, JsonBaseModel.getMapper());
   }
 
   /**
@@ -70,7 +70,7 @@ public final class McpTool extends AbstractMcpTool<McpSyncClient> {
       McpSyncClient mcpSession,
       McpSessionManager mcpSessionManager,
       ObjectMapper objectMapper) {
-    super(mcpTool, mcpSession, mcpSessionManager, objectMapper);
+    this(mcpTool, mcpSession, mcpSessionManager, objectMapper, /* callToolResultMapper= */ null);
   }
 
   /** Creates a tool that maps call results with {@code callToolResultMapper} unless it is null. */
@@ -80,31 +80,92 @@ public final class McpTool extends AbstractMcpTool<McpSyncClient> {
       McpSessionManager mcpSessionManager,
       ObjectMapper objectMapper,
       @Nullable CallToolResultMapper callToolResultMapper) {
-    super(mcpTool, mcpSession, mcpSessionManager, objectMapper, callToolResultMapper);
+    this(
+        mcpTool,
+        holderOf(mcpSession),
+        mcpSessionManager,
+        objectMapper,
+        callToolResultMapper,
+        LIVENESS_PROBE_TIMEOUT);
   }
 
-  private void reinitializeSession() {
-    this.mcpSession = this.mcpSessionManager.createSession();
+  /** Creates a tool that shares {@code sessionHolder} with the other tools of its toolset. */
+  McpTool(
+      Tool mcpTool,
+      McpSessionHolder<McpSyncClient> sessionHolder,
+      McpSessionManager mcpSessionManager,
+      ObjectMapper objectMapper,
+      @Nullable CallToolResultMapper callToolResultMapper,
+      Duration livenessProbeTimeout) {
+    super(
+        mcpTool,
+        checkNotNull(sessionHolder).session(),
+        sessionHolder,
+        mcpSessionManager,
+        objectMapper,
+        callToolResultMapper,
+        livenessProbeTimeout);
   }
 
+  /**
+   * Calls the tool. When the server ends or drops its session, the call runs once more on a new
+   * session from the {@link McpSessionManager}, so a call already running on the server can run
+   * twice. When the session only seems gone because the server fails a ping, just a read-only or
+   * idempotent tool runs again, and other tools move to a new session on their next call.
+   */
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
-    return Single.<Optional<CallToolResult>>fromCallable(() ->
-            Optional.ofNullable(
-                mcpSession.callTool(
-                    new CallToolRequest(
-                        this.name(),
-                        Collections.unmodifiableMap(new LinkedHashMap<>(args)),
-                        /* meta= */ null))))
-        .retryWhen(errors ->
-            errors
-                .delay(100, MILLISECONDS)
-                .take(3)
-                .doOnNext(error -> {
-                  logger.error("Retrying callTool due to: {}", error.getMessage(), error);
-                  reinitializeSession();
-                }))
-        // Mapped after the retry, so a failing mapper does not call the tool again.
-        .map(callResult -> mapCallResult(callResult.orElse(null)));
+    return runWithSessionRecovery(args, new SyncSessionOps());
+  }
+
+  private final class SyncSessionOps implements SessionOps<McpSyncClient> {
+    @Override
+    public Single<Optional<CallToolResult>> callTool(
+        McpSyncClient session, CallToolRequest request) {
+      return Single.fromCallable(() -> Optional.ofNullable(session.callTool(request)));
+    }
+
+    @Override
+    public boolean callBlocks() {
+      return true;
+    }
+
+    @Override
+    public boolean isStdio() {
+      return mcpSessionManager.isStdio();
+    }
+
+    @Override
+    public @Nullable InitializeResult initialization(McpSyncClient session) {
+      return session.getCurrentInitializationResult();
+    }
+
+    @Override
+    public Completable ping(McpSyncClient session) {
+      // Blocks on its own thread, which the probe's timeout interrupts.
+      return Completable.create(emitter -> {
+            try {
+              session.ping();
+            } catch (Exception e) {
+              restoreInterrupt(e);
+              emitter.tryOnError(e);
+              return;
+            }
+            emitter.onComplete();
+          })
+          .subscribeOn(Schedulers.io());
+    }
+
+    @Override
+    public CompletionStage<McpSyncClient> newSession(McpSyncClient failed) {
+      return CompletableFuture.completedFuture(
+          checkNotNull(
+              mcpSessionManager.createSession(), "McpSessionManager returned a null session"));
+    }
+
+    @Override
+    public void close(McpSyncClient session) {
+      closeQuietly(session::close);
+    }
   }
 }

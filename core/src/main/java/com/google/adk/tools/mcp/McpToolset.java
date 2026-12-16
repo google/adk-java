@@ -30,10 +30,13 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Booleans;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.client.transport.ServerParameters;
 import io.modelcontextprotocol.spec.McpSchema.ListToolsResult;
 import io.reactivex.rxjava3.core.Flowable;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -59,10 +62,16 @@ import org.slf4j.LoggerFactory;
 public class McpToolset implements BaseToolset {
   private static final Logger logger = LoggerFactory.getLogger(McpToolset.class);
   private final McpSessionManager mcpSessionManager;
-  private McpSyncClient mcpSession;
+  private volatile McpSyncClient mcpSession;
   private final ObjectMapper objectMapper;
   private final @Nullable Object toolFilter;
   private final @Nullable CallToolResultMapper callToolResultMapper;
+  private final Object sessionHoldersLock = new Object();
+
+  // One per session the toolset created, so close() also stops and closes what tools replaced.
+  @GuardedBy("sessionHoldersLock")
+  private final IdentityHashMap<McpSyncClient, McpSessionHolder<McpSyncClient>> sessionHolders =
+      new IdentityHashMap<>();
 
   private static final int MAX_RETRIES = 3;
   private static final long RETRY_DELAY_MILLIS = 100;
@@ -379,78 +388,81 @@ public class McpToolset implements BaseToolset {
 
   @Override
   public Flowable<BaseTool> getTools(ReadonlyContext readonlyContext) {
-    return Flowable.defer(
-            () -> {
-              if (this.mcpSession == null) {
-                logger.info("MCP session is null, initializing.");
-                this.mcpSession = this.mcpSessionManager.createSession();
-              }
+    return Flowable.defer(() -> {
+          if (this.mcpSession == null) {
+            logger.info("MCP session is null, initializing.");
+            this.mcpSession = this.mcpSessionManager.createSession();
+          }
 
-              // Retrieve tools from the MCP session, wrap them in McpTool, filter them, and return
-              // as a Flowable.
-              ListToolsResult toolsResponse = this.mcpSession.listTools();
-              return Flowable.fromStream(
-                  toolsResponse.tools().stream()
-                      .filter(tool -> McpToolNameFilter.isAllowed(tool.name()))
-                      .map(
-                          tool ->
-                              new McpTool(
-                                  tool,
-                                  this.mcpSession,
-                                  this.mcpSessionManager,
-                                  this.objectMapper,
-                                  this.callToolResultMapper))
-                      .filter(tool -> isToolSelected(tool, toolFilter, readonlyContext)));
-            })
-        .retryWhen(
-            errorObservable ->
-                errorObservable.zipWith(
-                    Flowable.range(1, MAX_RETRIES),
-                    (error, retryCount) -> {
-                      if (error instanceof IllegalArgumentException) {
-                        // This could happen if parameters for tool loading are somehow invalid.
-                        // This is likely a fatal error and should not be retried.
-                        logger.error("Invalid argument encountered during tool loading.", error);
-                        throw new McpToolsetException.McpToolLoadingException(
-                            "Invalid argument encountered during tool loading.", error);
-                      } else if (error instanceof RuntimeException) {
-                        // Catch any other unexpected runtime exceptions
-                        logger.error(
-                            "Unexpected error during tool loading, retry attempt " + retryCount,
-                            error);
-                        logger.info(
-                            "Reinitializing MCP session before next retry for unexpected error.");
-                        this.mcpSession = null;
+          // Retrieve tools from the MCP session, wrap them in McpTool, filter them, and return
+          // as a Flowable.
+          return createTools(this.mcpSession, readonlyContext);
+        })
+        .retryWhen(errorObservable ->
+            errorObservable.zipWith(
+                Flowable.range(1, MAX_RETRIES),
+                (error, retryCount) -> {
+                  if (error instanceof IllegalArgumentException) {
+                    // This could happen if parameters for tool loading are somehow invalid.
+                    // This is likely a fatal error and should not be retried.
+                    logger.error("Invalid argument encountered during tool loading.", error);
+                    throw new McpToolsetException.McpToolLoadingException(
+                        "Invalid argument encountered during tool loading.", error);
+                  } else if (error instanceof RuntimeException) {
+                    // Catch any other unexpected runtime exceptions
+                    logger.error(
+                        "Unexpected error during tool loading, retry attempt " + retryCount, error);
+                    logger.info(
+                        "Reinitializing MCP session before next retry for unexpected error.");
+                    this.mcpSession = null;
 
-                        if (retryCount < MAX_RETRIES) {
-                          // For other general exceptions, we might still want to retry if they are
-                          // potentially transient, or if we don't have more specific handling. But
-                          // it's better to be specific. For now, we'll treat them as potentially
-                          // retryable but log them at a higher level.
+                    if (retryCount < MAX_RETRIES) {
+                      // For other general exceptions, we might still want to retry if they are
+                      // potentially transient, or if we don't have more specific handling. But
+                      // it's better to be specific. For now, we'll treat them as potentially
+                      // retryable but log them at a higher level.
 
-                          // Delay before retrying
-                          return Flowable.timer(RETRY_DELAY_MILLIS, MILLISECONDS);
-                        } else {
-                          logger.error(
-                              "Failed to load tools after multiple retries due to unexpected"
-                                  + " error.",
-                              error);
-                          throw new McpToolsetException.McpToolLoadingException(
-                              "Failed to load tools after multiple retries due to unexpected"
-                                  + " error.",
-                              error);
-                        }
-                      }
-                      // This line should ideally not be reached if retries are handled correctly or
-                      // an exception is always thrown.
-                      // If an unhandled error type occurs, propagate it.
-                      return Flowable.error(error);
-                    }))
+                      // Delay before retrying
+                      return Flowable.timer(RETRY_DELAY_MILLIS, MILLISECONDS);
+                    } else {
+                      logger.error(
+                          "Failed to load tools after multiple retries due to unexpected"
+                              + " error.",
+                          error);
+                      throw new McpToolsetException.McpToolLoadingException(
+                          "Failed to load tools after multiple retries due to unexpected"
+                              + " error.",
+                          error);
+                    }
+                  }
+                  // This line should ideally not be reached if retries are handled correctly or
+                  // an exception is always thrown.
+                  // If an unhandled error type occurs, propagate it.
+                  return Flowable.error(error);
+                }))
         .map(tools -> tools);
+  }
+
+  private Flowable<BaseTool> createTools(McpSyncClient session, ReadonlyContext readonlyContext) {
+    ListToolsResult toolsResponse = session.listTools();
+    McpSessionHolder<McpSyncClient> holder = holderFor(session);
+    return Flowable.fromStream(
+        toolsResponse.tools().stream()
+            .filter(tool -> McpToolNameFilter.isAllowed(tool.name()))
+            .<BaseTool>map(tool ->
+                new McpTool(
+                    tool,
+                    holder,
+                    this.mcpSessionManager,
+                    this.objectMapper,
+                    this.callToolResultMapper,
+                    AbstractMcpTool.LIVENESS_PROBE_TIMEOUT))
+            .filter(tool -> isToolSelected(tool, toolFilter, readonlyContext)));
   }
 
   @Override
   public void close() {
+    closeSessionHolders();
     if (this.mcpSession != null) {
       try {
         this.mcpSession.close();
@@ -462,6 +474,29 @@ public class McpToolset implements BaseToolset {
         // However, we log the error for debugging purposes.
       } finally {
         this.mcpSession = null;
+      }
+    }
+  }
+
+  private McpSessionHolder<McpSyncClient> holderFor(McpSyncClient session) {
+    synchronized (sessionHoldersLock) {
+      return sessionHolders.computeIfAbsent(session, McpSessionHolder::new);
+    }
+  }
+
+  // Stops replacements and closes the sessions tools replaced; close() closes mcpSession itself.
+  @SuppressWarnings("ReferenceEquality") // Compare MCP clients by identity.
+  private void closeSessionHolders() {
+    List<McpSessionHolder<McpSyncClient>> holders;
+    synchronized (sessionHoldersLock) {
+      holders = new ArrayList<>(sessionHolders.values());
+      sessionHolders.clear();
+    }
+    for (McpSessionHolder<McpSyncClient> holder : holders) {
+      for (McpSyncClient session : holder.close()) {
+        if (session != mcpSession) {
+          AbstractMcpTool.closeQuietly(session::close);
+        }
       }
     }
   }
