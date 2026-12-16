@@ -33,4 +33,12 @@ public interface McpTransportBuilder {
    * @throws IllegalArgumentException if the connectionParams are not supported or invalid.
    */
   McpClientTransport build(Object connectionParams);
+
+  /**
+   * Returns whether the transports this builder creates have no server-side session state, so tools
+   * skip ping-based session replacement.
+   */
+  default boolean isStateless() {
+    return false;
+  }
 }

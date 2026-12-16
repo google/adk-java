@@ -16,24 +16,27 @@
 
 package com.google.adk.tools.mcp;
 
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.tools.ToolContext;
 import io.modelcontextprotocol.client.McpAsyncClient;
-import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.McpSchema.CallToolRequest;
+import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
+import io.modelcontextprotocol.spec.McpSchema.InitializeResult;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
-import java.util.Collections;
-import java.util.LinkedHashMap;
+import io.reactivex.rxjava3.schedulers.Schedulers;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import org.jspecify.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import reactor.core.publisher.Mono;
 
 /**
  * Initializes a MCP tool.
@@ -42,8 +45,6 @@ import org.slf4j.LoggerFactory;
  * executing the tool from remote MCP Session.
  */
 public final class McpAsyncTool extends AbstractMcpTool<McpAsyncClient> {
-
-  private static final Logger logger = LoggerFactory.getLogger(McpAsyncTool.class);
 
   /**
    * Creates a new McpAsyncTool with the default ObjectMapper.
@@ -55,7 +56,7 @@ public final class McpAsyncTool extends AbstractMcpTool<McpAsyncClient> {
    */
   public McpAsyncTool(
       Tool mcpTool, McpAsyncClient mcpSession, McpSessionManager mcpSessionManager) {
-    super(mcpTool, mcpSession, mcpSessionManager, JsonBaseModel.getMapper());
+    this(mcpTool, mcpSession, mcpSessionManager, JsonBaseModel.getMapper());
   }
 
   /**
@@ -72,7 +73,7 @@ public final class McpAsyncTool extends AbstractMcpTool<McpAsyncClient> {
       McpAsyncClient mcpSession,
       McpSessionManager mcpSessionManager,
       ObjectMapper objectMapper) {
-    super(mcpTool, mcpSession, mcpSessionManager, objectMapper);
+    this(mcpTool, mcpSession, mcpSessionManager, objectMapper, /* callToolResultMapper= */ null);
   }
 
   /** Creates a tool that maps call results with {@code callToolResultMapper} unless it is null. */
@@ -82,50 +83,139 @@ public final class McpAsyncTool extends AbstractMcpTool<McpAsyncClient> {
       McpSessionManager mcpSessionManager,
       ObjectMapper objectMapper,
       @Nullable CallToolResultMapper callToolResultMapper) {
-    super(mcpTool, mcpSession, mcpSessionManager, objectMapper, callToolResultMapper);
+    this(
+        mcpTool,
+        holderOf(mcpSession),
+        mcpSessionManager,
+        objectMapper,
+        callToolResultMapper,
+        LIVENESS_PROBE_TIMEOUT);
   }
 
-  private Single<McpSchema.InitializeResult> reinitializeSession() {
-    McpAsyncClient client = this.mcpSessionManager.createAsyncSession();
-    return Single.fromCompletionStage(
-        client
-            .initialize()
-            .doOnSuccess(
-                initResult -> {
-                  logger.debug("Initialize McpAsyncClient Result: {}", initResult);
-                })
-            .doOnError(
-                e -> {
-                  logger.error("Initialize McpAsyncClient Failed: {}", e.getMessage(), e);
-                })
-            .doOnNext(
-                _initResult -> {
-                  this.mcpSession = client;
-                })
-            .toFuture());
+  /** Creates a tool that shares {@code sessionHolder} with the other tools of its toolset. */
+  McpAsyncTool(
+      Tool mcpTool,
+      McpSessionHolder<McpAsyncClient> sessionHolder,
+      McpSessionManager mcpSessionManager,
+      ObjectMapper objectMapper,
+      @Nullable CallToolResultMapper callToolResultMapper,
+      Duration livenessProbeTimeout) {
+    super(
+        mcpTool,
+        checkNotNull(sessionHolder).session(),
+        sessionHolder,
+        mcpSessionManager,
+        objectMapper,
+        callToolResultMapper,
+        livenessProbeTimeout);
   }
 
+  /**
+   * Calls the tool, retrying once on a new session from {@link McpSessionManager} when the session
+   * is lost. On a failed ping (including a sequential stdio server still busy with a timed-out
+   * call), only read-only or idempotent tools retry immediately while others switch on the next
+   * call; on Streamable HTTP session loss, an in-flight call can run twice.
+   */
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
-    return Single.defer(() ->
-            Maybe.fromCompletionStage(
-                    this.mcpSession
-                        .callTool(
-                            new CallToolRequest(
-                                this.name(),
-                                Collections.unmodifiableMap(new LinkedHashMap<>(args)),
-                                /* meta= */ null))
-                        .toFuture())
-                .map(Optional::of)
-                .defaultIfEmpty(Optional.empty()))
-        .retryWhen(errors ->
-            errors
-                .delay(100, MILLISECONDS)
-                .take(3)
-                .doOnNext(error ->
-                    logger.error("Retrying callTool due to: {}", error.getMessage(), error))
-                .flatMapSingle(unused -> this.reinitializeSession()))
-        // Mapped after the retry, so a failing mapper does not call the tool again.
-        .map(callResult -> mapCallResult(callResult.orElse(null)));
+    return runWithSessionRecovery(args, new AsyncSessionOps());
+  }
+
+  private final class AsyncSessionOps implements SessionOps<McpAsyncClient> {
+    @Override
+    public Single<Optional<CallToolResult>> callTool(
+        McpAsyncClient session, CallToolRequest request) {
+      return Maybe.fromPublisher(session.callTool(request))
+          .map(Optional::of)
+          .defaultIfEmpty(Optional.empty());
+    }
+
+    @Override
+    public boolean callBlocks() {
+      return false;
+    }
+
+    @Override
+    public boolean isStdio() {
+      return false;
+    }
+
+    @Override
+    public boolean isStateless() {
+      return mcpSessionManager.isStateless();
+    }
+
+    @Override
+    public @Nullable InitializeResult initialization(McpAsyncClient session) {
+      return session.getCurrentInitializationResult();
+    }
+
+    @Override
+    public Completable ping(McpAsyncClient session) {
+      Mono<Object> ping = session.ping();
+      // Only a mock returns null; treat it as an answer, like a mocked McpSyncClient.
+      return ping == null ? Completable.complete() : Completable.fromPublisher(ping);
+    }
+
+    @Override
+    public CompletionStage<McpAsyncClient> newSession(McpAsyncClient failed) {
+      McpAsyncClient client =
+          checkNotNull(
+              mcpSessionManager.createAsyncSession(), "McpSessionManager returned a null session");
+      CompletableFuture<McpAsyncClient> initialized = new CompletableFuture<>();
+      try {
+        // Subscribes now, so the SDK has set up the session before anything closes the client.
+        var unused =
+            client
+                .initialize()
+                .toFuture()
+                .whenComplete((result, error) -> {
+                  if (error == null) {
+                    initialized.complete(client);
+                    return;
+                  }
+                  try {
+                    closeUnlessShared(client, failed);
+                  } finally {
+                    initialized.completeExceptionally(error);
+                  }
+                });
+      } catch (Throwable e) {
+        closeUnlessShared(client, failed);
+        throw e;
+      }
+      return initialized;
+    }
+
+    @Override
+    public void close(McpAsyncClient session) {
+      scheduleClose(session);
+    }
+  }
+
+  // A manager may hand out one client to many callers; keep one that someone else set up.
+  @SuppressWarnings("ReferenceEquality") // Compare MCP clients by identity.
+  private static void closeUnlessShared(McpAsyncClient client, McpAsyncClient failed) {
+    if (client != failed && !isInitializedQuietly(client)) {
+      scheduleClose(client);
+    }
+  }
+
+  // Runs close off transport callbacks so transports awaiting in-flight calls cannot deadlock.
+  private static void scheduleClose(McpAsyncClient session) {
+    try {
+      var unused = Schedulers.io().scheduleDirect(() -> closeQuietly(session::close));
+    } catch (RuntimeException e) {
+      closeQuietly(session::close);
+    }
+  }
+
+  private static boolean isInitializedQuietly(McpAsyncClient client) {
+    try {
+      return client.isInitialized();
+    } catch (Exception e) {
+      restoreInterrupt(e);
+      return false;
+    }
   }
 }
