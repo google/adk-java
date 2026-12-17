@@ -16,6 +16,7 @@
 
 package com.google.adk.tools.mcp;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.modelcontextprotocol.client.McpAsyncClient;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
@@ -24,8 +25,12 @@ import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.McpSchema.ClientCapabilities;
 import io.modelcontextprotocol.spec.McpSchema.InitializeResult;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -53,6 +58,70 @@ public class McpSessionManager {
 
   public McpSyncClient createSession() {
     return initializeSession(this.connectionParams, this.transportBuilder);
+  }
+
+  /**
+   * Creates a session whose requests carry {@code headers} on top of the connection's own headers.
+   * A header given here replaces a connection header of the same name, ignoring case. Stdio
+   * connections have no headers, so for them this is the same as {@link #createSession()}.
+   *
+   * @param headers Headers to add to every request of the new session.
+   */
+  public McpSyncClient createSession(Map<String, String> headers) {
+    return initializeSession(withHeaders(this.connectionParams, headers), this.transportBuilder);
+  }
+
+  /** Whether the connection sends HTTP headers, so {@link #createSession(Map)} can use them. */
+  boolean supportsHeaders() {
+    return connectionParams instanceof SseServerParameters
+        || connectionParams instanceof StreamableHttpServerParameters;
+  }
+
+  /**
+   * Returns a copy of {@code connectionParams} with {@code headers} merged over its own headers, or
+   * {@code connectionParams} itself if there is nothing to add or it has no headers.
+   */
+  @VisibleForTesting
+  static Object withHeaders(Object connectionParams, Map<String, String> headers) {
+    if (headers.isEmpty()) {
+      return connectionParams;
+    }
+    if (connectionParams instanceof SseServerParameters sseParams) {
+      SseServerParameters.Builder builder =
+          SseServerParameters.builder()
+              .url(sseParams.url())
+              .headers(mergeHeaders(sseParams.headers(), headers))
+              .timeout(sseParams.timeout())
+              .sseReadTimeout(sseParams.sseReadTimeout());
+      if (sseParams.sseEndpoint() != null) {
+        builder.sseEndpoint(sseParams.sseEndpoint());
+      }
+      return builder.build();
+    }
+    if (connectionParams instanceof StreamableHttpServerParameters streamableParams) {
+      return new StreamableHttpServerParameters(
+          streamableParams.url(),
+          mergeHeaders(streamableParams.headers(), headers),
+          streamableParams.timeout(),
+          streamableParams.readTimeout(),
+          streamableParams.terminateOnClose());
+    }
+    return connectionParams;
+  }
+
+  private static <V> Map<String, V> mergeHeaders(
+      @Nullable Map<String, ? extends V> base, Map<String, ? extends V> overrides) {
+    Map<String, V> merged = new LinkedHashMap<>();
+    if (base != null) {
+      base.forEach(
+          (name, value) -> {
+            if (overrides.keySet().stream().noneMatch(name::equalsIgnoreCase)) {
+              merged.put(name, value);
+            }
+          });
+    }
+    merged.putAll(overrides);
+    return Collections.unmodifiableMap(merged);
   }
 
   public static McpSyncClient initializeSession(Object connectionParams) {
