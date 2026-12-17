@@ -1,0 +1,226 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// IntelliJ IDEA GDSL descriptor for the ADK & Google GenAI Groovy Builder DSL.
+
+def isTargetPackage = { String qname ->
+  qname != null && (qname.startsWith('com.google.adk.') || qname.startsWith('com.google.genai.'))
+}
+
+def findBuilderReturnType = { psiClass ->
+  if (psiClass == null || !isTargetPackage(psiClass.qualifiedName)) {
+    return null
+  }
+  def builderMethods = psiClass.findMethodsByName('builder', true)
+  for (m in builderMethods) {
+    if (m.hasModifierProperty('public') && m.hasModifierProperty('static')) {
+      def retClass = m.returnType?.resolve()
+      if (retClass != null && !retClass.findMethodsByName('build', true).isEmpty()) {
+        return retClass
+      }
+    }
+  }
+  def innerBuilder = psiClass.findInnerClassByName('Builder', false)
+  if (innerBuilder != null
+      && innerBuilder.hasModifierProperty('public')
+      && innerBuilder.hasModifierProperty('static')
+      && !innerBuilder.hasModifierProperty('abstract')
+      && !innerBuilder.isInterface()
+      && !innerBuilder.findMethodsByName('build', true).isEmpty()) {
+    return innerBuilder
+  }
+  return null
+}
+
+def resolveImportedTargetClasses = { file ->
+  def classes = [] as LinkedHashSet
+  if (file == null || !file.respondsTo('getImportStatements')) {
+    return classes
+  }
+  def facade = com.intellij.psi.JavaPsiFacade.getInstance(file.project)
+  def scope = file.resolveScope
+  for (imp in file.importStatements) {
+    def qname = imp.importReference?.qualifiedName
+    if (qname == null || !isTargetPackage(qname)) {
+      continue
+    }
+    if (imp.isOnDemand()) {
+      def pkg = facade.findPackage(qname)
+      if (pkg != null) {
+        for (cls in pkg.getClasses(scope)) {
+          if (findBuilderReturnType(cls) != null) {
+            classes << cls
+          }
+        }
+      }
+    } else {
+      def cls = facade.findClass(qname, scope)
+      if (cls != null && findBuilderReturnType(cls) != null) {
+        classes << cls
+      }
+    }
+  }
+  return classes
+}
+
+def contributeBuilderFactory = { targetCls ->
+  def qname = targetCls.qualifiedName
+  def contributed = false
+  for (m in targetCls.findMethodsByName('builder', true)) {
+    if (m.hasModifierProperty('public') && m.hasModifierProperty('static')) {
+      def params = [:]
+      m.parameterList.parameters.each { p ->
+        params[p.name ?: 'arg'] = p.type.canonicalText
+      }
+      params['body'] = 'groovy.lang.Closure'
+      method name: targetCls.name, type: qname, params: params, doc: "Groovy builder DSL for ${qname}"
+      contributed = true
+    }
+  }
+  if (!contributed) {
+    def innerBuilder = findBuilderReturnType(targetCls)
+    if (innerBuilder != null) {
+      def ctors = innerBuilder.constructors
+      if (ctors.length == 0) {
+        method name: targetCls.name, type: qname, params: [body: 'groovy.lang.Closure'],
+            doc: "Groovy builder DSL for ${qname}"
+      } else {
+        for (c in ctors) {
+          if (c.hasModifierProperty('public')) {
+            def params = [:]
+            c.parameterList.parameters.each { p ->
+              params[p.name ?: 'arg'] = p.type.canonicalText
+            }
+            params['body'] = 'groovy.lang.Closure'
+            method name: targetCls.name, type: qname, params: params,
+                doc: "Groovy builder DSL for ${qname}"
+          }
+        }
+      }
+    }
+  }
+}
+
+// 1. Top-level builder factory methods (e.g., `LlmAgent { ... }`, `Session("id") { ... }`).
+contributor(context(scope: scriptScope())) {
+  def file = place?.containingFile
+  for (cls in resolveImportedTargetClasses(file)) {
+    contributeBuilderFactory(cls)
+  }
+}
+
+contributor(context(ctype: 'java.lang.Object')) {
+  def file = place?.containingFile
+  for (cls in resolveImportedTargetClasses(file)) {
+    contributeBuilderFactory(cls)
+  }
+}
+
+// 2. Qualified inner-class builders (e.g., `Question.Choice { ... }`).
+contributor(context(ctype: 'java.lang.Class')) {
+  def outer = psiType?.resolve()
+  if (outer != null && isTargetPackage(outer.qualifiedName)) {
+    for (inner in outer.innerClasses) {
+      if (findBuilderReturnType(inner) != null) {
+        contributeBuilderFactory(inner)
+      }
+    }
+  }
+}
+
+// 3. Builder closure delegation, property-assignment hints, and nested property-closure sugar.
+def resolveBuilderDelegateForCall = { callExpr, file ->
+  def methodName = callExpr?.methodExpression?.referenceName
+  if (methodName == null) {
+    return null
+  }
+  for (cls in resolveImportedTargetClasses(file)) {
+    if (cls.name == methodName) {
+      return findBuilderReturnType(cls)
+    }
+  }
+  def qualifier = callExpr?.qualifierExpression
+  if (qualifier != null) {
+    def qname = qualifier.text + '.' + methodName
+    def facade = com.intellij.psi.JavaPsiFacade.getInstance(file.project)
+    def cls = facade.findClass(qname, file.resolveScope)
+    if (cls != null) {
+      return findBuilderReturnType(cls)
+    }
+  }
+  return null
+}
+
+def resolveBuilderChain = { closurePlace ->
+  def chain = []
+  def current = closurePlace
+  while (current != null) {
+    def call = enclosingCall(null, current)
+    if (call == null) {
+      break
+    }
+    chain.add(0, call)
+    current = call
+  }
+
+  def file = closurePlace?.containingFile
+  def activeBuilder = null
+  for (call in chain) {
+    def directBuilder = resolveBuilderDelegateForCall(call, file)
+    if (directBuilder != null) {
+      activeBuilder = directBuilder
+    } else if (activeBuilder != null) {
+      def propName = call.methodExpression?.referenceName
+      if (propName != null) {
+        def nestedBuilder = null
+        for (m in activeBuilder.findMethodsByName(propName, true)) {
+          if (m.hasModifierProperty('public') && !m.hasModifierProperty('static')
+              && m.parameterList.parametersCount == 1) {
+            def paramCls = m.parameterList.parameters[0].type?.resolve()
+            def candidate = findBuilderReturnType(paramCls)
+            if (candidate != null) {
+              nestedBuilder = candidate
+              break
+            }
+          }
+        }
+        activeBuilder = nestedBuilder
+      } else {
+        activeBuilder = null
+      }
+    }
+  }
+  return activeBuilder
+}
+
+contributor(context(scope: closureScope(isArg: true))) {
+  def builderClass = resolveBuilderChain(place)
+  if (builderClass != null) {
+    delegatesTo(builderClass)
+    for (m in builderClass.allMethods) {
+      if (m.hasModifierProperty('public') && !m.hasModifierProperty('static')
+          && m.parameterList.parametersCount == 1) {
+        def paramType = m.parameterList.parameters[0].type
+        property name: m.name, type: paramType.canonicalText
+        def nestedBuilder = findBuilderReturnType(paramType?.resolve())
+        if (nestedBuilder != null) {
+          method name: m.name, type: builderClass.qualifiedName,
+              params: [body: 'groovy.lang.Closure']
+        }
+      }
+    }
+  }
+}
