@@ -25,6 +25,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import javax.sql.DataSource;
+import org.flywaydb.core.api.FlywayException;
 import org.flywaydb.core.api.MigrationInfo;
 import org.flywaydb.core.api.callback.Callback;
 import org.flywaydb.core.api.callback.Context;
@@ -70,6 +71,9 @@ final class DatabaseSchemaMigrator {
   /** This module's Flyway history table, kept apart from the application's. */
   private static final String HISTORY_TABLE = "adk_schema_history";
 
+  /** One retry when another instance creates {@link #HISTORY_TABLE} during Flyway's check. */
+  private static final int MAX_HISTORY_RACE_ATTEMPTS = 2;
+
   /** The tables of the session schema, all created by version 1. */
   private static final Set<String> SESSION_TABLES =
       Set.of("adk_internal_metadata", "sessions", "events", "app_states", "user_states");
@@ -111,56 +115,79 @@ final class DatabaseSchemaMigrator {
    *     schema is only partly there, or the migration itself fails
    */
   static void migrate(DataSource dataSource, Dialect dialect) {
-    Phase phase = Phase.SCHEMA;
-    try {
-      refuseForeignTables(dataSource, dialect);
-      phase = Phase.MIGRATION;
-      // The class loader of this module, so that the scripts are found in its jar whatever the
-      // thread's context class loader is.
-      new FluentConfiguration(DatabaseSchemaMigrator.class.getClassLoader())
-          .dataSource(dataSource)
-          .locations(
-              "classpath:com/google/adk/sessions/migration/"
-                  + dialect.name().toLowerCase(Locale.ROOT))
-          .table(HISTORY_TABLE)
-          // Without a baseline Flyway refuses a schema that has tables but no history table,
-          // which is what an application's own database looks like on the first run.
-          .baselineOnMigrate(true)
-          .baselineVersion("0")
-          // This module must never be able to drop the tables of the schema it shares.
-          .cleanDisabled(true)
-          .failOnMissingLocations(true)
-          .validateMigrationNaming(true)
-          .callbacks(new RefuseExistingTables())
-          // An empty list of loggers keeps Flyway quiet; its own log lines include the JDBC URL.
-          .loggers(new String[0])
-          .load()
-          .migrate();
-      phase = Phase.SCHEMA;
-      // On a new connection, as the service will use: a data source that hands out private
-      // in-memory databases would have migrated one that nobody can reach afterwards.
-      if (!validateOwnership(dataSource, dialect)) {
-        throw new DatabaseDiagnostics.Configuration(
-            "The migrated ADK schema is not visible on a new database connection.");
+    for (int attempt = 1; ; attempt++) {
+      Phase phase = Phase.SCHEMA;
+      boolean hadHistory = false;
+      try {
+        hadHistory = refuseForeignTables(dataSource, dialect).contains(HISTORY_TABLE);
+        phase = Phase.MIGRATION;
+        // The class loader of this module, so that the scripts are found in its jar whatever the
+        // thread's context class loader is.
+        new FluentConfiguration(DatabaseSchemaMigrator.class.getClassLoader())
+            .dataSource(dataSource)
+            .locations(
+                "classpath:com/google/adk/sessions/migration/"
+                    + dialect.name().toLowerCase(Locale.ROOT))
+            .table(HISTORY_TABLE)
+            // Without a baseline Flyway refuses a schema that has tables but no history table,
+            // which is what an application's own database looks like on the first run.
+            .baselineOnMigrate(true)
+            .baselineVersion("0")
+            // This module must never be able to drop the tables of the schema it shares.
+            .cleanDisabled(true)
+            .failOnMissingLocations(true)
+            .validateMigrationNaming(true)
+            .callbacks(new RefuseExistingTables())
+            // An empty list of loggers keeps Flyway quiet; its own log lines include the JDBC URL.
+            .loggers(new String[0])
+            .load()
+            .migrate();
+        phase = Phase.SCHEMA;
+        // On a new connection, as the service will use: a data source that hands out private
+        // in-memory databases would have migrated one that nobody can reach afterwards.
+        if (!validateOwnership(dataSource, dialect)) {
+          throw new DatabaseDiagnostics.Configuration(
+              "The migrated ADK schema is not visible on a new database connection.");
+        }
+        return;
+      } catch (DatabaseDiagnostics.Configuration configuration) {
+        throw new SessionException(configuration.getMessage());
+      } catch (SQLException | RuntimeException e) {
+        // Flyway wraps what its callbacks throw.
+        DatabaseDiagnostics.Configuration refusal = refusal(e);
+        if (refusal != null) {
+          throw new SessionException(refusal.getMessage());
+        }
+        // Flyway skips re-checking history before baselining; retry once another caller creates it.
+        if (attempt < MAX_HISTORY_RACE_ATTEMPTS
+            && phase == Phase.MIGRATION
+            && !hadHistory
+            && e.getClass() == FlywayException.class
+            && e.getCause() == null
+            && historyTableExists(dataSource)) {
+          continue;
+        }
+        throw DatabaseDiagnostics.failure(
+            "migrate",
+            phase,
+            dialect,
+            phase == Phase.SCHEMA
+                ? "Unable to verify ADK schema ownership before or after migration."
+                : "Unable to migrate the ADK database schema; verify database and Flyway"
+                    + " configuration. If another instance was migrating at the same time, call"
+                    + " migrate() again.",
+            e);
       }
-    } catch (DatabaseDiagnostics.Configuration configuration) {
-      throw new SessionException(configuration.getMessage());
-    } catch (SQLException | RuntimeException e) {
-      // Flyway wraps what its callbacks throw.
-      DatabaseDiagnostics.Configuration refusal = refusal(e);
-      if (refusal != null) {
-        throw new SessionException(refusal.getMessage());
-      }
-      throw DatabaseDiagnostics.failure(
-          "migrate",
-          phase,
-          dialect,
-          phase == Phase.SCHEMA
-              ? "Unable to verify ADK schema ownership before or after migration."
-              : "Unable to migrate the ADK database schema; verify database and Flyway"
-                  + " configuration. If another instance was migrating at the same time, call"
-                  + " migrate() again.",
-          e);
+    }
+  }
+
+  private static boolean historyTableExists(DataSource dataSource) {
+    try (Connection connection = dataSource.getConnection()) {
+      DatabaseDiagnostics.requireConnection(connection, false);
+      return existingTables(connection).contains(HISTORY_TABLE);
+    } catch (SQLException | RuntimeException ignored) {
+      // Preserve the original migration failure instead of masking it with a probe error.
+      return false;
     }
   }
 
@@ -169,9 +196,10 @@ final class DatabaseSchemaMigrator {
    * creates anything. With the history table present it does nothing and leaves the schema to
    * Flyway and {@link RefuseExistingTables}.
    *
+   * @return the subset of this module's table names currently present in the schema
    * @throws DatabaseDiagnostics.Configuration if the schema holds such tables
    */
-  private static void refuseForeignTables(DataSource dataSource, Dialect dialect)
+  private static Set<String> refuseForeignTables(DataSource dataSource, Dialect dialect)
       throws SQLException {
     try (Connection connection = dataSource.getConnection()) {
       DatabaseDiagnostics.requireConnection(connection, true);
@@ -181,6 +209,7 @@ final class DatabaseSchemaMigrator {
         // throws.
         owned(connection, dialect, existing);
       }
+      return existing;
     }
   }
 

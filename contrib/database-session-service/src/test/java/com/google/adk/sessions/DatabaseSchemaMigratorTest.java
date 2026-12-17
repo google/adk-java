@@ -18,6 +18,7 @@ package com.google.adk.sessions;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.adk.sessions.DatabaseSessionService.Dialect;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -30,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -247,6 +249,35 @@ final class DatabaseSchemaMigratorTest {
     // Refused before the script ran, so Flyway recorded no failed version 1 to repair.
     assertThat(scalar(source, "SELECT COUNT(*) FROM adk_schema_history WHERE version='1'"))
         .isEqualTo("0");
+  }
+
+  @Test
+  void concurrentHistoryCreationDuringBaselineCheckRetriesAndSucceeds() throws Exception {
+    SQLiteDataSource source = source(directory.resolve("baseline-race.db"));
+    // WAL lets a second connection commit while Flyway's read connection is open (like MVCC).
+    execute(source, "PRAGMA journal_mode=WAL");
+    JdbcProbe probe = new JdbcProbe(source, Dialect.SQLITE);
+    AtomicInteger historyChecks = new AtomicInteger();
+    AtomicInteger injected = new AtomicInteger();
+    probe.hook =
+        (sql, after) -> {
+          // Finish a concurrent migration between Flyway's history and schema-empty checks.
+          if (after && sql.contains("tbl_name='adk_schema_history'")) {
+            historyChecks.incrementAndGet();
+          } else if (!after
+              && historyChecks.get() == 2
+              && sql.contains("SELECT tbl_name FROM")
+              && !sql.contains("adk_schema_history")
+              && injected.compareAndSet(0, 1)) {
+            new DatabaseSessionService(source).migrate().blockingAwait();
+          }
+        };
+
+    new DatabaseSessionService(probe).migrate().blockingAwait();
+
+    assertThat(injected.get()).isEqualTo(1);
+    assertThat(scalar(source, "SELECT COUNT(*) FROM adk_schema_history WHERE version='1'"))
+        .isEqualTo("1");
   }
 
   // @Test TODO(rekawek) FIXME Concurrent migrate() on SQLite fails with SQLITE_BUSY
