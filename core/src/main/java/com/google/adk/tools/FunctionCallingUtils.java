@@ -20,9 +20,11 @@ import static com.google.common.base.Preconditions.checkArgument;
 
 import com.fasterxml.jackson.databind.BeanDescription;
 import com.fasterxml.jackson.databind.JavaType;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.introspect.AnnotatedMember;
 import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
+import com.fasterxml.jackson.databind.node.NullNode;
 import com.google.adk.JsonBaseModel;
 import com.google.common.base.Strings;
 import com.google.genai.types.FunctionDeclaration;
@@ -38,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -95,7 +98,7 @@ public final class FunctionCallingUtils {
    * @return The generated {@link FunctionDeclaration}.
    * @throws IllegalArgumentException if a type is encountered that cannot be serialized by Jackson.
    */
-  public static FunctionDeclaration buildFunctionDeclaration(
+  static FunctionDeclaration buildFunctionDeclaration(
       Method func, List<String> ignoreParams, ObjectMapper objectMapper) {
     String name =
         func.isAnnotationPresent(Annotations.Schema.class)
@@ -249,13 +252,13 @@ public final class FunctionCallingUtils {
           || long.class.equals(rawClass)) {
         builder.type("NUMBER");
       } else if (rawClass.isEnum()) {
-        List<String> enumValues = new ArrayList<>();
-        for (Object enumConstant : rawClass.getEnumConstants()) {
-          // Use the mapper, not toString(), so the declared values are the ones FunctionTool
-          // accepts when it converts the model's argument back with the same mapper.
-          enumValues.add(objectMapper.convertValue(enumConstant, String.class));
+        builder.type("STRING");
+        // Declare a value the same mapper reads back to each constant. The text
+        // Jackson writes is not always a value it will accept.
+        List<String> enumValues = acceptedEnumValues(rawClass, objectMapper);
+        if (enumValues != null) {
+          builder.enum_(enumValues).format("enum");
         }
-        builder.enum_(enumValues).type("STRING").format("enum");
       } else { // POJO
         if (!objectMapper.canSerialize(rawClass)) {
           throw new IllegalArgumentException(
@@ -291,6 +294,55 @@ public final class FunctionCallingUtils {
 
     context.addDefinition(javaType, resultSchema);
     return resultSchema;
+  }
+
+  /**
+   * Returns a value the mapper reads back to each constant, or null if any constant has none. The
+   * enum list is then omitted and the schema stays a plain string.
+   */
+  private static @Nullable List<String> acceptedEnumValues(
+      Class<?> enumClass, ObjectMapper objectMapper) {
+    List<String> values = new ArrayList<>();
+    for (Object constant : enumClass.getEnumConstants()) {
+      JsonNode node;
+      try {
+        node = objectMapper.valueToTree(constant);
+      } catch (IllegalArgumentException e) {
+        node = NullNode.getInstance();
+      }
+      // Prefer the text Jackson writes, then the constant name, then toString(). A written
+      // number, such as an enum index, is only used when none of those read back.
+      List<String> candidates = new ArrayList<>();
+      if (node.isTextual()) {
+        candidates.add(node.textValue());
+      }
+      candidates.add(((Enum<?>) constant).name());
+      candidates.add(constant.toString());
+      if (node.isValueNode() && !node.isNull() && !node.isTextual()) {
+        candidates.add(node.asText());
+      }
+      Optional<String> accepted =
+          candidates.stream()
+              .filter(candidate -> readsBackTo(candidate, constant, enumClass, objectMapper))
+              .findFirst();
+      if (accepted.isEmpty()) {
+        return null;
+      }
+      values.add(accepted.get());
+    }
+    return values;
+  }
+
+  private static boolean readsBackTo(
+      String value, Object constant, Class<?> enumClass, ObjectMapper objectMapper) {
+    if (value == null) {
+      return false;
+    }
+    try {
+      return objectMapper.convertValue(value, enumClass) == constant;
+    } catch (IllegalArgumentException e) {
+      return false;
+    }
   }
 
   private FunctionCallingUtils() {}

@@ -19,9 +19,15 @@ package com.google.adk.tools;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonValue;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.NullNode;
+import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.events.ToolConfirmation;
@@ -338,6 +344,69 @@ public final class FunctionToolTest {
     Map<String, Object> result =
         tool.runAsync(ImmutableMap.of("size", "small"), toolContext).blockingGet();
     assertThat(result).containsExactly("size", "SMALL");
+  }
+
+  @Test
+  public void create_withReadEnumsUsingToStringMapper_declaresValuesTheMapperAccepts()
+      throws Exception {
+    ObjectMapper mapper = JsonBaseModel.getMapper().copy();
+    mapper.enable(DeserializationFeature.READ_ENUMS_USING_TO_STRING);
+    Method func = Functions.class.getDeclaredMethod("echoUnit", Functions.Unit.class);
+    FunctionTool tool = new MapperFunctionTool(func, mapper);
+
+    Schema unitSchema = tool.declaration().get().parameters().get().properties().get().get("unit");
+    assertThat(unitSchema.enum_()).hasValue(ImmutableList.of("celsius", "fahrenheit"));
+
+    for (String value : unitSchema.enum_().get()) {
+      Map<String, Object> result =
+          tool.runAsync(ImmutableMap.of("unit", value), toolContext).blockingGet();
+      assertThat(result).containsExactly("unit", value.toUpperCase(Locale.ROOT));
+    }
+  }
+
+  @Test
+  public void create_withJsonCreatorOfToString_declaresValuesTheCreatorAccepts() throws Exception {
+    FunctionTool tool = FunctionTool.create(Functions.class, "echoLabel");
+
+    Schema schema = tool.declaration().get().parameters().get().properties().get().get("label");
+    assertThat(schema.enum_()).hasValue(ImmutableList.of("hot", "cold"));
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of("label", "hot"), toolContext).blockingGet();
+    assertThat(result).containsExactly("label", "HOT");
+  }
+
+  @Test
+  public void create_withObjectShapedEnum_declaresConstantNames() throws Exception {
+    FunctionTool tool = FunctionTool.create(Functions.class, "echoAxis");
+
+    Schema schema = tool.declaration().get().parameters().get().properties().get().get("axis");
+    assertThat(schema.enum_()).hasValue(ImmutableList.of("X", "Y"));
+
+    for (String value : schema.enum_().get()) {
+      Map<String, Object> result =
+          tool.runAsync(ImmutableMap.of("axis", value), toolContext).blockingGet();
+      assertThat(result).containsExactly("axis", value);
+    }
+  }
+
+  @Test
+  public void create_withJsonValueReturningNull_doesNotThrow() throws Exception {
+    FunctionTool tool = FunctionTool.create(Functions.class, "echoPresence");
+
+    Schema schema = tool.declaration().get().parameters().get().properties().get().get("presence");
+    if (schema.enum_().isPresent()) {
+      for (String value : schema.enum_().get()) {
+        assertThat(value).isNotNull();
+        Map<String, Object> result =
+            tool.runAsync(ImmutableMap.of("presence", value), toolContext).blockingGet();
+        assertThat(result).containsKey("presence");
+      }
+    }
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of("presence", "here"), toolContext).blockingGet();
+    assertThat(result).containsExactly("presence", "HERE");
   }
 
   @Test
@@ -1062,6 +1131,13 @@ public final class FunctionToolTest {
     assertThat(toolContext.actions().requestedToolConfirmations()).containsKey("functionCallId");
   }
 
+  /** Uses the protected constructor that takes the caller's {@link ObjectMapper}. */
+  private static final class MapperFunctionTool extends FunctionTool {
+    MapperFunctionTool(Method func, ObjectMapper objectMapper) {
+      super(null, func, false, objectMapper);
+    }
+  }
+
   static class Functions {
 
     /** An enum whose toString() differs from the name Jackson binds. */
@@ -1089,6 +1165,58 @@ public final class FunctionToolTest {
 
     public static Map<String, Object> echoSize(@Annotations.Schema(name = "size") Size size) {
       return ImmutableMap.of("size", size.name());
+    }
+
+    /** Bound only by the lowercase {@code toString} form, not by the constant name. */
+    public enum Label {
+      HOT,
+      COLD;
+
+      @Override
+      public String toString() {
+        return name().toLowerCase(Locale.ROOT);
+      }
+
+      @JsonCreator
+      public static Label fromJson(String value) {
+        for (Label label : values()) {
+          if (label.toString().equals(value)) {
+            return label;
+          }
+        }
+        return null;
+      }
+    }
+
+    /** Serialized as an object. The name is still what a model argument sends. */
+    @JsonFormat(shape = JsonFormat.Shape.OBJECT)
+    public enum Axis {
+      X,
+      Y
+    }
+
+    /** One constant has no JSON text. Schema generation must not fail on that. */
+    public enum Presence {
+      HERE,
+      GONE;
+
+      @JsonValue
+      public String toJson() {
+        return this == GONE ? null : "here";
+      }
+    }
+
+    public static Map<String, Object> echoLabel(@Annotations.Schema(name = "label") Label label) {
+      return ImmutableMap.of("label", label.name());
+    }
+
+    public static Map<String, Object> echoAxis(@Annotations.Schema(name = "axis") Axis axis) {
+      return ImmutableMap.of("axis", axis.name());
+    }
+
+    public static Map<String, Object> echoPresence(
+        @Annotations.Schema(name = "presence") Presence presence) {
+      return ImmutableMap.of("presence", presence.name());
     }
 
     @Annotations.Schema(
