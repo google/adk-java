@@ -7604,7 +7604,6 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  @SuppressWarnings("CatchingUnchecked") // Bodies often catch Exception.
   public void requestInput_caughtAsException_stillPausesTheNode() {
     FunctionNode<Content, String> asker =
         FunctionNodes.of(
@@ -7765,7 +7764,6 @@ public final class FunctionNodeTest {
   }
 
   @Test
-  @SuppressWarnings("CatchingUnchecked") // Bodies often catch Exception.
   public void runNode_childPauseCaughtAsException_stillPausesTheParent() {
     FunctionNode<Content, Object> parent =
         FunctionNodes.builder(Content.class, Object.class)
