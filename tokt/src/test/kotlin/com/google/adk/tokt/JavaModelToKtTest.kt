@@ -17,6 +17,9 @@
 package com.google.adk.tokt
 
 import com.google.adk.kt.agents.LlmAgent as KtLlmAgent
+import com.google.adk.kt.models.LlmRequest as KtLlmRequest
+import com.google.adk.kt.models.LlmResponse as KtLlmResponse
+import com.google.adk.kt.models.Model as KtModel
 import com.google.adk.kt.runners.InMemoryRunner as KtInMemoryRunner
 import com.google.adk.kt.sessions.SessionKey as KtSessionKey
 import com.google.adk.kt.tools.BaseTool as KtBaseTool
@@ -39,6 +42,8 @@ import io.reactivex.rxjava3.core.Flowable
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.jvm.optionals.getOrNull
 import kotlin.test.Test
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 
@@ -97,10 +102,27 @@ class JavaModelToKtTest {
     // Arrange: a Java model whose capabilities() returns null, as a Mockito mock does.
     val gemini2 = JavaAdkToKt.asKtModel(RecordingJavaModel("gemini-2.5-flash", reported = null))
     val other = JavaAdkToKt.asKtModel(RecordingJavaModel("java-model", reported = null))
+    val live = JavaAdkToKt.asKtModel(RecordingJavaModel("gemini-3.8-live", reported = null))
 
     // Act & Assert
     assertThat(gemini2.capabilities.outputSchemaAndTools).isFalse()
     assertThat(other.capabilities.outputSchemaAndTools).isTrue()
+    assertThat(live.capabilities).isEqualTo(NameOnlyModel("gemini-3.8-live").capabilities)
+  }
+
+  @Test
+  fun capabilities_javaModelReportingCapabilities_keepsTheOtherNameDerivedCapabilities() {
+    // Arrange: a Gemini 3.0+ Live name, from which the name rule derives live capabilities too.
+    val nameDerived = NameOnlyModel("gemini-3.8-live").capabilities
+    val reportingTrue =
+      JavaAdkToKt.asKtModel(RecordingJavaModel("gemini-3.8-live", reported = true))
+    val reportingFalse =
+      JavaAdkToKt.asKtModel(RecordingJavaModel("gemini-3.8-live", reported = false))
+
+    // Act & Assert
+    assertThat(reportingTrue.capabilities).isEqualTo(nameDerived.copy(outputSchemaAndTools = true))
+    assertThat(reportingFalse.capabilities)
+      .isEqualTo(nameDerived.copy(outputSchemaAndTools = false))
   }
 
   /**
@@ -129,6 +151,12 @@ class JavaModelToKtTest {
 
     override fun connect(llmRequest: JavaLlmRequest): JavaBaseLlmConnection =
       throw UnsupportedOperationException()
+  }
+
+  /** A Kotlin model with the default, name-derived capabilities. */
+  private class NameOnlyModel(override val name: String) : KtModel {
+    override fun generateContent(request: KtLlmRequest, stream: Boolean): Flow<KtLlmResponse> =
+      emptyFlow()
   }
 
   private class LookupTool : KtBaseTool(name = "lookup", description = "Looks up a value.") {

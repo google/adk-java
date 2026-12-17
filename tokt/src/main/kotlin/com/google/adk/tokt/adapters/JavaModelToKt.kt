@@ -53,11 +53,11 @@ internal class JavaModelToKt(
 
   override val name: String = javaLlm.model()
 
-  // A Mockito mock of the Java model returns null; the Kotlin name rule decides then.
+  // Java reports only outputSchemaAndTools, or null from a Mockito mock; the name decides the rest.
   override val capabilities: LlmCapabilities
     get() =
       javaLlm.capabilities()?.let {
-        LlmCapabilities(outputSchemaAndTools = it.outputSchemaAndTools())
+        super.capabilities.copy(outputSchemaAndTools = it.outputSchemaAndTools())
       } ?: super.capabilities
 
   // Deferred into `flow {}` and run on dispatcher so the Java model's synchronous RxJava generation
