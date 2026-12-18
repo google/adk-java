@@ -29,6 +29,7 @@ import com.google.adk.sessions.Session;
 import com.google.adk.sessions.StateSchemaException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Schema;
 import com.google.protobuf.Timestamp;
@@ -674,6 +675,108 @@ public final class FunctionToolTest {
   }
 
   @Test
+  public void call_withMapDoubleParam_convertsIntegerValues() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "mapDoubleParam");
+    FunctionCall call =
+        FunctionCall.fromJson(
+            """
+            {"name":"mapDoubleParam","args":{"values":{"apple":1.5,"pear":2}}}
+            """);
+
+    Map<String, Object> result = tool.runAsync(call.args().get(), null).blockingGet();
+
+    assertThat(result).containsExactly("total", 3.5);
+  }
+
+  @Test
+  public void call_withMapDoubleParam_empty() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "mapDoubleParam");
+    FunctionCall call =
+        FunctionCall.fromJson("{\"name\":\"mapDoubleParam\",\"args\":{\"values\":{}}}");
+
+    Map<String, Object> result = tool.runAsync(call.args().get(), null).blockingGet();
+
+    assertThat(result).containsExactly("total", 0.0);
+  }
+
+  @Test
+  public void call_withMapPojoParam_convertsObjectValues() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "mapPojoParam");
+    FunctionCall call =
+        FunctionCall.fromJson(
+            """
+            {"name":"mapPojoParam","args":{"items":{"item":{"field1":"abc","field2":123}}}}
+            """);
+
+    Map<String, Object> result = tool.runAsync(call.args().get(), null).blockingGet();
+
+    assertThat(result).containsExactly("field1", "abc", "field2", 123);
+  }
+
+  @Test
+  public void call_withNestedMapParam_convertsKeysAndListElements() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "nestedMapParam");
+    FunctionCall call =
+        FunctionCall.fromJson(
+            """
+            {"name":"nestedMapParam","args":{"items":{"7":[{"field1":"abc","field2":123}]}}}
+            """);
+
+    Map<String, Object> result = tool.runAsync(call.args().get(), null).blockingGet();
+
+    assertThat(result).containsExactly("field1", "abc", "field2", 123);
+  }
+
+  @Test
+  public void call_withOptionalMapParam_present() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "optionalMapParam");
+    FunctionCall call =
+        FunctionCall.fromJson(
+            """
+            {"name":"optionalMapParam","args":{"items":{"item":{"field1":"abc","field2":123}}}}
+            """);
+
+    Map<String, Object> result = tool.runAsync(call.args().get(), null).blockingGet();
+
+    assertThat(result).containsExactly("field1", "abc", "field2", 123);
+  }
+
+  @Test
+  public void call_withOptionalMapParam_missing() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "optionalMapParam");
+    FunctionCall call = FunctionCall.fromJson("{\"name\":\"optionalMapParam\",\"args\":{}}");
+
+    Map<String, Object> result = tool.runAsync(call.args().get(), null).blockingGet();
+
+    assertThat(result).isEmpty();
+  }
+
+  @Test
+  public void call_withOptionalMapParam_null() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "optionalMapParam");
+    FunctionCall call =
+        FunctionCall.fromJson("{\"name\":\"optionalMapParam\",\"args\":{\"items\":null}}");
+
+    Map<String, Object> result = tool.runAsync(call.args().get(), null).blockingGet();
+
+    assertThat(result).isEmpty();
+  }
+
+  @Test
+  public void call_withRawMapParam_preservesValues() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "rawMapParam");
+    FunctionCall call =
+        FunctionCall.fromJson(
+            """
+            {"name":"rawMapParam","args":{"values":{"number":2,"item":{"field1":"abc"},"empty":null}}}
+            """);
+
+    Map<String, Object> result = tool.runAsync(call.args().get(), null).blockingGet();
+
+    assertThat(result).containsExactly("values", call.args().get().get("values"));
+  }
+
+  @Test
   public void call_throwsException_returnsInternalError() {
     FunctionTool tool = FunctionTool.create(Functions.class, "throwException");
 
@@ -1116,6 +1219,31 @@ public final class FunctionToolTest {
     public static ImmutableMap<String, Object> returnsParameterizedList(
         List<Map<String, String>> listParam, ToolContext toolContext) {
       return ImmutableMap.<String, Object>builder().put("listParam", listParam).buildOrThrow();
+    }
+
+    public static ImmutableMap<String, Object> mapDoubleParam(Map<String, Double> values) {
+      return ImmutableMap.of(
+          "total", values.values().stream().mapToDouble(Double::doubleValue).sum());
+    }
+
+    public static ImmutableMap<String, Object> mapPojoParam(Map<String, PojoWithFields> items) {
+      return pojoParamWithFields(items.get("item"));
+    }
+
+    public static ImmutableMap<String, Object> nestedMapParam(
+        Map<Integer, List<PojoWithFields>> items) {
+      return pojoParamWithFields(items.get(7).get(0));
+    }
+
+    public static ImmutableMap<String, Object> optionalMapParam(
+        @Annotations.Schema(name = "items", optional = true)
+            Optional<Map<String, PojoWithFields>> items) {
+      return items.map(Functions::mapPojoParam).orElseGet(ImmutableMap::of);
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static ImmutableMap<String, Object> rawMapParam(Map values) {
+      return ImmutableMap.of("values", values);
     }
 
     public static ImmutableMap<String, Object> pojoParamWithFields(PojoWithFields pojo) {
