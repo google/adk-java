@@ -105,7 +105,8 @@ public final class FunctionCallingUtils {
         continue;
       }
       Annotations.Schema schema = param.getAnnotation(Annotations.Schema.class);
-      if (schema == null || !schema.optional()) {
+      boolean isOptionalType = Optional.class.isAssignableFrom(param.getType());
+      if ((schema == null || !schema.optional()) && !isOptionalType) {
         required.add(paramName);
       }
       properties.put(paramName, buildSchemaFromParameter(param));
@@ -215,7 +216,7 @@ public final class FunctionCallingUtils {
       Schema.Builder builder = Schema.builder();
       Class<?> rawClass = javaType.getRawClass();
 
-      if (javaType.isCollectionLikeType() && List.class.isAssignableFrom(rawClass)) {
+      if (javaType.isCollectionLikeType() || javaType.isArrayType()) {
         builder
             .type("ARRAY")
             .items(buildSchemaRecursive(javaType.getContentType(), context, objectMapper));

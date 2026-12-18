@@ -19,11 +19,15 @@ package com.google.adk.tools;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Schema;
+import java.lang.reflect.Method;
 import java.lang.reflect.Type;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -101,5 +105,78 @@ public final class FunctionCallingUtilsTest {
             .build();
 
     assertThat(schema).isEqualTo(expectedSchema);
+  }
+
+  public static final class SampleToolMethods {
+    public static String search(String query, Optional<String> filter) {
+      return query + ":" + filter.orElse("none");
+    }
+
+    public static String searchWithDescription(
+        @Annotations.Schema(description = "Optional filter") Optional<String> filter) {
+      return filter.orElse("none");
+    }
+  }
+
+  @Test
+  public void buildFunctionDeclaration_unannotatedOptionalParam_omitsFromRequired()
+      throws Exception {
+    Method method = SampleToolMethods.class.getMethod("search", String.class, Optional.class);
+
+    FunctionDeclaration declaration =
+        FunctionCallingUtils.buildFunctionDeclaration(method, ImmutableList.of());
+
+    assertThat(declaration.parameters().get().required().get()).containsExactly("query");
+    assertThat(declaration.parameters().get().properties().get().get("filter"))
+        .isEqualTo(Schema.builder().type("STRING").nullable(true).build());
+  }
+
+  @Test
+  public void buildFunctionDeclaration_optionalParamWithDescriptionOnly_omitsFromRequired()
+      throws Exception {
+    Method method =
+        SampleToolMethods.class.getMethod("searchWithDescription", Optional.class);
+
+    FunctionDeclaration declaration =
+        FunctionCallingUtils.buildFunctionDeclaration(method, ImmutableList.of());
+
+    assertThat(declaration.parameters().get().required().get()).isEmpty();
+    assertThat(declaration.parameters().get().properties().get().get("filter"))
+        .isEqualTo(
+            Schema.builder()
+                .type("STRING")
+                .nullable(true)
+                .description("Optional filter")
+                .build());
+  }
+
+  @Test
+  public void buildSchemaFromType_setType_returnsArrayWithItems() {
+    Type type = new TypeReference<Set<String>>() {}.getType();
+
+    Schema schema = FunctionCallingUtils.buildSchemaFromType(type);
+
+    assertThat(schema)
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("STRING").build())
+                .build());
+  }
+
+  @Test
+  public void buildSchemaFromType_arrayTypes_returnArrayWithItems() {
+    assertThat(FunctionCallingUtils.buildSchemaFromType(String[].class))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("STRING").build())
+                .build());
+    assertThat(FunctionCallingUtils.buildSchemaFromType(int[].class))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("INTEGER").build())
+                .build());
   }
 }

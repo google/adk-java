@@ -40,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1360,4 +1361,85 @@ public final class FunctionToolTest {
   private record ParametrizedCustomType<T>(T value) {}
 
   private record Node(String value, Node next) {}
+
+  public static final class OptionalAndCollectionToolMethods {
+    public static ImmutableMap<String, Object> searchItems(
+        String query, Optional<String> filter) {
+      return ImmutableMap.of("query", query, "filter", filter.orElse("none"));
+    }
+
+    public static ImmutableMap<String, Object> searchWithDescribedOptional(
+        @Annotations.Schema(description = "Max results") Optional<Integer> limit) {
+      return ImmutableMap.of("limit", limit.orElse(-1));
+    }
+
+    public static ImmutableMap<String, Object> processTagsAndLabels(
+        Set<PojoWithFields> tags, String[] labels) {
+      String firstTagField = tags.iterator().next().field1;
+      return ImmutableMap.of(
+          "tagCount",
+          tags.size(),
+          "firstTagField",
+          firstTagField,
+          "labelsJoined",
+          String.join(",", labels));
+    }
+  }
+
+  @Test
+  public void call_withUnannotatedOptionalParamOmitted_bindsOptionalEmpty() throws Exception {
+    Method method =
+        OptionalAndCollectionToolMethods.class.getMethod(
+            "searchItems", String.class, Optional.class);
+    FunctionTool tool = FunctionTool.create(null, method);
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of("query", "adk"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("query", "adk", "filter", "none");
+  }
+
+  @Test
+  public void call_withUnannotatedOptionalParamPresent_bindsValue() throws Exception {
+    Method method =
+        OptionalAndCollectionToolMethods.class.getMethod(
+            "searchItems", String.class, Optional.class);
+    FunctionTool tool = FunctionTool.create(null, method);
+
+    Map<String, Object> result =
+        tool.runAsync(ImmutableMap.of("query", "adk", "filter", "open"), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("query", "adk", "filter", "open");
+  }
+
+  @Test
+  public void call_withDescribedOptionalParamOmitted_bindsOptionalEmpty() throws Exception {
+    Method method =
+        OptionalAndCollectionToolMethods.class.getMethod(
+            "searchWithDescribedOptional", Optional.class);
+    FunctionTool tool = FunctionTool.create(null, method);
+
+    Map<String, Object> result = tool.runAsync(ImmutableMap.of(), toolContext).blockingGet();
+
+    assertThat(result).containsExactly("limit", -1);
+  }
+
+  @Test
+  public void call_withSetOfPojoAndStringArrayParams_bindsElementsCorrectly() throws Exception {
+    Method method =
+        OptionalAndCollectionToolMethods.class.getMethod(
+            "processTagsAndLabels", Set.class, String[].class);
+    FunctionTool tool = FunctionTool.create(null, method);
+
+    Map<String, Object> result =
+        tool.runAsync(
+                ImmutableMap.of(
+                    "tags", ImmutableList.of(ImmutableMap.of("field1", "alpha", "field2", 7)),
+                    "labels", ImmutableList.of("v1", "v2")),
+                toolContext)
+            .blockingGet();
+
+    assertThat(result)
+        .containsExactly("tagCount", 1, "firstTagField", "alpha", "labelsJoined", "v1,v2");
+  }
 }
