@@ -549,6 +549,35 @@ class LangChain4jTest {
   }
 
   @Test
+  @DisplayName("Should keep the text of a non-streamed turn that also has calls")
+  void testGenerateContentWithChatModel_keepsTheTextNextToCalls() {
+    final AiMessage aiMessage =
+        AiMessage.builder()
+            .text("Let me check.")
+            .toolExecutionRequests(
+                List.of(
+                    ToolExecutionRequest.builder()
+                        .id("c1")
+                        .name("getWeather")
+                        .arguments("{\"city\":\"Paris\"}")
+                        .build()))
+            .build();
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(ChatResponse.builder().aiMessage(aiMessage).build());
+    final LlmRequest llmRequest =
+        LlmRequest.builder()
+            .contents(List.of(Content.fromParts(Part.fromText("What's the weather in Paris?"))))
+            .build();
+
+    final LlmResponse response = langChain4j.generateContent(llmRequest, false).blockingFirst();
+
+    final List<Part> parts = response.content().orElseThrow().parts().orElseThrow();
+    assertThat(parts).hasSize(2);
+    assertThat(parts.get(0).text()).hasValue("Let me check.");
+    assertThat(parts.get(1).functionCall().orElseThrow().id()).hasValue("c1");
+  }
+
+  @Test
   @DisplayName("Should pass configuration options to LangChain4j")
   void testGenerateContentWithConfigOptions() {
     // Given
