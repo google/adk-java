@@ -33,13 +33,19 @@ import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.jspecify.annotations.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public final class ExampleToolTest {
+
+  private static final Part PDF = Part.fromBytes(new byte[] {1, 2, 3}, "application/pdf");
+  private static final Part IMAGE = Part.fromBytes(new byte[] {1, 2, 3}, "image/png");
 
   /** Helper to create a minimal agent & context for testing. */
   private InvocationContext buildInvocationContext() {
@@ -53,6 +59,22 @@ public final class ExampleToolTest {
         .input(Content.fromParts(Part.fromText(in)))
         .output(ImmutableList.of(Content.fromParts(Part.fromText(out))))
         .build();
+  }
+
+  private ToolContext toolContextWithUserContent(@Nullable Content userContent) {
+    InvocationContext ctx = buildInvocationContext().toBuilder().userContent(userContent).build();
+    return ToolContext.builder(ctx).build();
+  }
+
+  /** Records every query it is asked for and returns one example. */
+  private static final class RecordingProvider implements BaseExampleProvider {
+    final List<String> queries = new ArrayList<>();
+
+    @Override
+    public ImmutableList<Example> getExamples(String query) {
+      queries.add(query);
+      return ImmutableList.of(makeExample("qin", "qout"));
+    }
   }
 
   @Test
@@ -90,24 +112,241 @@ public final class ExampleToolTest {
   }
 
   @Test
-  public void processLlmRequest_withEmptyUserContent_doesNotAppendFewShot() {
-    ExampleTool tool = ExampleTool.builder().addExample(makeExample("qin", "qout")).build();
-    InvocationContext ctxWithContent = buildInvocationContext();
-    InvocationContext ctx =
-        InvocationContext.builder()
-            .invocationId(ctxWithContent.invocationId())
-            .agent(ctxWithContent.agent())
-            .session(ctxWithContent.session())
-            .sessionService(ctxWithContent.sessionService())
-            .userContent(Content.fromParts(Part.fromText("")))
-            .runConfig(ctxWithContent.runConfig())
-            .build();
+  public void processLlmRequest_providerReturnsNoExamples_appendsEmptyFewShotBlock() {
+    ExampleTool tool =
+        ExampleTool.builder().exampleProvider(unusedQuery -> ImmutableList.of()).build();
+    InvocationContext ctx = buildInvocationContext();
     LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
 
     tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
-    LlmRequest updated = builder.build();
 
-    assertThat(updated.getSystemInstructions()).isEmpty();
+    assertThat(builder.build().getSystemInstructions())
+        .containsExactly(
+            """
+            <EXAMPLES>
+            Begin few-shot
+            The following are examples of user queries and model responses using the available tools.
+
+            End few-shot
+            <EXAMPLES>\
+            """);
+  }
+
+  @Test
+  public void processLlmRequest_withoutExamples_appendsEmptyFewShotBlock() {
+    ExampleTool tool = ExampleTool.builder().build();
+    InvocationContext ctx = buildInvocationContext();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
+
+    assertThat(builder.build().getSystemInstructions())
+        .containsExactly(
+            """
+            <EXAMPLES>
+            Begin few-shot
+            The following are examples of user queries and model responses using the available tools.
+
+            End few-shot
+            <EXAMPLES>\
+            """);
+  }
+
+  @Test
+  public void processLlmRequest_withProviderAndInlineExamples_usesProvider() {
+    ExampleTool tool =
+        ExampleTool.builder()
+            .addExample(makeExample("inline_in", "inline_out"))
+            .exampleProvider(ProviderHolder.EXAMPLES)
+            .build();
+    InvocationContext ctx = buildInvocationContext();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
+
+    String si = String.join("\n", builder.build().getSystemInstructions());
+    assertThat(si).contains("qin");
+    assertThat(si).doesNotContain("inline_in");
+  }
+
+  @Test
+  public void processLlmRequest_requestWithoutModel_usesPlainFence() {
+    ExampleTool tool =
+        ExampleTool.builder()
+            .addExample(
+                Example.builder()
+                    .input(Content.fromParts(Part.fromText("qin")))
+                    .output(
+                        ImmutableList.of(
+                            Content.builder()
+                                .role("model")
+                                .parts(Part.fromFunctionCall("f", ImmutableMap.of()))
+                                .build()))
+                    .build())
+            .build();
+    InvocationContext ctx = buildInvocationContext();
+    LlmRequest.Builder builder = LlmRequest.builder();
+
+    tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
+
+    String si = String.join("\n", builder.build().getSystemInstructions());
+    assertThat(si).contains("[model]\n```\nf()\n```\n");
+    assertThat(si).doesNotContain("tool_code");
+  }
+
+  @Test
+  public void processLlmRequest_emptyTextWithStaticList_appendsExamples() {
+    ExampleTool tool = ExampleTool.builder().addExample(makeExample("qin", "qout")).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder, toolContextWithUserContent(Content.fromParts(Part.fromText(""))))
+        .blockingAwait();
+
+    assertThat(String.join("\n", builder.build().getSystemInstructions())).contains("qin");
+  }
+
+  @Test
+  public void processLlmRequest_leadingNonTextPartWithStaticList_appendsExamples() {
+    ExampleTool tool = ExampleTool.builder().addExample(makeExample("qin", "qout")).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder,
+            toolContextWithUserContent(
+                Content.fromParts(PDF, Part.fromText("Summarize this document"))))
+        .blockingAwait();
+
+    assertThat(String.join("\n", builder.build().getSystemInstructions())).contains("qin");
+  }
+
+  @Test
+  public void processLlmRequest_nonTextTurnWithStaticList_appendsExamples() {
+    ExampleTool tool = ExampleTool.builder().addExample(makeExample("qin", "qout")).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(builder, toolContextWithUserContent(Content.fromParts(IMAGE)))
+        .blockingAwait();
+
+    assertThat(String.join("\n", builder.build().getSystemInstructions())).contains("qin");
+  }
+
+  @Test
+  public void processLlmRequest_leadingNonTextPartWithProvider_queriesWithText() {
+    RecordingProvider provider = new RecordingProvider();
+    ExampleTool tool = ExampleTool.builder().exampleProvider(provider).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder,
+            toolContextWithUserContent(
+                Content.fromParts(PDF, Part.fromText("Summarize this document"))))
+        .blockingAwait();
+
+    assertThat(provider.queries).containsExactly("Summarize this document");
+    assertThat(String.join("\n", builder.build().getSystemInstructions())).contains("qin");
+  }
+
+  @Test
+  public void processLlmRequest_multipleTextParts_joinsQueryWithSpace() {
+    RecordingProvider provider = new RecordingProvider();
+    ExampleTool tool = ExampleTool.builder().exampleProvider(provider).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder,
+            toolContextWithUserContent(
+                Content.fromParts(
+                    Part.fromText("[Attachment]"), IMAGE, Part.fromText("What error is shown?"))))
+        .blockingAwait();
+
+    assertThat(provider.queries).containsExactly("[Attachment] What error is shown?");
+  }
+
+  @Test
+  public void processLlmRequest_emptyTextPart_skippedInQuery() {
+    RecordingProvider provider = new RecordingProvider();
+    ExampleTool tool = ExampleTool.builder().exampleProvider(provider).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder,
+            toolContextWithUserContent(
+                Content.fromParts(Part.fromText("a"), Part.fromText(""), Part.fromText("b"))))
+        .blockingAwait();
+
+    assertThat(provider.queries).containsExactly("a b");
+  }
+
+  @Test
+  public void processLlmRequest_thoughtPart_excludedFromQuery() {
+    RecordingProvider provider = new RecordingProvider();
+    ExampleTool tool = ExampleTool.builder().exampleProvider(provider).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder,
+            toolContextWithUserContent(
+                Content.fromParts(
+                    Part.builder().text("internal reasoning").thought(true).build(),
+                    Part.builder().text("Look at this.").thought(false).build(),
+                    Part.fromText("What error is shown?"))))
+        .blockingAwait();
+
+    assertThat(provider.queries).containsExactly("Look at this. What error is shown?");
+  }
+
+  @Test
+  public void processLlmRequest_onlyThoughtWithProvider_appendsNothing() {
+    RecordingProvider provider = new RecordingProvider();
+    ExampleTool tool = ExampleTool.builder().exampleProvider(provider).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder,
+            toolContextWithUserContent(
+                Content.fromParts(Part.builder().text("internal reasoning").thought(true).build())))
+        .blockingAwait();
+
+    assertThat(provider.queries).isEmpty();
+    assertThat(builder.build().getSystemInstructions()).isEmpty();
+  }
+
+  @Test
+  public void processLlmRequest_onlyEmptyOrNonTextPartsWithProvider_appendsNothing() {
+    RecordingProvider provider = new RecordingProvider();
+    ExampleTool tool = ExampleTool.builder().exampleProvider(provider).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder, toolContextWithUserContent(Content.fromParts(Part.fromText(""), IMAGE)))
+        .blockingAwait();
+
+    assertThat(provider.queries).isEmpty();
+    assertThat(builder.build().getSystemInstructions()).isEmpty();
+  }
+
+  @Test
+  public void processLlmRequest_withoutUserContent_appendsNothing() {
+    ExampleTool tool = ExampleTool.builder().addExample(makeExample("qin", "qout")).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(builder, toolContextWithUserContent(null)).blockingAwait();
+
+    assertThat(builder.build().getSystemInstructions()).isEmpty();
+  }
+
+  @Test
+  public void processLlmRequest_emptyPartsList_appendsNothing() {
+    ExampleTool tool = ExampleTool.builder().addExample(makeExample("qin", "qout")).build();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(
+            builder,
+            toolContextWithUserContent(Content.builder().parts(ImmutableList.of()).build()))
+        .blockingAwait();
+
+    assertThat(builder.build().getSystemInstructions()).isEmpty();
   }
 
   @Test

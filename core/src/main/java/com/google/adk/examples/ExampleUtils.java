@@ -19,30 +19,39 @@ package com.google.adk.examples;
 import static java.util.stream.Collectors.joining;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
+import com.fasterxml.jackson.core.util.DefaultPrettyPrinter.NopIndenter;
+import com.fasterxml.jackson.core.util.Separators;
+import com.fasterxml.jackson.core.util.Separators.Spacing;
+import com.fasterxml.jackson.databind.BeanDescription;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.JsonSerializer;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationConfig;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.ser.BeanSerializerModifier;
+import com.fasterxml.jackson.databind.ser.impl.UnknownSerializer;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import com.google.adk.JsonBaseModel;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
+import java.util.LinkedHashMap;
 import java.util.List;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.util.Map;
+import org.jspecify.annotations.Nullable;
 
 /** Utility class for examples. */
 public final class ExampleUtils {
-
-  private static final Logger logger = LoggerFactory.getLogger(ExampleUtils.class);
 
   // Constant parts of the example string
   private static final String EXAMPLES_INTRO =
       "<EXAMPLES>\nBegin few-shot\nThe following are examples of user queries and"
           + " model responses using the available tools.\n\n";
-  private static final String EXAMPLES_END =
-      "End few-shot\nNow, try to follow these examples and complete the following"
-          + " conversation\n<EXAMPLES>";
+  private static final String EXAMPLES_END = "End few-shot\n<EXAMPLES>";
 
   @SuppressWarnings("InlineFormatString")
   private static final String EXAMPLE_START = "EXAMPLE %d:\nBegin example\n";
@@ -50,122 +59,184 @@ public final class ExampleUtils {
   private static final String EXAMPLE_END = "End example\n\n";
   private static final String USER_PREFIX = "[user]\n";
   private static final String MODEL_PREFIX = "[model]\n";
+  private static final String FUNCTION_PREFIX = "```\n";
   private static final String FUNCTION_CALL_PREFIX = "```tool_code\n";
   private static final String FUNCTION_CALL_SUFFIX = "\n```\n";
   private static final String FUNCTION_RESPONSE_PREFIX = "```tool_outputs\n";
   private static final String FUNCTION_RESPONSE_SUFFIX = "\n```\n";
 
-  private static final ObjectMapper objectMapper = JsonBaseModel.getMapper();
+  // The separators of Python's json.dumps, as in ADK Python's function responses.
+  private static final DefaultPrettyPrinter JSON_DUMPS_PRINTER =
+      new DefaultPrettyPrinter(
+              Separators.createDefaultInstance()
+                  .withObjectFieldValueSpacing(Spacing.AFTER)
+                  .withObjectEntrySpacing(Spacing.AFTER)
+                  .withObjectEmptySeparator("")
+                  .withArrayValueSpacing(Spacing.AFTER)
+                  .withArrayEmptySeparator(""))
+          .withObjectIndenter(NopIndenter.instance)
+          .withArrayIndenter(NopIndenter.instance);
+
+  // A value with no JSON properties is written as its string form, like Python's default=str.
+  private static final SimpleModule TO_STRING_FOR_UNKNOWN =
+      new SimpleModule()
+          .setSerializerModifier(
+              new BeanSerializerModifier() {
+                @Override
+                public JsonSerializer<?> modifySerializer(
+                    SerializationConfig config,
+                    BeanDescription description,
+                    JsonSerializer<?> serializer) {
+                  return serializer instanceof UnknownSerializer
+                      ? ToStringSerializer.instance
+                      : serializer;
+                }
+              });
 
   /**
    * Converts a list of examples into a formatted few-shot prompt string.
    *
    * @param examples List of examples.
+   * @param model Name of the model the prompt is for, or {@code null}.
    * @return string representation of the examples block.
    */
-  private static String convertExamplesToText(List<Example> examples) {
-    if (examples.isEmpty()) {
-      return "";
-    }
-    StringBuilder examplesStr = new StringBuilder();
-
-    // super header
-    examplesStr.append(EXAMPLES_INTRO);
+  private static String convertExamplesToText(List<Example> examples, @Nullable String model) {
+    // Loose match: vendor-hosted ids like "google.gemini-2.5-flash" are Gemini.
+    boolean isGemini = model == null || model.contains("gemini-");
+    StringBuilder examplesStr = new StringBuilder(EXAMPLES_INTRO);
 
     for (int i = 0; i < examples.size(); i++) {
       Example example = examples.get(i);
+      examplesStr.append(String.format(EXAMPLE_START, i + 1)).append(USER_PREFIX);
+      appendInput(example.input(), examplesStr);
 
-      // header
-      examplesStr.append(String.format(EXAMPLE_START, i + 1));
-
-      // user content
-      appendInput(example, examplesStr);
-
-      // model content
+      String previousRolePrefix = null;
       for (Content content : example.output()) {
-        appendOutput(content, examplesStr);
+        String rolePrefix = content.role().orElse("").equals("model") ? MODEL_PREFIX : USER_PREFIX;
+        if (!rolePrefix.equals(previousRolePrefix)) {
+          examplesStr.append(rolePrefix);
+        }
+        previousRolePrefix = rolePrefix;
+        for (Part part : content.parts().orElse(ImmutableList.of())) {
+          appendOutputPart(part, isGemini, examplesStr);
+        }
       }
 
-      // footer
       examplesStr.append(EXAMPLE_END);
     }
 
-    // super footer
-    examplesStr.append(EXAMPLES_END);
-
-    return examplesStr.toString();
+    return examplesStr.append(EXAMPLES_END).toString();
   }
 
-  private static void appendInput(Example example, StringBuilder builder) {
-    example
-        .input()
-        .parts()
-        .flatMap(parts -> parts.stream().findFirst().flatMap(Part::text))
-        .ifPresent(text -> builder.append(USER_PREFIX).append(text).append("\n\n"));
-  }
-
-  private static void appendOutput(Content output, StringBuilder builder) {
-    String rolePrefix = output.role().orElse("").equals("model") ? MODEL_PREFIX : USER_PREFIX;
-    for (Part part : output.parts().orElse(ImmutableList.of())) {
-      if (part.functionCall().isPresent()) {
-        appendFunctionCall(part.functionCall().get(), rolePrefix, builder);
-      } else if (part.functionResponse().isPresent()) {
-        appendFunctionResponse(part.functionResponse().get(), builder);
-      } else if (part.text().isPresent()) {
-        builder.append(rolePrefix).append(part.text().get()).append("\n");
-      }
+  private static void appendInput(Content input, StringBuilder builder) {
+    List<Part> parts = input.parts().orElse(ImmutableList.of());
+    if (!parts.isEmpty()) {
+      builder
+          .append(
+              parts.stream()
+                  .flatMap(part -> part.text().stream())
+                  .filter(text -> !text.isEmpty())
+                  .collect(joining("\n")))
+          .append("\n");
     }
   }
 
-  private static void appendFunctionCall(
-      FunctionCall functionCall, String rolePrefix, StringBuilder builder) {
+  private static void appendOutputPart(Part part, boolean isGemini, StringBuilder builder) {
+    if (part.functionCall().isPresent()) {
+      builder
+          .append(isGemini ? FUNCTION_PREFIX : FUNCTION_CALL_PREFIX)
+          .append(functionCallText(part.functionCall().get()))
+          .append(FUNCTION_CALL_SUFFIX);
+    } else if (part.functionResponse().isPresent()) {
+      builder
+          .append(isGemini ? FUNCTION_PREFIX : FUNCTION_RESPONSE_PREFIX)
+          .append(functionResponseText(part.functionResponse().get()))
+          .append(FUNCTION_RESPONSE_SUFFIX);
+    } else {
+      part.text()
+          .filter(text -> !text.isEmpty())
+          .ifPresent(text -> builder.append(text).append("\n"));
+    }
+  }
+
+  private static String functionCallText(FunctionCall functionCall) {
     String argsString =
         functionCall.args().stream()
             .flatMap(argsMap -> argsMap.entrySet().stream())
-            .map(
-                entry -> {
-                  String key = entry.getKey();
-                  Object value = entry.getValue();
-                  if (value instanceof String) {
-                    return String.format("%s='%s'", key, value);
-                  } else {
-                    return String.format("%s=%s", key, value);
-                  }
-                })
+            .map(entry -> {
+              String key = entry.getKey();
+              Object value = entry.getValue();
+              if (value instanceof String) {
+                return String.format("%s='%s'", key, value);
+              } else {
+                return String.format("%s=%s", key, argumentText(value));
+              }
+            })
             .collect(joining(", "));
-    builder
-        .append(rolePrefix)
-        .append(FUNCTION_CALL_PREFIX)
-        .append(functionCall.name().orElse(""))
-        .append("(")
-        .append(argsString)
-        .append(")")
-        .append(FUNCTION_CALL_SUFFIX);
+    return functionCall.name().orElse("") + "(" + argsString + ")";
   }
 
-  private static void appendFunctionResponse(FunctionResponse response, StringBuilder builder) {
+  // Quoted JSON keeps a comma or '=' inside a map or list value from reading as a separator.
+  private static String argumentText(@Nullable Object value) {
     try {
-      Object responseMap = response.response().orElse(ImmutableMap.of());
-      builder
-          .append(FUNCTION_RESPONSE_PREFIX)
-          .append(objectMapper.writeValueAsString(responseMap))
-          .append(FUNCTION_RESPONSE_SUFFIX);
+      return jsonMapper().writer(JSON_DUMPS_PRINTER).writeValueAsString(value);
     } catch (JsonProcessingException e) {
-      logger.error("Failed to serialize function response", e);
-      builder.append(FUNCTION_RESPONSE_PREFIX).append(FUNCTION_RESPONSE_SUFFIX);
+      return String.valueOf(value);
     }
+  }
+
+  private static String functionResponseText(FunctionResponse response) {
+    try {
+      ObjectMapper mapper = jsonMapper();
+      JsonNode json = mapper.valueToTree(response);
+      // Part.fromFunctionResponse always sets an empty parts list, which ADK Python leaves unset.
+      if (json instanceof ObjectNode object && object.path("parts").isEmpty()) {
+        object.remove("parts");
+      }
+      return mapper.writer(JSON_DUMPS_PRINTER).writeValueAsString(json);
+    } catch (IllegalArgumentException | JsonProcessingException e) {
+      // Values JSON cannot represent fall back to a string form rather than failing every example.
+      Map<String, Object> data = new LinkedHashMap<>();
+      response.willContinue().ifPresent(willContinue -> data.put("willContinue", willContinue));
+      response.scheduling().ifPresent(scheduling -> data.put("scheduling", scheduling));
+      response
+          .parts()
+          .filter(parts -> !parts.isEmpty())
+          .ifPresent(parts -> data.put("parts", parts));
+      response.id().ifPresent(id -> data.put("id", id));
+      response.name().ifPresent(name -> data.put("name", name));
+      response.response().ifPresent(value -> data.put("response", value));
+      return data.toString();
+    }
+  }
+
+  // A per-call copy sees modules added to the ADK mapper, which keeps null map values.
+  private static ObjectMapper jsonMapper() {
+    return JsonBaseModel.getMapper().copy().registerModule(TO_STRING_FOR_UNKNOWN);
   }
 
   /**
    * Builds a formatted few-shot example string for the given query. The string can be used for
-   * system instructions (i.e., the method name means "Build Example System Instructions").
+   * system instructions (i.e., the method name means "Build Example System Instructions"). Function
+   * calls and responses are formatted as for Gemini models.
    *
    * @param exampleProvider Source of examples.
    * @param query User query.
    * @return formatted string with few-shot examples.
    */
   public static String buildExampleSi(BaseExampleProvider exampleProvider, String query) {
-    return convertExamplesToText(exampleProvider.getExamples(query));
+    return buildExampleSi(exampleProvider, query, /* model= */ null);
+  }
+
+  /**
+   * Builds a formatted few-shot example string for the given query, formatting function calls and
+   * responses for {@code model} (as for Gemini when it is {@code null}).
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  public static String buildExampleSi(
+      BaseExampleProvider exampleProvider, String query, @Nullable String model) {
+    return convertExamplesToText(exampleProvider.getExamples(query), model);
   }
 
   private ExampleUtils() {}
