@@ -46,6 +46,7 @@ import com.google.genai.types.LiveSendClientContentParameters;
 import com.google.genai.types.LiveSendRealtimeInputParameters;
 import com.google.genai.types.LiveSendToolResponseParameters;
 import com.google.genai.types.LiveServerContent;
+import com.google.genai.types.LiveServerGoAway;
 import com.google.genai.types.LiveServerMessage;
 import com.google.genai.types.LiveServerSetupComplete;
 import com.google.genai.types.LiveServerToolCall;
@@ -54,8 +55,11 @@ import com.google.genai.types.Part;
 import com.google.genai.types.SearchEntryPoint;
 import com.google.genai.types.Transcription;
 import com.google.genai.types.UsageMetadata;
+import com.google.genai.types.VoiceActivity;
+import com.google.genai.types.VoiceActivityDetectionSignal;
 import io.reactivex.rxjava3.observers.TestObserver;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -71,6 +75,109 @@ import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public final class GeminiLlmConnectionTest {
+
+  @Test
+  public void convertToServerResponse_goAway_preservesPayload() {
+    LiveServerGoAway goAway = LiveServerGoAway.builder().timeLeft(Duration.ofSeconds(30)).build();
+
+    assertThat(convertAllResponses(LiveServerMessage.builder().goAway(goAway).build()))
+        .containsExactly(LlmResponse.builder().goAway(goAway).build());
+  }
+
+  @Test
+  public void convertToServerResponse_voiceActivityStart_preservesPayload() {
+    VoiceActivity voiceActivity =
+        VoiceActivity.builder().voiceActivityType("ACTIVITY_START").build();
+
+    assertThat(
+            convertAllResponses(LiveServerMessage.builder().voiceActivity(voiceActivity).build()))
+        .containsExactly(LlmResponse.builder().voiceActivity(voiceActivity).build());
+  }
+
+  @Test
+  public void convertToServerResponse_voiceActivityEnd_preservesPayload() {
+    VoiceActivity voiceActivity = VoiceActivity.builder().voiceActivityType("ACTIVITY_END").build();
+
+    assertThat(
+            convertAllResponses(LiveServerMessage.builder().voiceActivity(voiceActivity).build()))
+        .containsExactly(LlmResponse.builder().voiceActivity(voiceActivity).build());
+  }
+
+  @Test
+  public void convertToServerResponse_voiceActivityDetectionSignal_isIgnored() {
+    LiveServerMessage message =
+        LiveServerMessage.builder()
+            .voiceActivityDetectionSignal(
+                VoiceActivityDetectionSignal.builder().vadSignalType("VAD_SIGNAL_TYPE_SOS").build())
+            .build();
+
+    assertThat(convertAllResponses(message)).isEmpty();
+  }
+
+  @Test
+  public void convertToServerResponse_emptyGoAway_preservesPayload() {
+    LiveServerGoAway goAway = LiveServerGoAway.builder().build();
+
+    assertThat(convertAllResponses(LiveServerMessage.builder().goAway(goAway).build()))
+        .containsExactly(LlmResponse.builder().goAway(goAway).build());
+  }
+
+  @Test
+  public void convertToServerResponse_emptyVoiceActivity_preservesPayload() {
+    VoiceActivity voiceActivity = VoiceActivity.builder().build();
+
+    assertThat(
+            convertAllResponses(LiveServerMessage.builder().voiceActivity(voiceActivity).build()))
+        .containsExactly(LlmResponse.builder().voiceActivity(voiceActivity).build());
+  }
+
+  @Test
+  public void convertToServerResponse_controlsAlongsideContentAndUsage_preservesAllFields() {
+    LiveServerGoAway goAway = LiveServerGoAway.builder().timeLeft(Duration.ofSeconds(30)).build();
+    VoiceActivity voiceActivity = VoiceActivity.builder().voiceActivityType("ACTIVITY_END").build();
+    LiveServerMessage message =
+        LiveServerMessage.builder()
+            .serverContent(
+                LiveServerContent.builder().modelTurn(modelContent(Part.fromText("Hello"))).build())
+            .usageMetadata(UsageMetadata.builder().totalTokenCount(7).build())
+            .goAway(goAway)
+            .voiceActivity(voiceActivity)
+            .voiceActivityDetectionSignal(
+                VoiceActivityDetectionSignal.builder().vadSignalType("VAD_SIGNAL_TYPE_EOS").build())
+            .build();
+
+    List<LlmResponse> responses = convertAllResponses(message);
+
+    assertThat(responses).hasSize(4);
+    assertThat(responses.get(0).content().get().text()).isEqualTo("Hello");
+    assertThat(responses.get(1).usageMetadata().get().totalTokenCount()).hasValue(7);
+    assertThat(responses.get(2)).isEqualTo(LlmResponse.builder().goAway(goAway).build());
+    assertThat(responses.get(3))
+        .isEqualTo(LlmResponse.builder().voiceActivity(voiceActivity).build());
+  }
+
+  @Test
+  public void convertToServerResponse_controlMessages_doNotFlushPendingText() {
+    List<LlmResponse> responses =
+        convertAllResponses(
+            modelTurn(Part.fromText("Hel")),
+            LiveServerMessage.builder()
+                .goAway(LiveServerGoAway.builder().timeLeft(Duration.ofSeconds(30)).build())
+                .voiceActivity(VoiceActivity.builder().voiceActivityType("ACTIVITY_START").build())
+                .build(),
+            serverContent(
+                LiveServerContent.builder()
+                    .modelTurn(modelContent(Part.fromText("lo")))
+                    .turnComplete(true)));
+
+    assertThat(
+            responses.stream()
+                .filter(response -> response.content().isPresent())
+                .map(response -> response.content().get().text())
+                .collect(toImmutableList()))
+        .containsExactly("Hel", "Hello")
+        .inOrder();
+  }
 
   @Test
   public void sendContent_withoutPartial_completesTurn() {
