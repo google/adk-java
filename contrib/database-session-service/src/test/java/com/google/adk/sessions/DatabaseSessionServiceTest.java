@@ -17,6 +17,7 @@ package com.google.adk.sessions;
 
 import java.nio.file.Path;
 import java.util.stream.Stream;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.Timeout;
@@ -59,7 +60,7 @@ final class DatabaseSessionServiceTest {
         new DatabaseSessionJdbcContract(source, DatabaseSessionService.Dialect.SQLITE).tests());
   }
 
-  private static void printVersion(javax.sql.DataSource source, String journal) throws Exception {
+  private static void printVersion(DataSource source, String journal) throws Exception {
     try (var connection = source.getConnection()) {
       var metadata = connection.getMetaData();
       System.out.printf(

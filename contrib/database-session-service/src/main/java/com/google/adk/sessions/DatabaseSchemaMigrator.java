@@ -18,6 +18,7 @@ package com.google.adk.sessions;
 import com.google.adk.sessions.DatabaseDiagnostics.Phase;
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -42,27 +43,10 @@ import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Isolated, explicit Flyway bootstrap. Never adopts tables merely because their names match.
- *
- * <p>Flyway is used as an embedded library over the application's data source, kept apart from any
- * Flyway the application runs for itself:
- *
- * <ul>
- *   <li>The scripts are in {@code com/google/adk/sessions/migration/<dialect>}, not in Flyway's
- *       default {@code db/migration}, so an application's own Flyway does not pick them up.
- *   <li>The history is kept in {@code adk_schema_history}, not in the application's {@code
- *       flyway_schema_history}.
- *   <li>A schema that already holds other tables is baselined at version 0, so that version 1 of
- *       this module still runs in it.
- * </ul>
- *
- * <p>The table names are those of the Python v1 schema and are common words. The tables found under
- * those names are therefore checked to be this module's own three times: before Flyway starts,
- * under Flyway's lock right before version 1 creates them, and after the migration; see {@link
- * #migrate}.
- *
- * <p>This is the only class that refers to Flyway. A deployment that creates the tables from the
- * SQL scripts itself, and never calls {@code migrate()}, does not load it.
+ * Isolated Flyway bootstrap using {@code com/google/adk/sessions/migration/<dialect>} and {@code
+ * adk_schema_history}, baselining non-empty foreign schemas at version 0 without adopting matching
+ * tables. This is the only class in the module referencing Flyway, so deployments that skip {@code
+ * migrate()} never load it.
  */
 final class DatabaseSchemaMigrator {
   // Flyway script version for V1, distinct from DatabaseDialect.SCHEMA_VERSION (the metadata row).
@@ -85,40 +69,14 @@ final class DatabaseSchemaMigrator {
 
   /** The tables of the session schema together with this module's Flyway history table. */
   private static final Set<String> TABLES =
-      Set.of(
-          "adk_internal_metadata",
-          "sessions",
-          "events",
-          "app_states",
-          "user_states",
-          HISTORY_TABLE);
+      ImmutableSet.<String>builder().addAll(SESSION_TABLES).add(HISTORY_TABLE).build();
 
   private DatabaseSchemaMigrator() {}
 
   /**
-   * Brings the session schema to the current version, creating it in an empty or foreign schema and
-   * doing nothing when it is up to date.
-   *
-   * <p>Instances that migrate at the same time, and a migration that stopped half way, are left to
-   * Flyway as far as possible:
-   *
-   * <ul>
-   *   <li><b>Before Flyway.</b> Without this module's history table, tables under its names are
-   *       someone else's, a Python schema, or created by hand, and are refused before Flyway
-   *       creates anything next to them. With the history table, the decision waits for Flyway's
-   *       lock: an earlier migration may have stopped right after creating it, or another instance
-   *       may be creating the tables at this moment, which on MySQL and MariaDB cannot be hidden in
-   *       a transaction. If only {@code adk_schema_history} exists and it holds a failed version 1
-   *       row, {@code repair()} removes that row before migrating.
-   *   <li><b>Under Flyway's lock.</b> Version 1 is applied only when none of its tables exists yet;
-   *       see {@link RefuseExistingTables}. A second instance that waited for the lock finds
-   *       version 1 applied and does nothing.
-   *   <li><b>After Flyway.</b> The complete schema, with this module's metadata, must be visible on
-   *       a new connection.
-   * </ul>
-   *
-   * @throws SessionException if tables of the same names exist that this module did not create, the
-   *     schema is only partly there, or the migration itself fails
+   * Brings the session schema to the current version, refusing foreign or partial tables before,
+   * during, and after Flyway runs. Retries SQLite lock conflicts with backoff, and repairs a failed
+   * version 1 row when only {@code adk_schema_history} exists.
    */
   static void migrate(DataSource dataSource, Dialect dialect) {
     migrate(

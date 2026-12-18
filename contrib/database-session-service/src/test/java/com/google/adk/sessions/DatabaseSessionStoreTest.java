@@ -29,6 +29,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -278,7 +279,7 @@ final class DatabaseSessionStoreTest {
   @Test
   void sqliteOverridesWeakReadIsolationOnlyDuringItsTransaction() throws Exception {
     DataSource weak = mock(DataSource.class);
-    var current = new java.util.concurrent.atomic.AtomicReference<Connection>();
+    var current = new AtomicReference<Connection>();
     when(weak.getConnection())
         .thenAnswer(ignored -> {
           Connection connection = source.getConnection();

@@ -10,21 +10,23 @@ as its relational layout. SQL Server and Spanner are outside this first version.
 
 Keep this module and ADK core on the same version. Java 17 or later.
 
-<!-- x-release-please-start-version -->
+<!-- x-release-please-released-start-version -->
 
 ```xml
 <dependency>
   <groupId>com.google.adk</groupId>
   <artifactId>google-adk-database-session-service</artifactId>
-  <version>1.16.1-SNAPSHOT</version>
+  <version>2.0.0</version>
 </dependency>
 ```
 
 ```gradle
-implementation 'com.google.adk:google-adk-database-session-service:1.16.1-SNAPSHOT'
+implementation 'com.google.adk:google-adk-database-session-service:2.0.0'
 ```
 
-<!-- x-release-please-end -->
+<!-- x-release-please-released-end -->
+
+> Note: Published from the first release after `2.0.0`.
 
 Add the driver for your database. To let the module create the tables with
 `migrate()` (step 3), also add `org.flywaydb:flyway-core` and, except for

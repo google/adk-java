@@ -63,30 +63,10 @@ import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Event JSON in the form ADK Python stores in {@code events.event_data}: what {@code
- * Event.model_dump(exclude_none=True, mode="json")} produces there, and what it reads back.
- *
- * <ul>
- *   <li>Fields of ADK and GenAI types are in snake_case, as Python names them: {@code
- *       invocation_id}, {@code function_call}, {@code state_delta}. Jackson derives the names from
- *       the Java properties; none is spelled out here.
- *   <li>A field without a value is left out, as with {@code exclude_none}. A {@code null} inside a
- *       map is kept.
- *   <li>Untyped data, which Java declares as {@code Object} or as a map, list or optional of it, is
- *       written as ADK's own mapper writes it. The keys inside function call arguments, function
- *       responses, state values and agent state stay as the application wrote them.
- *   <li>The event's {@code timestamp} and a compaction's {@code start_timestamp} and {@code
- *       end_timestamp} are seconds since the epoch, as a decimal number; Java holds milliseconds.
- *   <li>{@code custom_metadata} is a key-value object, as in Python; Java holds a list of entries.
- *   <li>Binary data is URL-safe base64, as Pydantic writes it; both alphabets are read.
- * </ul>
- *
- * <p>The conversions of time, custom metadata and base64 follow core's {@code
- * SessionJsonConverter}, which applies them to the raw event it sends to the Vertex AI session
- * service, there with camelCase names. Fields that only one side knows are kept when written and
- * ignored when read.
- *
- * <p>Instances are immutable and safe to share between threads.
+ * Serializes and deserializes {@link Event} JSON in ADK Python's {@code events.event_data} shape
+ * ({@code snake_case}, {@code exclude_none}, epoch-second timestamps, protobuf duration strings,
+ * map-form {@code custom_metadata}, and URL-safe base64). Untyped values are serialized with ADK's
+ * plain mapper so application keys stay unchanged. Instances are immutable and thread-safe.
  */
 final class PythonEventFormat {
   /**

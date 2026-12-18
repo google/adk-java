@@ -1011,15 +1011,17 @@ final class DatabaseSessionContract {
       Future<T> a =
           executor.submit(() -> {
             ready.countDown();
-            if (!start.await(10, TimeUnit.SECONDS))
+            if (!start.await(10, TimeUnit.SECONDS)) {
               throw new AssertionError("Start barrier timed out");
+            }
             return first.call();
           });
       Future<T> b =
           executor.submit(() -> {
             ready.countDown();
-            if (!start.await(10, TimeUnit.SECONDS))
+            if (!start.await(10, TimeUnit.SECONDS)) {
               throw new AssertionError("Start barrier timed out");
+            }
             return second.call();
           });
       assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();

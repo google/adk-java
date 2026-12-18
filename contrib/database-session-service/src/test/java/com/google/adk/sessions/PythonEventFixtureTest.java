@@ -30,6 +30,7 @@ import com.google.adk.workflow.NodeInfo;
 import com.google.genai.types.CustomMetadata;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.Part;
+import com.google.genai.types.StringList;
 import com.google.genai.types.VideoMetadata;
 import java.io.InputStream;
 import java.nio.file.Path;
@@ -40,6 +41,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.SQLiteDataSource;
@@ -98,7 +100,7 @@ final class PythonEventFixtureTest {
     assertThat(call.branch()).hasValue("root.weather_agent");
     assertThat(call.finishReason().orElseThrow().toString()).isEqualTo("STOP");
     assertThat(call.usageMetadata().orElseThrow().promptTokenCount()).hasValue(10);
-    assertThat(call.longRunningToolIds()).hasValue(java.util.Set.of("call-1"));
+    assertThat(call.longRunningToolIds()).hasValue(Set.of("call-1"));
     List<Part> parts = call.content().orElseThrow().parts().orElseThrow();
     assertThat(parts.get(0).thought()).hasValue(true);
     assertThat(parts.get(0).thoughtSignature().orElseThrow()).isEqualTo(BINARY);
@@ -114,8 +116,7 @@ final class PythonEventFixtureTest {
             CustomMetadata.builder().key("score").numericValue(0.5f).build(),
             CustomMetadata.builder()
                 .key("tags")
-                .stringListValue(
-                    com.google.genai.types.StringList.builder().values(List.of("a", "b")).build())
+                .stringListValue(StringList.builder().values(List.of("a", "b")).build())
                 .build())
         .inOrder();
 

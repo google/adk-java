@@ -47,6 +47,11 @@ final class DatabaseDialect {
 
   private DatabaseDialect() {}
 
+  /** Returns whether {@code dialect} is MySQL or MariaDB. */
+  static boolean isMySqlFamily(Dialect dialect) {
+    return dialect == Dialect.MYSQL || dialect == Dialect.MARIADB;
+  }
+
   /**
    * Requires both identifying rows of {@code adk_internal_metadata} to match this module's version
    * and storage format.
@@ -80,7 +85,7 @@ final class DatabaseDialect {
    * {@code key} is a reserved word in MySQL and MariaDB and has to be quoted there.
    */
   static String metadataQuery(Dialect dialect) {
-    String key = dialect == Dialect.MYSQL || dialect == Dialect.MARIADB ? "`key`" : "key";
+    String key = isMySqlFamily(dialect) ? "`key`" : "key";
     return "SELECT "
         + key
         + ",value FROM adk_internal_metadata WHERE "
@@ -128,7 +133,7 @@ final class DatabaseDialect {
     String columns = user ? "app_name,user_id,state,update_time" : "app_name,state,update_time";
     String values = (user ? "?,?,?," : "?,?,") + utcNow(dialect);
     String conflict =
-        dialect == Dialect.MYSQL || dialect == Dialect.MARIADB
+        isMySqlFamily(dialect)
             ? " ON DUPLICATE KEY UPDATE app_name=app_name"
             : " ON CONFLICT DO NOTHING";
     return "INSERT INTO " + table + " (" + columns + ") VALUES (" + values + ")" + conflict;

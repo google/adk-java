@@ -66,15 +66,6 @@
           </systemPropertyVariables>
         </configuration>
       </plugin>
-      <plugin>
-        <groupId>com.spotify.fmt</groupId>
-        <artifactId>fmt-maven-plugin</artifactId>
-        <configuration>
-          <additionalSourceDirectories>
-            <param>${project.basedir}/src/test/consumers</param>
-          </additionalSourceDirectories>
-        </configuration>
-      </plugin>
     </plugins>
   </build>
 

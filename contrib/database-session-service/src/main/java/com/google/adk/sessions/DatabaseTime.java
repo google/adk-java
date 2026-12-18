@@ -29,15 +29,9 @@ import java.util.Locale;
 import org.jspecify.annotations.Nullable;
 
 /**
- * UTC wall times in the common SQL range, without the JVM or connection time zone.
- *
- * <p>The time columns have no time zone, as in the Python v1 schema, and hold UTC by convention. An
- * {@link Instant} is therefore written as the date and time it has in UTC, through {@link
- * LocalDateTime}. A {@code java.sql.Timestamp} would not do: drivers convert it using the time zone
- * of the JVM or of the connection, and the stored value would then depend on where the application
- * runs.
- *
- * <p>Precision is microseconds, the finest that all four engines keep.
+ * Zone-free UTC wall times at microsecond precision in the common SQL range (years 1000-9999). Uses
+ * {@link LocalDateTime} (or fixed-width UTC text on SQLite) instead of {@code Timestamp} so stored
+ * values never depend on JVM or connection time zones.
  */
 final class DatabaseTime {
   /** Earliest time every engine stores; MySQL's {@code DATETIME} starts at the year 1000. */
