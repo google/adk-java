@@ -74,20 +74,10 @@ public final class ExampleTool extends BaseTool {
       return Completable.complete();
     }
 
-    final String examplesBlock;
-    if (exampleProvider.isPresent()) {
-      examplesBlock = ExampleUtils.buildExampleSi(exampleProvider.get(), query);
-    } else if (!examples.isEmpty()) {
-      // Adapter provider that returns a fixed list irrespective of query
-      BaseExampleProvider provider = (unusedQuery) -> examples;
-      examplesBlock = ExampleUtils.buildExampleSi(provider, query);
-    } else {
-      return Completable.complete();
-    }
-
-    if (!examplesBlock.isEmpty()) {
-      llmRequestBuilder.appendInstructions(ImmutableList.of(examplesBlock));
-    }
+    BaseExampleProvider provider = exampleProvider.orElse(unusedQuery -> examples);
+    String model = llmRequestBuilder.build().model().orElse(null);
+    llmRequestBuilder.appendInstructions(
+        ImmutableList.of(ExampleUtils.buildExampleSi(provider, query, model)));
     // Delegate to BaseTool to keep any declaration bookkeeping (none for this tool)
     return super.processLlmRequest(llmRequestBuilder, toolContext);
   }

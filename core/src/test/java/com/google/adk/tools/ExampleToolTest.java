@@ -90,6 +90,89 @@ public final class ExampleToolTest {
   }
 
   @Test
+  public void processLlmRequest_providerReturnsNoExamples_appendsEmptyFewShotBlock() {
+    ExampleTool tool =
+        ExampleTool.builder().exampleProvider(unusedQuery -> ImmutableList.of()).build();
+    InvocationContext ctx = buildInvocationContext();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
+
+    assertThat(builder.build().getSystemInstructions())
+        .containsExactly(
+            """
+            <EXAMPLES>
+            Begin few-shot
+            The following are examples of user queries and model responses using the available tools.
+
+            End few-shot
+            <EXAMPLES>\
+            """);
+  }
+
+  @Test
+  public void processLlmRequest_withoutExamples_appendsEmptyFewShotBlock() {
+    ExampleTool tool = ExampleTool.builder().build();
+    InvocationContext ctx = buildInvocationContext();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
+
+    assertThat(builder.build().getSystemInstructions())
+        .containsExactly(
+            """
+            <EXAMPLES>
+            Begin few-shot
+            The following are examples of user queries and model responses using the available tools.
+
+            End few-shot
+            <EXAMPLES>\
+            """);
+  }
+
+  @Test
+  public void processLlmRequest_withProviderAndInlineExamples_usesProvider() {
+    ExampleTool tool =
+        ExampleTool.builder()
+            .addExample(makeExample("inline_in", "inline_out"))
+            .exampleProvider(ProviderHolder.EXAMPLES)
+            .build();
+    InvocationContext ctx = buildInvocationContext();
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
+
+    tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
+
+    String si = String.join("\n", builder.build().getSystemInstructions());
+    assertThat(si).contains("qin");
+    assertThat(si).doesNotContain("inline_in");
+  }
+
+  @Test
+  public void processLlmRequest_requestWithoutModel_usesPlainFence() {
+    ExampleTool tool =
+        ExampleTool.builder()
+            .addExample(
+                Example.builder()
+                    .input(Content.fromParts(Part.fromText("qin")))
+                    .output(
+                        ImmutableList.of(
+                            Content.builder()
+                                .role("model")
+                                .parts(Part.fromFunctionCall("f", ImmutableMap.of()))
+                                .build()))
+                    .build())
+            .build();
+    InvocationContext ctx = buildInvocationContext();
+    LlmRequest.Builder builder = LlmRequest.builder();
+
+    tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
+
+    String si = String.join("\n", builder.build().getSystemInstructions());
+    assertThat(si).contains("[model]\n```\nf()\n```\n");
+    assertThat(si).doesNotContain("tool_code");
+  }
+
+  @Test
   public void processLlmRequest_withEmptyUserContent_doesNotAppendFewShot() {
     ExampleTool tool = ExampleTool.builder().addExample(makeExample("qin", "qout")).build();
     InvocationContext ctxWithContent = buildInvocationContext();

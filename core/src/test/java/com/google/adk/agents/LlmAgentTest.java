@@ -779,6 +779,114 @@ public final class LlmAgentTest {
     assertThat(config.tools().isPresent()).isFalse();
   }
 
+  private static String runWithFunctionCallExampleAndGetSystemInstruction(String modelName) {
+    ExampleTool tool =
+        ExampleTool.builder()
+            .addExample(
+                Example.builder()
+                    .input(Content.fromParts(Part.fromText("What is the weather in Paris?")))
+                    .output(
+                        ImmutableList.of(
+                            Content.builder()
+                                .role("model")
+                                .parts(
+                                    Part.builder()
+                                        .functionCall(
+                                            FunctionCall.builder()
+                                                .name("get_weather")
+                                                .args(ImmutableMap.of("city", "Paris")))
+                                        .build())
+                                .build(),
+                            Content.builder()
+                                .role("user")
+                                .parts(
+                                    Part.builder()
+                                        .functionResponse(
+                                            FunctionResponse.builder()
+                                                .name("get_weather")
+                                                .response(ImmutableMap.of("temp", 3)))
+                                        .build())
+                                .build(),
+                            Content.builder()
+                                .role("model")
+                                .parts(Part.fromText("It is 3 degrees in Paris."))
+                                .build()))
+                    .build())
+            .build();
+    TestLlm testLlm = new TestLlm(ImmutableList.of(createTextLlmResponse("done")), modelName);
+    LlmAgent agent = createTestAgentBuilder(testLlm).tools(tool).build();
+
+    var unused = agent.runAsync(createInvocationContext(agent)).toList().blockingGet();
+
+    return String.join("\n", getOnlyElement(testLlm.getRequests()).getSystemInstructions());
+  }
+
+  @Test
+  public void run_withExampleTool_geminiModel_rendersExamplesWithPlainFence() {
+    String systemInstruction =
+        runWithFunctionCallExampleAndGetSystemInstruction("gemini-2.5-flash");
+
+    assertThat(systemInstruction)
+        .contains(
+            """
+            <EXAMPLES>
+            Begin few-shot
+            The following are examples of user queries and model responses using the available tools.
+
+            EXAMPLE 1:
+            Begin example
+            [user]
+            What is the weather in Paris?
+            [model]
+            ```
+            get_weather(city='Paris')
+            ```
+            [user]
+            ```
+            {"name": "get_weather", "response": {"temp": 3}}
+            ```
+            [model]
+            It is 3 degrees in Paris.
+            End example
+
+            End few-shot
+            <EXAMPLES>\
+            """);
+  }
+
+  @Test
+  public void run_withExampleTool_nonGeminiModel_rendersExamplesWithToolCodeFence() {
+    String systemInstruction =
+        runWithFunctionCallExampleAndGetSystemInstruction("llama3_vertex_agent");
+
+    assertThat(systemInstruction)
+        .contains(
+            """
+            <EXAMPLES>
+            Begin few-shot
+            The following are examples of user queries and model responses using the available tools.
+
+            EXAMPLE 1:
+            Begin example
+            [user]
+            What is the weather in Paris?
+            [model]
+            ```tool_code
+            get_weather(city='Paris')
+            ```
+            [user]
+            ```tool_outputs
+            {"name": "get_weather", "response": {"temp": 3}}
+            ```
+            [model]
+            It is 3 degrees in Paris.
+            End example
+
+            End few-shot
+            <EXAMPLES>\
+            """);
+  }
+
   // ---- Resumability: resume into a transferred sub-agent (ResumableLlmAgentTest parity). ----
 
   private static InvocationContext resumableContextWithSeededEvent(
