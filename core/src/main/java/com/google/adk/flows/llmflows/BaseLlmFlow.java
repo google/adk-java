@@ -1500,7 +1500,13 @@ public abstract class BaseLlmFlow implements BaseFlow {
 
     Event event = eventBuilder.build();
 
-    logger.debug("event: {} functionCalls: {}", event, event.functionCalls());
+    // Only ids and tool names: the event's content and the calls' arguments can quote the user.
+    logger.debug(
+        "Event {} has function calls: {}",
+        event.id(),
+        event.functionCalls().stream()
+            .map(functionCall -> functionCall.name().orElse(""))
+            .collect(toImmutableList()));
 
     if (!event.functionCalls().isEmpty()) {
       Functions.populateClientFunctionCallId(event, context.uuidProvider());
