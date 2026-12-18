@@ -1092,11 +1092,11 @@ public class LlmAgent extends BaseAgent {
   }
 
   /**
-   * Returns whether this agent, running with a mode, still waits on a long-running call it made, as
-   * when it ran again for a reply to its task.
+   * Withhold the end checkpoint while the agent is waiting for its own long-running call,
+   * including a confirmed call whose tool has yet to return a result.
    */
   private boolean waitsOnOwnCall(InvocationContext invocationContext) {
-    return invocationContext.agentMode(this).isPresent()
+    return (invocationContext.nodePath().isEmpty() || invocationContext.agentMode(this).isPresent())
         && invocationContext.hasUnansweredLongRunningCallBy(this);
   }
 

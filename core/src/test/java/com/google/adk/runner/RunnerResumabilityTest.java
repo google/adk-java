@@ -256,6 +256,80 @@ public final class RunnerResumabilityTest {
         .inOrder();
   }
 
+  @Test
+  public void runAsync_withConfirmedPendingCall_resumesOnlyAfterToolResult() {
+    TestLlm model = pauseThenSay("lro_call_id", "job completed");
+    Runner runner = resumableRunner(confirmationAgent(model, "pendingTool"));
+    Session session = newSession(runner);
+    FunctionCall confirmation = runTurnAskingConfirmation(runner, session, "start job");
+    String invocationId = reloadSession(runner, session).immutableEvents().get(0).invocationId();
+
+    ImmutableList<Event> approved = approveConfirmation(runner, session, confirmation);
+
+    assertThat(model.getRequests()).hasSize(1);
+    assertNoEndOfAgent(approved, "root_agent");
+
+    ImmutableList<Event> completed =
+        answerCall(runner, session, "lro_call_id", "pendingTool", ImmutableMap.of("done", true));
+    assertThat(model.getRequests()).hasSize(2);
+    List<FunctionResponse> results =
+        model.getRequests().get(1).contents().stream()
+            .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+            .flatMap(part -> part.functionResponse().stream())
+            .filter(response -> response.response().orElse(ImmutableMap.of()).containsKey("done"))
+            .collect(toImmutableList());
+    assertThat(results).hasSize(1);
+    assertThat(results.get(0).id()).hasValue("lro_call_id");
+    assertThat(simplifyEvents(completed)).contains("root_agent: job completed");
+    assertThat(completed.stream().allMatch(event -> event.invocationId().equals(invocationId)))
+        .isTrue();
+  }
+
+  @Test
+  public void runAsync_withConfirmedLongRunningCall_immediateResultContinues() {
+    TestLlm model =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "echo_id", "echoTool", ImmutableMap.of("message", "hello")),
+            createTextLlmResponse("tool answered"));
+    Runner runner = resumableRunner(confirmationAgent(model, "echoTool"));
+    Session session = newSession(runner);
+    FunctionCall confirmation = runTurnAskingConfirmation(runner, session, "start");
+
+    ImmutableList<Event> approved = approveConfirmation(runner, session, confirmation);
+
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(approved)).contains("root_agent: tool answered");
+  }
+
+  @Test
+  public void runAsync_withRejectedLongRunningCall_continuesWithoutWaiting() {
+    TestLlm model = pauseThenSay("lro_call_id", "job declined");
+    Runner runner = resumableRunner(confirmationAgent(model, "pendingTool"));
+    Session session = newSession(runner);
+    FunctionCall confirmation = runTurnAskingConfirmation(runner, session, "start");
+
+    ImmutableList<Event> rejected =
+        answerCall(
+            runner,
+            session,
+            confirmation.id().orElseThrow(),
+            confirmation.name().orElseThrow(),
+            ImmutableMap.of("confirmed", false));
+
+    assertThat(model.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(rejected)).contains("root_agent: job declined");
+  }
+
+  private static LlmAgent confirmationAgent(TestLlm model, String toolName) {
+    return createTestAgentBuilder(model)
+        .name("root_agent")
+        .tools(
+            FunctionTool.create(
+                Tools.class, toolName, /* requireConfirmation= */ true, /* isLongRunning= */ true))
+        .build();
+  }
+
   // A confirmed long-running call that returns nothing lets SequentialAgent(A, B) go on to B.
   @Test
   public void runAsync_withConfirmedPendingCall_inSequentialAgent_runsTheNextSubAgent() {
