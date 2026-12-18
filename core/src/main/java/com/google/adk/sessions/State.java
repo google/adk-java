@@ -28,15 +28,18 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Session state that also records each write made through {@link #put(String, Object)}, {@link
- * #remove(Object)} and the other write methods in a delta. Writes through the {@link #entrySet()},
- * {@link #keySet()} and {@link #values()} views and {@link #clear()} skip the delta, so no event
- * carries them; in the {@link com.google.adk.agents.Context#state()} of a workflow node, and in a
- * tool context under a state schema, they throw {@link UnsupportedOperationException}.
+ * Session state with non-null values that also records each write made through {@link #put(String,
+ * Object)}, {@link #remove(Object)} and the other write methods in a delta. Writes through the
+ * {@link #entrySet()}, {@link #keySet()} and {@link #values()} views and {@link #clear()} skip the
+ * delta, so no event carries them; in the {@link com.google.adk.agents.Context#state()} of a
+ * workflow node, and in a tool context under a state schema, they throw {@link
+ * UnsupportedOperationException}.
  */
+@NullMarked
 @SuppressWarnings("ShouldNotSubclass")
 public final class State implements ConcurrentMap<String, Object> {
 
@@ -51,10 +54,19 @@ public final class State implements ConcurrentMap<String, Object> {
   private final ConcurrentMap<String, Object> delta;
   private final boolean delegatesCompute;
 
+  /**
+   * Creates a state from {@code state}, sharing it if it is a {@link ConcurrentMap} and copying it
+   * otherwise.
+   */
   public State(Map<String, Object> state) {
     this(state, null);
   }
 
+  /**
+   * Creates a state from {@code state} that records writes in {@code delta}, or in a new map if
+   * {@code delta} is null. Each map is shared if it is a {@link ConcurrentMap} and copied
+   * otherwise.
+   */
   public State(Map<String, Object> state, @Nullable Map<String, Object> delta) {
     this(state, delta, /* delegatesCompute= */ false);
   }
@@ -81,11 +93,8 @@ public final class State implements ConcurrentMap<String, Object> {
   }
 
   /**
-   * Converts a map to a concurrent map. Null values are converted to {@link #REMOVED} to avoid
-   * NPEs.
-   *
-   * <p>If the map is already a concurrent map, it is returned as is. Otherwise, a new concurrent
-   * map is created and returned.
+   * Returns {@code map} if it is a {@link ConcurrentMap}, and otherwise a concurrent copy in which
+   * null values from callers that ignore the nullness annotations become {@link #REMOVED}.
    */
   private static ConcurrentMap<String, Object> toConcurrentMap(Map<String, Object> map) {
     if (map instanceof ConcurrentMap) {
@@ -127,7 +136,7 @@ public final class State implements ConcurrentMap<String, Object> {
   }
 
   @Override
-  public boolean equals(Object o) {
+  public boolean equals(@Nullable Object o) {
     if (o == this) {
       return true;
     }
@@ -139,7 +148,7 @@ public final class State implements ConcurrentMap<String, Object> {
   }
 
   @Override
-  public Object get(Object key) {
+  public @Nullable Object get(Object key) {
     return state.get(key);
   }
 
@@ -163,14 +172,14 @@ public final class State implements ConcurrentMap<String, Object> {
   }
 
   @Override
-  public Object put(String key, Object value) {
+  public @Nullable Object put(String key, Object value) {
     Object oldValue = state.put(key, value);
     delta.put(key, value);
     return oldValue;
   }
 
   @Override
-  public Object putIfAbsent(String key, Object value) {
+  public @Nullable Object putIfAbsent(String key, Object value) {
     Object existingValue = state.putIfAbsent(key, value);
     if (existingValue == null) {
       delta.put(key, value);
@@ -185,7 +194,7 @@ public final class State implements ConcurrentMap<String, Object> {
   }
 
   @Override
-  public Object remove(Object key) {
+  public @Nullable Object remove(Object key) {
     if (state.containsKey(key)) {
       delta.put((String) key, REMOVED);
     }
@@ -211,7 +220,7 @@ public final class State implements ConcurrentMap<String, Object> {
   }
 
   @Override
-  public Object replace(String key, Object value) {
+  public @Nullable Object replace(String key, Object value) {
     Object oldValue = state.replace(key, value);
     if (oldValue != null) {
       delta.put(key, value);
