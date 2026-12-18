@@ -23,11 +23,13 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -81,7 +83,9 @@ final class JdbcProbe implements DataSource {
             new Class<?>[] {Connection.class},
             (proxy, method, args) -> {
               String name = method.getName();
-              if (name.equals("abort")) aborted.set(true);
+              if (name.equals("abort")) {
+                aborted.set(true);
+              }
               if (name.equals("close") && returned.compareAndSet(false, true)) {
                 try {
                   if (!aborted.get()) {
@@ -105,7 +109,7 @@ final class JdbcProbe implements DataSource {
                 return null;
               }
               if (name.equals("commit") || name.equals("rollback")) {
-                String command = name.toUpperCase(java.util.Locale.ROOT);
+                String command = name.toUpperCase(Locale.ROOT);
                 sql.add(command);
                 hook.execute(command, false);
                 Object result = invoke(connection, method, args);
@@ -116,8 +120,7 @@ final class JdbcProbe implements DataSource {
               if (result instanceof Statement statement
                   && (name.equals("createStatement") || name.equals("prepareStatement"))) {
                 String prepared = name.equals("prepareStatement") ? (String) args[0] : null;
-                Class<?> type =
-                    prepared == null ? Statement.class : java.sql.PreparedStatement.class;
+                Class<?> type = prepared == null ? Statement.class : PreparedStatement.class;
                 AtomicBoolean executedCommit = new AtomicBoolean();
                 return Proxy.newProxyInstance(
                     Statement.class.getClassLoader(),
@@ -157,7 +160,9 @@ final class JdbcProbe implements DataSource {
   private static int pragma(Connection connection, String name) throws SQLException {
     try (Statement statement = connection.createStatement();
         ResultSet result = statement.executeQuery("PRAGMA " + name)) {
-      if (!result.next()) throw new SQLException();
+      if (!result.next()) {
+        throw new SQLException();
+      }
       return result.getInt(1);
     }
   }

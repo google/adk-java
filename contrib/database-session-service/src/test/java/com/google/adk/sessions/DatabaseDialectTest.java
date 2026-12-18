@@ -166,6 +166,14 @@ final class DatabaseDialectTest {
     verify(connection).close();
   }
 
+  @Test
+  void identifiesMySqlFamilyDialects() {
+    assertThat(DatabaseDialect.isMySqlFamily(Dialect.MYSQL)).isTrue();
+    assertThat(DatabaseDialect.isMySqlFamily(Dialect.MARIADB)).isTrue();
+    assertThat(DatabaseDialect.isMySqlFamily(Dialect.POSTGRESQL)).isFalse();
+    assertThat(DatabaseDialect.isMySqlFamily(Dialect.SQLITE)).isFalse();
+  }
+
   private static void assertSafe(SessionException error) {
     assertThat(error).hasMessageThat().doesNotContain(PRIVATE_DETAILS);
     assertThat(error).hasCauseThat().isNull();

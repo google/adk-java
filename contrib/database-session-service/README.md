@@ -10,7 +10,7 @@ as its relational layout. SQL Server and Spanner are outside this first version.
 
 Keep this module and ADK core on the same version. Java 17 or later.
 
-<!-- x-release-please-start-version -->
+<!-- x-release-please-released-start-version -->
 
 ```xml
 <dependency>
@@ -24,7 +24,9 @@ Keep this module and ADK core on the same version. Java 17 or later.
 implementation 'com.google.adk:google-adk-database-session-service:2.0.1'
 ```
 
-<!-- x-release-please-end -->
+<!-- x-release-please-released-end -->
+
+> Note: Published from the first release after `2.0.0`.
 
 Add the driver for your database. To let the module create the tables with
 `migrate()` (step 3), also add `org.flywaydb:flyway-core` and, except for

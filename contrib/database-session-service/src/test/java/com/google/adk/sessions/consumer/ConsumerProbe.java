@@ -58,16 +58,23 @@ public final class ConsumerProbe {
             "com.mysql.cj.jdbc.Driver",
             "org.mariadb.jdbc.Driver"
           }) {
-        if (driver.equals(selected)) Class.forName(driver);
-        else absent(driver);
+        if (driver.equals(selected)) {
+          Class.forName(driver);
+        } else {
+          absent(driver);
+        }
       }
-      if (!migrations) absent("org.flywaydb.core.Flyway");
-      if (!migrations || dialect != DatabaseSessionService.Dialect.POSTGRESQL)
+      if (!migrations) {
+        absent("org.flywaydb.core.Flyway");
+      }
+      if (!migrations || dialect != DatabaseSessionService.Dialect.POSTGRESQL) {
         absent("org.flywaydb.database.postgresql.PostgreSQLDatabaseType");
+      }
       if (!migrations
           || dialect == DatabaseSessionService.Dialect.SQLITE
-          || dialect == DatabaseSessionService.Dialect.POSTGRESQL)
+          || dialect == DatabaseSessionService.Dialect.POSTGRESQL) {
         absent("org.flywaydb.database.mysql.MySQLDatabaseType");
+      }
       DataSource source =
           source(
               System.getenv("ADK_TEST_JDBC_URL"),

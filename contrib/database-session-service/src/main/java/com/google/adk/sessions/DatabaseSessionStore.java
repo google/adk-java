@@ -32,29 +32,11 @@ import javax.sql.DataSource;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The SQL of the session service: one short transaction per operation, and the mapping between rows
- * and {@link Session}s. No pool, executor, or ORM.
- *
- * <p><b>Tables.</b> A session's state is kept in three JSON documents, as in the Python v1 schema:
- * {@code app_states} (one row per app, the {@code app:} keys without their prefix), {@code
- * user_states} (one row per app and user, the {@code user:} keys) and {@code sessions.state} (the
- * unprefixed keys). {@code events} holds the history, one row per event, with the whole event as
- * JSON in {@code event_data}.
- *
- * <p><b>Transactions.</b> Every operation borrows one connection, runs inside {@link #transaction},
- * and returns the connection in the state it was borrowed in. Reads see one snapshot; writes lock
- * exactly the rows they change.
- *
- * <p><b>Lock order.</b> Writers take row locks in the order app, user, session, and skip the scopes
- * they do not change. Keeping to one order is what keeps two writers from deadlocking, so a new
- * statement that locks a row has to respect it. SQLite has no row locks; there a write transaction
- * is the only writer of the file ({@code BEGIN IMMEDIATE}).
- *
- * <p><b>Errors.</b> Callers get a {@link SessionException} whose message this class wrote. A
- * rejection that the caller can act on (duplicate, missing, stale) travels as {@link Rejected};
- * anything from the driver is reported by {@link DatabaseDiagnostics} and never passed on.
- *
- * <p>Instances are immutable and safe to share between threads.
+ * SQL persistence for {@link DatabaseSessionService}: one short transaction per operation and row
+ * mapping to {@link Session}. Writers lock only modified scopes in {@code app -> user -> session}
+ * order (or {@code BEGIN IMMEDIATE} on SQLite), preventing deadlocks between concurrent writers;
+ * any new locking statement must follow it. Driver errors are mapped via {@link
+ * DatabaseDiagnostics}. Instances are immutable and thread-safe.
  */
 final class DatabaseSessionStore {
   /** Primary key of {@code sessions}; bound by {@link #bindScope}. */
@@ -134,10 +116,12 @@ final class DatabaseSessionStore {
           }
           // App before user, the lock order of this class. Both rows are created here, once, so
           // that an append can lock a row that is certain to exist instead of racing to insert it.
-          ensureShared(connection, key, false);
-          updateShared(connection, key, false, split.app(), /* checkSessionExists= */ false);
-          ensureShared(connection, key, true);
-          updateShared(connection, key, true, split.user(), /* checkSessionExists= */ false);
+          ensureShared(connection, key, /* user= */ false);
+          updateShared(
+              connection, key, /* user= */ false, split.app(), /* checkSessionExists= */ false);
+          ensureShared(connection, key, /* user= */ true);
+          updateShared(
+              connection, key, /* user= */ true, split.user(), /* checkSessionExists= */ false);
           try (PreparedStatement insert =
               prepare(
                   connection,
@@ -153,8 +137,7 @@ final class DatabaseSessionStore {
             // primary key: unique_violation on PostgreSQL, ER_DUP_ENTRY on MySQL and MariaDB.
             // SQLite cannot get here, since its write transaction excludes the other creator.
             if ((dialect == Dialect.POSTGRESQL && "23505".equals(collision.getSQLState()))
-                || ((dialect == Dialect.MYSQL || dialect == Dialect.MARIADB)
-                    && collision.getErrorCode() == 1062)) {
+                || (DatabaseDialect.isMySqlFamily(dialect) && collision.getErrorCode() == 1062)) {
               throw new Rejected(Reason.DUPLICATE);
             }
             throw collision;
@@ -320,8 +303,10 @@ final class DatabaseSessionStore {
         connection -> {
           // Global lock order is app -> user -> session, matching create. Unchanged scopes are not
           // locked, ensured, or updated. In particular a local event never locks the app-wide row.
-          updateShared(connection, key, false, delta.app(), /* checkSessionExists= */ true);
-          updateShared(connection, key, true, delta.user(), /* checkSessionExists= */ true);
+          updateShared(
+              connection, key, /* user= */ false, delta.app(), /* checkSessionExists= */ true);
+          updateShared(
+              connection, key, /* user= */ true, delta.user(), /* checkSessionExists= */ true);
           // Most events carry no local delta. Lock the session either way, but leave its state
           // document unread and unwritten then: rewriting it would cost a full decode, encode and
           // row/TOAST write per event, growing with the size of the session state.
@@ -371,7 +356,7 @@ final class DatabaseSessionStore {
           // SQLite are asked to skip a duplicate, which shows as zero inserted rows; on PostgreSQL
           // a failed statement would otherwise abort the whole transaction. MySQL and MariaDB have
           // no ON CONFLICT clause and report ER_DUP_ENTRY, which is caught below.
-          boolean mysqlFamily = dialect == Dialect.MYSQL || dialect == Dialect.MARIADB;
+          boolean mysqlFamily = DatabaseDialect.isMySqlFamily(dialect);
           String conflict =
               mysqlFamily ? "" : " ON CONFLICT (id,app_name,user_id,session_id) DO NOTHING";
           try (PreparedStatement insert =
@@ -488,7 +473,7 @@ final class DatabaseSessionStore {
     String sql =
         limited
             ? "SELECT event_data FROM (SELECT event_sequence,timestamp,event_data FROM events WHERE"
-                  + " "
+                + " "
                 + EVENT_SCOPE
                 + " ORDER BY event_sequence DESC LIMIT ?) recent"
             : "SELECT event_data FROM events WHERE " + EVENT_SCOPE;
@@ -573,7 +558,7 @@ final class DatabaseSessionStore {
   private void ensureShared(Connection connection, SessionKey key, boolean user)
       throws SQLException {
     String table = user ? "user_states" : "app_states";
-    if (dialect == Dialect.MYSQL || dialect == Dialect.MARIADB) {
+    if (DatabaseDialect.isMySqlFamily(dialect)) {
       // InnoDB takes an exclusive lock even for a no-op duplicate-key update. Existing shared
       // rows are never deleted by the service, so skip the upsert on a successful consistent read.
       String scope = "app_name=?" + (user ? " AND user_id=?" : "");
@@ -702,38 +687,11 @@ final class DatabaseSessionStore {
   }
 
   /**
-   * Runs {@code work} in one transaction on a borrowed connection and maps every outcome to what a
-   * caller may see.
-   *
-   * <p>In order: borrow; require a connection that is not inside someone else's transaction; set
-   * the isolation level and begin; check that the schema is the one this version writes; run the
-   * work; commit; put the connection's settings back; close.
-   *
-   * <ul>
-   *   <li><b>Isolation.</b> A read uses REPEATABLE READ so that its statements see one snapshot. A
-   *       write uses READ COMMITTED and explicit row locks. With a snapshot taken at its start, a
-   *       writer that had to wait for a row lock would afterwards still read the history as it was
-   *       before the wait (MySQL, MariaDB) or be refused outright (PostgreSQL). SQLite gets its
-   *       consistency from being a single writer.
-   *   <li><b>SQLite.</b> The transaction is opened with an explicit {@code BEGIN}, immediate for a
-   *       write so that the file's write lock is taken before anything is read. Foreign keys are
-   *       switched on, because the cascade from a session to its events depends on a per-connection
-   *       setting that is off by default.
-   *   <li><b>Schema check.</b> The first transaction of the store reads the metadata rows, so that
-   *       a schema of another version or format is refused before anything is read or written.
-   *       Later transactions rely on that check.
-   *   <li><b>Commit.</b> Whether the commit was not attempted, sent, or acknowledged decides what
-   *       the caller is told: nothing written, possibly written, or written.
-   *   <li><b>Cleanup.</b> Auto-commit, isolation and the SQLite settings are restored to what they
-   *       were at borrow time, so the pool gets back the connection it handed out. If that fails
-   *       the connection is aborted rather than returned in an unknown state.
-   * </ul>
-   *
-   * @param operation name for diagnostics, such as {@code "append"}
-   * @param write whether the work changes data; decides the isolation level and the lock taken on
-   *     SQLite, and whether a failed commit is ambiguous
-   * @throws SessionNotFoundException if the work rejected a missing session
-   * @throws SessionException for every other failure, with a message written by this class
+   * Runs {@code work} in one transaction on a borrowed connection and restores its settings on
+   * exit. Reads use REPEATABLE READ; writes use READ COMMITTED with explicit locks (or {@code BEGIN
+   * IMMEDIATE} on SQLite) so a writer waiting on a row lock reads current state instead of a stale
+   * snapshot on MySQL or failing on PostgreSQL. Maps rejections and driver errors to safe {@link
+   * SessionException}s.
    */
   private <T> T transaction(String operation, boolean write, SqlWork<T> work) {
     Phase phase = Phase.CONNECTION;

@@ -59,8 +59,9 @@ final class DatabaseSessionServiceIT {
   @TestFactory
   Stream<DynamicContainer> databaseContracts() {
     String configured = System.getProperty("adk.test.backends", "postgresql,mysql,mariadb");
-    if (configured.isBlank())
+    if (configured.isBlank()) {
       throw new IllegalArgumentException("At least one test backend is required.");
+    }
     return Arrays.stream(configured.split(","))
         .map(String::strip)
         .distinct()
@@ -258,7 +259,9 @@ final class DatabaseSessionServiceIT {
 
   @AfterAll
   void closeFixtures() {
-    for (Fixture fixture : fixtures) fixture.close();
+    for (Fixture fixture : fixtures) {
+      fixture.close();
+    }
   }
 
   private static final class Fixture implements AutoCloseable {
@@ -273,7 +276,9 @@ final class DatabaseSessionServiceIT {
 
     @Override
     public void close() {
-      if (source != null) source.close();
+      if (source != null) {
+        source.close();
+      }
       container.stop();
     }
   }

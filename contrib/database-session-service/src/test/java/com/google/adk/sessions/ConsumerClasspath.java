@@ -29,6 +29,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /** Real consumer process classpaths, not mocks of optional dependency behavior. */
@@ -41,7 +42,7 @@ final class ConsumerClasspath {
       String original =
           System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
       String classpath =
-          Arrays.stream(original.split(java.util.regex.Pattern.quote(File.pathSeparator)))
+          Arrays.stream(original.split(Pattern.quote(File.pathSeparator)))
               .filter(entry -> include(entry, dialect, migrations))
               .collect(Collectors.joining(File.pathSeparator));
       String executable =
@@ -111,16 +112,31 @@ final class ConsumerClasspath {
             "surefire",
             "truth-",
             "slf4j-simple")) {
-      if (name.contains(excluded)) return false;
+      if (name.contains(excluded)) {
+        return false;
+      }
     }
-    if (name.endsWith("-tests.jar")) return false;
-    if (name.startsWith("sqlite-jdbc") && dialect != Dialect.SQLITE) return false;
-    if (name.startsWith("postgresql-") && dialect != Dialect.POSTGRESQL) return false;
-    if (name.startsWith("mysql-connector-j-") && dialect != Dialect.MYSQL) return false;
-    if (name.startsWith("mariadb-java-client-") && dialect != Dialect.MARIADB) return false;
-    if (name.startsWith("flyway-") && !migrations) return false;
-    if (name.startsWith("flyway-database-postgresql") && dialect != Dialect.POSTGRESQL)
+    if (name.endsWith("-tests.jar")) {
       return false;
+    }
+    if (name.startsWith("sqlite-jdbc") && dialect != Dialect.SQLITE) {
+      return false;
+    }
+    if (name.startsWith("postgresql-") && dialect != Dialect.POSTGRESQL) {
+      return false;
+    }
+    if (name.startsWith("mysql-connector-j-") && dialect != Dialect.MYSQL) {
+      return false;
+    }
+    if (name.startsWith("mariadb-java-client-") && dialect != Dialect.MARIADB) {
+      return false;
+    }
+    if (name.startsWith("flyway-") && !migrations) {
+      return false;
+    }
+    if (name.startsWith("flyway-database-postgresql") && dialect != Dialect.POSTGRESQL) {
+      return false;
+    }
     return !name.startsWith("flyway-mysql")
         || dialect == Dialect.MYSQL
         || dialect == Dialect.MARIADB;

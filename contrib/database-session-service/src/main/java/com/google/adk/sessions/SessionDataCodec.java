@@ -34,26 +34,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.jspecify.annotations.Nullable;
 
 /**
- * JSON boundary and scope rules shared by all JDBC dialects. Never mutates caller-owned data.
- *
- * <p>Two things are stored as JSON text: state documents and events.
- *
- * <ul>
- *   <li>A <b>state document</b> is a JSON object for one scope: an app, a user, or a session. Its
- *       keys carry no scope prefix; the table it is in says which scope it is. A key is either
- *       present with a value or absent, so a top-level {@code null} is never written and, if found,
- *       is read as absent. Inside a value, {@code null} is ordinary data.
- *   <li>An <b>event</b> is the whole Java {@link Event}, in the form ADK Python stores it; see
- *       {@link PythonEventFormat}. In its state delta {@code temp:} keys are left out, and a
- *       removed key is written as {@code null}.
- * </ul>
- *
- * <p>The methods come in the order data flows: a caller's map is split into scoped snapshots,
- * snapshots are applied to stored documents and written, stored documents are read and merged into
- * the map a caller sees.
- *
- * <p>Failures carry a fixed message and no cause: a Jackson message can quote the value it failed
- * on. Instances are immutable and safe to share between threads.
+ * JSON boundary and scope rules shared by all JDBC dialects, without mutating caller-owned data.
+ * Splits, encodes, and decodes scoped state documents (dropping top-level nulls and {@code temp:}
+ * keys) and delegates event payloads to {@link PythonEventFormat}. Failures throw fixed messages
+ * with no cause; instances are immutable and thread-safe.
  */
 final class SessionDataCodec {
   /** A JSON object as a map that keeps the order of its keys. */

@@ -146,8 +146,9 @@ final class DatabaseSessionJdbcContract {
       AtomicBoolean armed = new AtomicBoolean(true);
       probe.hook =
           (sql, after) -> {
-            if (!after && sql.startsWith(point) && armed.compareAndSet(true, false))
+            if (!after && sql.startsWith(point) && armed.compareAndSet(true, false)) {
               throw new SQLException("private-value");
+            }
           };
       SessionException failure =
           assertThrows(
@@ -177,8 +178,9 @@ final class DatabaseSessionJdbcContract {
     AtomicBoolean armed = new AtomicBoolean(true);
     probe.hook =
         (sql, after) -> {
-          if (after && sql.equals("COMMIT") && armed.compareAndSet(true, false))
+          if (after && sql.equals("COMMIT") && armed.compareAndSet(true, false)) {
             throw new SQLException("private-value after server commit");
+          }
         };
     SessionException uncertain =
         assertThrows(
@@ -273,8 +275,9 @@ final class DatabaseSessionJdbcContract {
     AtomicBoolean armed = new AtomicBoolean(true);
     probe.hook =
         (sql, after) -> {
-          if (!after && sql.startsWith("INSERT INTO events") && armed.compareAndSet(true, false))
+          if (!after && sql.startsWith("INSERT INTO events") && armed.compareAndSet(true, false)) {
             throw new SQLException("private-deadlock", "40001", 1213);
+          }
         };
     SessionException failure =
         assertThrows(
@@ -296,8 +299,9 @@ final class DatabaseSessionJdbcContract {
     armed.set(true);
     probe.hook =
         (sql, after) -> {
-          if (after && sql.equals("COMMIT") && armed.compareAndSet(true, false))
+          if (after && sql.equals("COMMIT") && armed.compareAndSet(true, false)) {
             throw new SQLException("private-deadlock", "40001", 1213);
+          }
         };
     SessionException uncertain =
         assertThrows(
@@ -431,8 +435,9 @@ final class DatabaseSessionJdbcContract {
     probe.sql.clear();
     service.listSessions(session.appName(), "u").blockingGet();
     long one = probe.sql.stream().filter(sql -> sql.startsWith("SELECT")).count();
-    for (int i = 0; i < 12; i++)
+    for (int i = 0; i < 12; i++) {
       service(source).createSession(session.appName(), "u", Map.of(), "other-" + i).blockingGet();
+    }
     probe.sql.clear();
     assertThat(service.listSessions(session.appName(), "u").blockingGet().sessions()).hasSize(13);
     assertThat(probe.sql.stream().filter(sql -> sql.startsWith("SELECT")).count()).isEqualTo(one);
@@ -478,8 +483,9 @@ final class DatabaseSessionJdbcContract {
           (sql, after) -> {
             if (after && sql.startsWith("SELECT s.id")) {
               viewed.countDown();
-              if (!release.await(20, TimeUnit.SECONDS))
+              if (!release.await(20, TimeUnit.SECONDS)) {
                 throw new AssertionError("Read barrier timed out");
+              }
             }
           };
       var reading =
@@ -489,7 +495,9 @@ final class DatabaseSessionJdbcContract {
       JdbcProbe writer = new JdbcProbe(source, dialect);
       writer.hook =
           (sql, after) -> {
-            if (after && sql.equals("COMMIT")) committed.countDown();
+            if (after && sql.equals("COMMIT")) {
+              committed.countDown();
+            }
           };
       var writing =
           executor.submit(() ->
@@ -511,7 +519,9 @@ final class DatabaseSessionJdbcContract {
       release.countDown();
       executor.shutdownNow();
       assertThat(executor.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
-      if (oldJournal != null) journal(oldJournal);
+      if (oldJournal != null) {
+        journal(oldJournal);
+      }
     }
   }
 
