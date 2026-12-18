@@ -17,6 +17,7 @@
 package com.google.adk.summarizer;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
@@ -220,6 +221,247 @@ public class LlmEventSummarizerTest {
     verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
     LlmRequest llmRequest = llmRequestCaptor.getValue();
     assertThat(llmRequest.contents().get(0).parts().get().get(0).text()).hasValue(expectedPrompt);
+  }
+
+  @Test
+  public void summarizeEvents_customToolContentLimit_capsAtThatLimit() {
+    LlmEventSummarizer summarizer =
+        new LlmEventSummarizer(mockLlm, /* promptTemplate= */ null, 4000);
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            createFunctionCallEvent(1L, "id1", "search", ImmutableMap.of("q", "x".repeat(4000))));
+    LlmResponse mockLlmResponse =
+        LlmResponse.builder()
+            .content(Content.builder().parts(ImmutableList.of(Part.fromText("Summary"))).build())
+            .build();
+    when(mockLlm.generateContent(any(LlmRequest.class), eq(false)))
+        .thenReturn(Flowable.just(mockLlmResponse));
+
+    var unused = summarizer.summarizeEvents(events).blockingGet();
+
+    // The JSON is 4,008 code points long: its first 4,000 are kept.
+    String expectedHistory =
+        "model: [FUNCTION_CALL: search({\"q\":\"" + "x".repeat(3994) + "... [truncated 8 chars])]";
+    verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
+    assertThat(llmRequestCaptor.getValue().contents().get(0).parts().get().get(0).text())
+        .hasValue(DEFAULT_PROMPT_TEMPLATE.replace("{conversation_history}", expectedHistory));
+  }
+
+  @Test
+  public void summarizeEvents_negativeToolContentLimit_keepsToolContentWhole() {
+    LlmEventSummarizer summarizer = new LlmEventSummarizer(mockLlm, /* promptTemplate= */ null, -1);
+    String large = "x".repeat(10_000);
+    ImmutableList<Event> events =
+        ImmutableList.of(createFunctionCallEvent(1L, "id1", "search", ImmutableMap.of("q", large)));
+    LlmResponse mockLlmResponse =
+        LlmResponse.builder()
+            .content(Content.builder().parts(ImmutableList.of(Part.fromText("Summary"))).build())
+            .build();
+    when(mockLlm.generateContent(any(LlmRequest.class), eq(false)))
+        .thenReturn(Flowable.just(mockLlmResponse));
+
+    var unused = summarizer.summarizeEvents(events).blockingGet();
+
+    String expectedHistory = "model: [FUNCTION_CALL: search({\"q\":\"" + large + "\"})]";
+    verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
+    assertThat(llmRequestCaptor.getValue().contents().get(0).parts().get().get(0).text())
+        .hasValue(DEFAULT_PROMPT_TEMPLATE.replace("{conversation_history}", expectedHistory));
+  }
+
+  @Test
+  public void constructor_zeroToolContentLimit_throws() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new LlmEventSummarizer(mockLlm, /* promptTemplate= */ null, 0));
+  }
+
+  @Test
+  public void builder_customLimitWithInjectedSources_appliesAll() {
+    AtomicInteger counter = new AtomicInteger();
+    LlmEventSummarizer summarizer =
+        LlmEventSummarizer.builder(mockLlm)
+            .instantSource(() -> Instant.ofEpochMilli(1234L))
+            .uuidProvider(() -> String.format("uuid-%04d", counter.getAndIncrement()))
+            .maxToolContentChars(10)
+            .build();
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            createFunctionCallEvent(1L, "id1", "search", ImmutableMap.of("q", "x".repeat(20))));
+    LlmResponse mockLlmResponse =
+        LlmResponse.builder()
+            .content(Content.builder().parts(ImmutableList.of(Part.fromText("Summary"))).build())
+            .build();
+    when(mockLlm.generateContent(any(LlmRequest.class), eq(false)))
+        .thenReturn(Flowable.just(mockLlmResponse));
+
+    Event compactedEvent = summarizer.summarizeEvents(events).blockingGet();
+
+    assertThat(compactedEvent.id()).isEqualTo("uuid-0000");
+    assertThat(compactedEvent.invocationId()).isEqualTo("uuid-0001");
+    assertThat(compactedEvent.timestamp()).isEqualTo(1234L);
+    // The JSON is 28 code points long: its first 10 are kept.
+    verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
+    assertThat(llmRequestCaptor.getValue().contents().get(0).parts().get().get(0).text())
+        .hasValue(promptWithSearchArgs("{\"q\":\"xxxx... [truncated 18 chars]"));
+  }
+
+  @Test
+  public void builder_unsetSettings_keepConstructorDefaults() {
+    summarizer = LlmEventSummarizer.builder(mockLlm).build();
+
+    String prompt = summarizeSearchCall("x".repeat(2000));
+
+    // The default template, and the JSON's first 2,000 of 2,008 code points.
+    assertThat(prompt)
+        .isEqualTo(
+            promptWithSearchArgs("{\"q\":\"" + "x".repeat(1994) + "... [truncated 8 chars]"));
+  }
+
+  @Test
+  public void builder_promptTemplate_replacesTheDefault() {
+    LlmEventSummarizer summarizer =
+        LlmEventSummarizer.builder(mockLlm)
+            .promptTemplate("Summarize:\n{conversation_history}")
+            .build();
+    LlmResponse mockLlmResponse =
+        LlmResponse.builder()
+            .content(Content.builder().parts(ImmutableList.of(Part.fromText("Summary"))).build())
+            .build();
+    when(mockLlm.generateContent(any(LlmRequest.class), eq(false)))
+        .thenReturn(Flowable.just(mockLlmResponse));
+
+    var unused =
+        summarizer
+            .summarizeEvents(ImmutableList.of(createEvent(1L, "Hello", "user")))
+            .blockingGet();
+
+    verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
+    assertThat(llmRequestCaptor.getValue().contents().get(0).parts().get().get(0).text())
+        .hasValue("Summarize:\nuser: Hello");
+  }
+
+  @Test
+  public void builder_nullPromptTemplate_selectsTheDefault() {
+    summarizer =
+        LlmEventSummarizer.builder(mockLlm).promptTemplate("Custom").promptTemplate(null).build();
+
+    assertThat(summarizeSearchCall("x")).isEqualTo(promptWithSearchArgs("{\"q\":\"x\"}"));
+  }
+
+  @Test
+  public void builder_zeroToolContentLimit_throws() {
+    LlmEventSummarizer.Builder builder = LlmEventSummarizer.builder(mockLlm);
+
+    assertThrows(IllegalArgumentException.class, () -> builder.maxToolContentChars(0));
+  }
+
+  @Test
+  public void builder_nullArguments_throw() {
+    LlmEventSummarizer.Builder builder = LlmEventSummarizer.builder(mockLlm);
+
+    assertThrows(NullPointerException.class, () -> LlmEventSummarizer.builder(null));
+    assertThrows(NullPointerException.class, () -> builder.instantSource(null));
+    assertThrows(NullPointerException.class, () -> builder.uuidProvider(null));
+  }
+
+  @Test
+  public void summarizeEvents_truncatesLargeToolContentInPrompt() {
+    String large = "x".repeat(3000);
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            createFunctionCallEvent(1L, "id1", "search", ImmutableMap.of("q", large)),
+            createFunctionResponseEvent(2L, "id2", "search", ImmutableMap.of("r", large)));
+    LlmResponse mockLlmResponse =
+        LlmResponse.builder()
+            .content(Content.builder().parts(ImmutableList.of(Part.fromText("Summary"))).build())
+            .build();
+    when(mockLlm.generateContent(any(LlmRequest.class), eq(false)))
+        .thenReturn(Flowable.just(mockLlmResponse));
+
+    var unused = summarizer.summarizeEvents(events).blockingGet();
+
+    // Each JSON value is 3,008 characters long: its first 2,000 are kept.
+    String kept = "x".repeat(2000 - "{\"q\":\"".length());
+    String expectedHistory =
+        "model: [FUNCTION_CALL: search({\"q\":\""
+            + kept
+            + "... [truncated 1008 chars])]\n"
+            + "model: [FUNCTION_RESPONSE: search -> {\"r\":\""
+            + kept
+            + "... [truncated 1008 chars]]";
+    verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
+    assertThat(llmRequestCaptor.getValue().contents().get(0).parts().get().get(0).text())
+        .hasValue(DEFAULT_PROMPT_TEMPLATE.replace("{conversation_history}", expectedHistory));
+  }
+
+  @Test
+  public void summarizeEvents_truncationKeepsSurrogatePairsWhole() {
+    // With the 6-character {"q":" prefix, the emoji is the 2,000th code point.
+    String prompt = summarizeSearchCall("x".repeat(1993) + "😀" + "y".repeat(10));
+
+    // The cap counts code points, so the emoji is kept whole and the ten y's plus "} are dropped.
+    assertThat(prompt)
+        .isEqualTo(
+            promptWithSearchArgs("{\"q\":\"" + "x".repeat(1993) + "😀... [truncated 12 chars]"));
+  }
+
+  @Test
+  public void summarizeEvents_contentAtLimitInCodePointsIsNotTruncated() {
+    // 2,000 code points but 2,001 UTF-16 units: the emoji is the last code point of the value.
+    String q = "x".repeat(1991) + "😀";
+
+    String prompt = summarizeSearchCall(q);
+
+    assertThat(prompt).isEqualTo(promptWithSearchArgs("{\"q\":\"" + q + "\"}"));
+  }
+
+  @Test
+  public void summarizeEvents_truncationCountsDroppedCodePoints() {
+    // The first 2,000 code points are ASCII; the five dropped emojis are ten UTF-16 units.
+    String prompt = summarizeSearchCall("x".repeat(1994) + "😀".repeat(5));
+
+    // Five emojis plus "} are seven code points.
+    assertThat(prompt)
+        .isEqualTo(
+            promptWithSearchArgs("{\"q\":\"" + "x".repeat(1994) + "... [truncated 7 chars]"));
+  }
+
+  @Test
+  public void summarizeEvents_truncationKeepsFirstCodePoints() {
+    // Ten leading emojis take 20 UTF-16 units but count as ten code points toward the cap.
+    String prompt = summarizeSearchCall("😀".repeat(10) + "x".repeat(1994));
+
+    // Kept: the prefix, ten emojis and 1,984 x's; dropped: ten x's plus "}.
+    assertThat(prompt)
+        .isEqualTo(
+            promptWithSearchArgs(
+                "{\"q\":\"" + "😀".repeat(10) + "x".repeat(1984) + "... [truncated 12 chars]"));
+  }
+
+  /** Summarizes one {@code search} call with argument {@code q} and returns the prompt sent. */
+  private String summarizeSearchCall(String q) {
+    LlmResponse mockLlmResponse =
+        LlmResponse.builder()
+            .content(Content.builder().parts(ImmutableList.of(Part.fromText("Summary"))).build())
+            .build();
+    when(mockLlm.generateContent(any(LlmRequest.class), eq(false)))
+        .thenReturn(Flowable.just(mockLlmResponse));
+
+    var unused =
+        summarizer
+            .summarizeEvents(
+                ImmutableList.of(
+                    createFunctionCallEvent(1L, "id1", "search", ImmutableMap.of("q", q))))
+            .blockingGet();
+
+    verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
+    return llmRequestCaptor.getValue().contents().get(0).parts().get().get(0).text().get();
+  }
+
+  /** Returns the default prompt for one {@code search} call rendered with {@code renderedArgs}. */
+  private static String promptWithSearchArgs(String renderedArgs) {
+    return DEFAULT_PROMPT_TEMPLATE.replace(
+        "{conversation_history}", "model: [FUNCTION_CALL: search(" + renderedArgs + ")]");
   }
 
   private Event createEvent(long timestamp, String text, String author) {
