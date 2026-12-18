@@ -28,11 +28,14 @@ import com.google.api.gax.rpc.AlreadyExistsException;
 import com.google.cloud.firestore.CollectionReference;
 import com.google.cloud.firestore.DocumentReference;
 import com.google.cloud.firestore.DocumentSnapshot;
+import com.google.cloud.firestore.FieldValue;
 import com.google.cloud.firestore.Firestore;
 import com.google.cloud.firestore.Query;
 import com.google.cloud.firestore.QueryDocumentSnapshot;
 import com.google.cloud.firestore.WriteBatch;
 import com.google.cloud.firestore.WriteResult;
+import com.google.cloud.firestore.FieldPath;
+import com.google.cloud.firestore.SetOptions;
 import com.google.common.base.Throwables;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -152,61 +155,133 @@ public class FirestoreSessionService implements BaseSessionService {
       String userId,
       @Nullable Map<String, Object> state,
       @Nullable String sessionId) {
-    return Single.fromCallable(
-        () -> {
-          Objects.requireNonNull(appName, "appName cannot be null");
-          Objects.requireNonNull(userId, "userId cannot be null");
+      return Single.defer(
+              () -> {
+                  Objects.requireNonNull(appName, "appName cannot be null");
+                  Objects.requireNonNull(userId, "userId cannot be null");
 
-          String resolvedSessionId =
-              Optional.ofNullable(sessionId)
-                  .map(String::trim)
-                  .filter(s -> !s.isEmpty())
-                  .orElseGet(uuidProvider::newUuid);
+                  String resolvedSessionId =
+                          Optional.ofNullable(sessionId)
+                                  .map(String::trim)
+                                  .filter(s -> !s.isEmpty())
+                                  .orElseGet(uuidProvider::newUuid);
 
-          ConcurrentMap<String, Object> initialState =
-              (state == null) ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(state);
-          logger.info(
-              "Creating session for userId: {} with sessionId: {} and initial state: {}",
-              userId,
-              resolvedSessionId,
-              initialState);
-          List<Event> initialEvents = new ArrayList<>();
-          Instant now = instantSource.instant();
-          Session newSession =
-              Session.builder(resolvedSessionId)
-                  .appName(appName)
-                  .userId(userId)
-                  .state(initialState)
-                  .events(initialEvents)
-                  .lastUpdateTime(now)
-                  .build();
+                  Map<String, Object> sessionOnlyState = new HashMap<>();
+                  Map<String, Object> appStateUpdates = new HashMap<>();
+                  Map<String, Object> userStateUpdates = new HashMap<>();
+                  ConcurrentMap<String, Object> initialScopedOverrides = new ConcurrentHashMap<>();
 
-          // Convert Session to a Map for Firestore
-          Map<String, Object> sessionData = new HashMap<>();
-          sessionData.put(ID_KEY, newSession.id());
-          sessionData.put(APP_NAME_KEY, newSession.appName());
-          sessionData.put(USER_ID_KEY, newSession.userId());
-          sessionData.put(UPDATE_TIME_KEY, newSession.lastUpdateTime().toString());
-          sessionData.put(STATE_KEY, newSession.state());
-          String createToken = UUID.randomUUID().toString();
-          sessionData.put(CREATE_TOKEN_KEY, createToken);
+                  if (state != null) {
+                      state.forEach(
+                              (key, value) -> {
+                                  if (key.startsWith(State.TEMP_PREFIX)) {
+                                      // Temp state is ephemeral and not persisted.
+                                      return;
+                                  } else if (key.startsWith(State.APP_PREFIX)) {
+                                      applyScopedStateDelta(
+                                              key, value, State.APP_PREFIX, appStateUpdates, initialScopedOverrides);
+                                  } else if (key.startsWith(State.USER_PREFIX)) {
+                                      applyScopedStateDelta(
+                                              key, value, State.USER_PREFIX, userStateUpdates, initialScopedOverrides);
+                                  } else if (value != null && value != State.REMOVED) {
+                                      sessionOnlyState.put(key, value);
+                                  }
+                              });
+                  }
 
-          // Unlike set(), create() fails if the session already exists instead of replacing it.
-          DocumentReference sessionDoc = getSessionsCollection(userId).document(resolvedSessionId);
-          try {
-            sessionDoc.create(sessionData).get();
-          } catch (ExecutionException e) {
-            if (!(e.getCause() instanceof AlreadyExistsException)) {
-              throw e;
-            }
-            // A retry after a lost reply fails on this call's own write; its token means success.
-            if (!createToken.equals(sessionDoc.get().get().getString(CREATE_TOKEN_KEY))) {
-              throw new SessionException(SessionException.SESSION_ALREADY_EXISTS, e.getCause());
-            }
-          }
+                  // Read shared state before creating the session document so a failed read does not
+                  // leave an orphaned session that blocks retries with SESSION_ALREADY_EXISTS.
+                  return getGlobalState(appName, userId)
+                          .map(
+                                  globalState -> {
+                                      ConcurrentMap<String, Object> mergedState =
+                                              new ConcurrentHashMap<>(globalState);
+                                      mergedState.putAll(sessionOnlyState);
+                                      initialScopedOverrides.forEach(mergedState::put);
+                                      if (state != null) {
+                                          state.forEach(
+                                                  (key, value) -> {
+                                                      if ((value == null || value == State.REMOVED)
+                                                              && (key.startsWith(State.APP_PREFIX)
+                                                              || key.startsWith(State.USER_PREFIX))) {
+                                                          mergedState.remove(key);
+                                                      }
+                                                  });
+                                      }
 
-          return newSession;
-        });
+                                      logger.info(
+                                              "Creating session for userId: {} with sessionId: {} and initial state: {}",
+                                              userId,
+                                              resolvedSessionId,
+                                              mergedState);
+                                      List<Event> initialEvents = new ArrayList<>();
+                                      Instant now = instantSource.instant();
+                                      Session newSession =
+                                              Session.builder(resolvedSessionId)
+                                                      .appName(appName)
+                                                      .userId(userId)
+                                                      .state(mergedState)
+                                                      .events(initialEvents)
+                                                      .lastUpdateTime(now)
+                                                      .build();
+
+                                      // Convert Session to a Map for Firestore (persist only session-scoped state).
+                                      Map<String, Object> sessionData = new HashMap<>();
+                                      sessionData.put(ID_KEY, newSession.id());
+                                      sessionData.put(APP_NAME_KEY, newSession.appName());
+                                      sessionData.put(USER_ID_KEY, newSession.userId());
+                                      sessionData.put(UPDATE_TIME_KEY, newSession.lastUpdateTime().toString());
+                                      sessionData.put(STATE_KEY, sessionOnlyState);
+                                      String createToken = UUID.randomUUID().toString();
+                                      sessionData.put(CREATE_TOKEN_KEY, createToken);
+
+                                      // Unlike set(), create() fails if the session already exists instead of
+                                      // replacing it.
+                                      DocumentReference sessionDoc =
+                                              getSessionsCollection(userId).document(resolvedSessionId);
+                                      try {
+                                          sessionDoc.create(sessionData).get();
+                                      } catch (ExecutionException e) {
+                                          if (!(e.getCause() instanceof AlreadyExistsException)) {
+                                              throw e;
+                                          }
+                                          // A retry after a lost reply fails on this call's own write; its token
+                                          // means success.
+                                          if (!createToken.equals(
+                                                  sessionDoc.get().get().getString(CREATE_TOKEN_KEY))) {
+                                              throw new SessionException(
+                                                      SessionException.SESSION_ALREADY_EXISTS, e.getCause());
+                                          }
+                                      }
+
+                                      List<ApiFuture<WriteResult>> scopedWriteFutures = new ArrayList<>();
+                                      if (!appStateUpdates.isEmpty()) {
+                                          scopedWriteFutures.add(
+                                                  firestore
+                                                          .collection(APP_STATE_COLLECTION)
+                                                          .document(appName)
+                                                          .set(
+                                                                  appStateUpdates,
+                                                                  mergeFieldPathsForKeys(appStateUpdates.keySet())));
+                                      }
+                                      if (!userStateUpdates.isEmpty()) {
+                                          scopedWriteFutures.add(
+                                                  firestore
+                                                          .collection(USER_STATE_COLLECTION)
+                                                          .document(appName)
+                                                          .collection("users")
+                                                          .document(userId)
+                                                          .set(
+                                                                  userStateUpdates,
+                                                                  mergeFieldPathsForKeys(userStateUpdates.keySet())));
+                                      }
+                                      if (!scopedWriteFutures.isEmpty()) {
+                                          ApiFutures.allAsList(scopedWriteFutures).get();
+                                      }
+
+                                      return newSession;
+                                  });
+              });
   }
 
   /***
@@ -278,31 +353,34 @@ public class FirestoreSessionService implements BaseSessionService {
                       com.google.cloud.firestore.QuerySnapshot::getDocuments,
                       MoreExecutors.directExecutor());
 
-          return ApiFutureUtils.toSingle(eventsFuture)
-              .map(eventDocs -> {
-                List<Event> events = new ArrayList<>();
-                for (DocumentSnapshot eventDoc : eventDocs) {
-                  Event event = eventFromMap(eventDoc.getData(), userId);
-                  if (event != null) {
-                    events.add(event);
-                  }
-                }
-                // Events stored before fixed-width timestamps can come back out of order.
-                events.sort(Comparator.comparingLong(Event::timestamp));
-                return events;
-              })
-              .map(events -> {
-                ConcurrentMap<String, Object> state =
-                    new ConcurrentHashMap<>((Map<String, Object>) data.get(STATE_KEY));
-                return Session.builder((String) data.get(ID_KEY))
-                    .appName((String) data.get(APP_NAME_KEY))
-                    .userId((String) data.get(USER_ID_KEY))
-                    .lastUpdateTime(Instant.parse((String) data.get(UPDATE_TIME_KEY)))
-                    .state(state)
-                    .events(events)
-                    .build();
-              })
-              .toMaybe();
+            return ApiFutureUtils.toSingle(eventsFuture)
+                    .map(
+                            eventDocs -> {
+                                List<Event> events = new ArrayList<>();
+                                for (DocumentSnapshot eventDoc : eventDocs) {
+                                    Event event = eventFromMap(eventDoc.getData(), userId);
+                                    if (event != null) {
+                                        events.add(event);
+                                    }
+                                }
+                                // Events stored before fixed-width timestamps can come back out of order.
+                                events.sort(Comparator.comparingLong(Event::timestamp));
+                                return events;
+                            })
+                    .map(
+                            events -> {
+                                ConcurrentMap<String, Object> state =
+                                        new ConcurrentHashMap<>((Map<String, Object>) data.get(STATE_KEY));
+                                return Session.builder((String) data.get(ID_KEY))
+                                        .appName((String) data.get(APP_NAME_KEY))
+                                        .userId((String) data.get(USER_ID_KEY))
+                                        .lastUpdateTime(Instant.parse((String) data.get(UPDATE_TIME_KEY)))
+                                        .state(state)
+                                        .events(events)
+                                        .build();
+                            })
+                    .flatMap(session -> mergeWithGlobalState(appName, userId, session))
+                    .toMaybe();
         });
   }
 
@@ -541,40 +619,53 @@ public class FirestoreSessionService implements BaseSessionService {
   @Override
   public Single<ListSessionsResponse> listSessions(String appName, String userId) {
     return Single.fromCallable(
-        () -> {
-          Objects.requireNonNull(appName, "appName cannot be null");
-          Objects.requireNonNull(userId, "userId cannot be null");
+            () -> {
+              Objects.requireNonNull(appName, "appName cannot be null");
+              Objects.requireNonNull(userId, "userId cannot be null");
 
-          logger.info("Listing sessions for userId: {}", userId);
+              logger.info("Listing sessions for userId: {}", userId);
 
-          Query query = getSessionsCollection(userId).whereEqualTo(APP_NAME_KEY, appName);
+              Query query = getSessionsCollection(userId).whereEqualTo(APP_NAME_KEY, appName);
 
-          ApiFuture<List<QueryDocumentSnapshot>> querySnapshot =
-              ApiFutures.transform(
-                  query.get(), // Query is already scoped to the user
-                  snapshot -> snapshot.getDocuments(),
-                  MoreExecutors.directExecutor());
+              ApiFuture<List<QueryDocumentSnapshot>> querySnapshot =
+                  ApiFutures.transform(
+                      query.get(), // Query is already scoped to the user
+                      snapshot -> snapshot.getDocuments(),
+                      MoreExecutors.directExecutor());
 
-          List<Session> sessions = new ArrayList<>();
-          for (DocumentSnapshot document : querySnapshot.get()) {
-            Map<String, Object> data = document.getData();
-            if (data != null) {
-              // Create a session object with empty events and state, as per
-              // InMemorySessionService
-              Session session =
-                  Session.builder((String) data.get(ID_KEY))
-                      .appName((String) data.get(APP_NAME_KEY))
-                      .userId((String) data.get(USER_ID_KEY))
-                      .lastUpdateTime(Instant.parse((String) data.get(UPDATE_TIME_KEY)))
-                      .state(new ConcurrentHashMap<>()) // Empty state
-                      .events(new ArrayList<>()) // Empty events
-                      .build();
-              sessions.add(session);
-            }
-          }
+              List<Session> sessions = new ArrayList<>();
+              for (DocumentSnapshot document : querySnapshot.get()) {
+                Map<String, Object> data = document.getData();
+                if (data != null) {
+                  // InMemorySessionService
+                  Session session =
+                      Session.builder((String) data.get(ID_KEY))
+                          .appName((String) data.get(APP_NAME_KEY))
+                          .userId((String) data.get(USER_ID_KEY))
+                          .lastUpdateTime(Instant.parse((String) data.get(UPDATE_TIME_KEY)))
+                          .state(new ConcurrentHashMap<>())
+                          .events(new ArrayList<>()) // Empty events
+                          .build();
+                  sessions.add(session);
+                }
+              }
 
-          return ListSessionsResponse.builder().sessions(sessions).build();
-        });
+              return sessions;
+            })
+        .flatMap(
+            sessions -> {
+              if (sessions.isEmpty()) {
+                return Single.just(ListSessionsResponse.builder().sessions(sessions).build());
+              }
+              return getGlobalState(appName, userId)
+                  .map(
+                      globalState -> {
+                        for (Session session : sessions) {
+                          session.state().putAll(globalState);
+                        }
+                        return ListSessionsResponse.builder().sessions(sessions).build();
+                      });
+            });
   }
 
   /** Deletes a session and all its associated events from Firestore. */
@@ -705,47 +796,53 @@ public class FirestoreSessionService implements BaseSessionService {
               Map<String, Object> appStateUpdates = new HashMap<>();
               Map<String, Object> userStateUpdates = new HashMap<>();
 
-              stateDelta.forEach(
-                  (key, value) -> {
-                    if (key.startsWith("_app_")) {
-                      appStateUpdates.put(key.substring("_app_".length()), value);
-                    } else if (key.startsWith("_user_")) {
-                      userStateUpdates.put(key.substring("_user_".length()), value);
-                    } else {
-                      // Regular session state
-                      sessionStateChanged.set(true);
-                      if (value == null) {
-                        session.state().remove(key);
-                      } else {
-                        session.state().put(key, value);
-                      }
-                    }
-                  });
+                stateDelta.forEach(
+                        (key, value) -> {
+                            if (key.startsWith(State.TEMP_PREFIX)) {
+                                // Temp state is ephemeral and not persisted
+                                return;
+                            } else if (key.startsWith(State.APP_PREFIX)) {
+                                applyScopedStateDelta(
+                                        key, value, State.APP_PREFIX, appStateUpdates, session.state());
+                            } else if (key.startsWith(State.USER_PREFIX)) {
+                                applyScopedStateDelta(
+                                        key, value, State.USER_PREFIX, userStateUpdates, session.state());
+                            } else {
+                                // Regular session state
+                                sessionStateChanged.set(true);
+                                if (value == null || value == State.REMOVED) {
+                                    session.state().remove(key);
+                                } else {
+                                    session.state().put(key, value);
+                                }
+                            }
+                        });
 
-              if (!appStateUpdates.isEmpty()) {
-                futures.add(
-                    firestore
-                        .collection(APP_STATE_COLLECTION)
-                        .document(appName)
-                        .set(appStateUpdates, com.google.cloud.firestore.SetOptions.merge()));
-              }
-              if (!userStateUpdates.isEmpty()) {
-                futures.add(
-                    firestore
-                        .collection(USER_STATE_COLLECTION)
-                        .document(appName)
-                        .collection("users")
-                        .document(userId)
-                        .set(userStateUpdates, com.google.cloud.firestore.SetOptions.merge()));
-              }
+                if (!appStateUpdates.isEmpty()) {
+                    futures.add(
+                            firestore
+                                    .collection(APP_STATE_COLLECTION)
+                                    .document(appName)
+                                    .set(appStateUpdates, mergeFieldPathsForKeys(appStateUpdates.keySet())));
+                }
+                if (!userStateUpdates.isEmpty()) {
+                    futures.add(
+                            firestore
+                                    .collection(USER_STATE_COLLECTION)
+                                    .document(appName)
+                                    .collection("users")
+                                    .document(userId)
+                                    .set(userStateUpdates, mergeFieldPathsForKeys(userStateUpdates.keySet())));
+                }
 
-              // Only update the session state if it actually changed.
-              if (sessionStateChanged.get()) {
-                futures.add(
-                    getSessionsCollection(userId)
-                        .document(sessionId)
-                        .update(STATE_KEY, session.state()));
-              }
+                // Only update the session state if it actually changed, persisting only
+                // session-scoped keys.
+                if (sessionStateChanged.get()) {
+                    futures.add(
+                            getSessionsCollection(userId)
+                                    .document(sessionId)
+                                    .update(STATE_KEY, extractSessionState(session.state())));
+                }
             }
           }
 
@@ -835,4 +932,94 @@ public class FirestoreSessionService implements BaseSessionService {
         obj.getClass().getName());
     return defaultValue;
   }
+
+    /**
+     * Fetches the global application and user state from Firestore and prefixes them with {@link
+     * State#APP_PREFIX} and {@link State#USER_PREFIX}.
+     */
+    private Single<Map<String, Object>> getGlobalState(String appName, String userId) {
+        ApiFuture<DocumentSnapshot> appStateFuture =
+                firestore.collection(APP_STATE_COLLECTION).document(appName).get();
+        ApiFuture<DocumentSnapshot> userStateFuture =
+                firestore
+                        .collection(USER_STATE_COLLECTION)
+                        .document(appName)
+                        .collection("users")
+                        .document(userId)
+                        .get();
+
+        return Single.zip(
+                ApiFutureUtils.toSingle(appStateFuture)
+                        .map(snap -> extractPrefixedState(snap, State.APP_PREFIX)),
+                ApiFutureUtils.toSingle(userStateFuture)
+                        .map(snap -> extractPrefixedState(snap, State.USER_PREFIX)),
+                (appMap, userMap) -> {
+                    Map<String, Object> globalState = new HashMap<>(appMap);
+                    globalState.putAll(userMap);
+                    return globalState;
+                });
+    }
+
+    /** Merges app-level and user-level state into the provided session's state map. */
+    private Single<Session> mergeWithGlobalState(String appName, String userId, Session session) {
+        return getGlobalState(appName, userId)
+                .map(
+                        globalState -> {
+                            session.state().putAll(globalState);
+                            return session;
+                        });
+    }
+
+    private static Map<String, Object> extractPrefixedState(
+            DocumentSnapshot snapshot, String prefix) {
+        Map<String, Object> result = new HashMap<>();
+        if (snapshot.exists()) {
+            Map<String, Object> data = snapshot.getData();
+            if (data != null) {
+                data.forEach((k, v) -> result.put(prefix + k, v));
+            }
+        }
+        return result;
+    }
+
+    private static void applyScopedStateDelta(
+            String key,
+            @Nullable Object value,
+            String prefix,
+            Map<String, Object> scopedUpdates,
+            Map<String, Object> sessionState) {
+        String subKey = key.substring(prefix.length());
+        if (subKey.isEmpty()) {
+            logger.warn("Ignoring state key with empty suffix: {}", key);
+            return;
+        }
+        if (value == null || value == State.REMOVED) {
+            scopedUpdates.put(subKey, FieldValue.delete());
+            sessionState.remove(key);
+        } else {
+            scopedUpdates.put(subKey, value);
+            sessionState.put(key, value);
+        }
+    }
+
+    private static SetOptions mergeFieldPathsForKeys(Set<String> keys) {
+        List<FieldPath> fieldPaths = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            fieldPaths.add(FieldPath.of(key));
+        }
+        return SetOptions.mergeFieldPaths(fieldPaths);
+    }
+
+    private static Map<String, Object> extractSessionState(Map<String, Object> state) {
+        Map<String, Object> sessionOnly = new HashMap<>();
+        state.forEach(
+                (key, value) -> {
+                    if (!key.startsWith(State.APP_PREFIX)
+                            && !key.startsWith(State.USER_PREFIX)
+                            && !key.startsWith(State.TEMP_PREFIX)) {
+                        sessionOnly.put(key, value);
+                    }
+                });
+        return sessionOnly;
+    }
 }
