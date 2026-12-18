@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.DynamicTest.dynamicTest;
 
 import com.google.adk.events.Event;
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
+import com.google.common.collect.ImmutableMap;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -62,6 +63,9 @@ final class DatabaseSessionJdbcContract {
             dynamicTest(
                 "publication preserves unrelated writes during commit",
                 this::liveWriteDuringCommit),
+            dynamicTest(
+                "same-session append before publication is stale and can be retried after reload",
+                this::staleAppendBeforePublication),
             dynamicTest("local append takes no shared-row write lock", this::localQueries),
             dynamicTest(
                 "append without a local delta leaves the state document untouched",
@@ -386,6 +390,54 @@ final class DatabaseSessionJdbcContract {
             .createSession(
                 "publish-" + UUID.randomUUID(), "u", Map.of("unrelated", Map.of("k", 1)), "id")
             .blockingGet();
+    // An equal-but-distinct assignment outside the event delta is not replaced on publication.
+    Map<String, Object> pending = new HashMap<>(Map.of("k", 1));
+    Event event = DatabaseSessionContract.event("stored", 1, ImmutableMap.of("value", "new"));
+    appendWithPublicationPaused(session, event, () -> session.state().put("unrelated", pending));
+    assertThat(session.state().get("unrelated")).isSameInstanceAs(pending);
+    assertThat(session.state()).containsEntry("value", "new");
+    assertThat(load(session).state()).containsEntry("value", "new");
+  }
+
+  private void staleAppendBeforePublication() throws Exception {
+    DatabaseSessionService service = service(source);
+    Session session = create(service);
+    String before = session.toJson();
+    Event first = DatabaseSessionContract.event("first", 1, ImmutableMap.of("value", "first"));
+    Event second =
+        DatabaseSessionContract.event(
+            "second", 2, ImmutableMap.of("value", "second", "app:original", 3, "user:original", 4));
+
+    appendWithPublicationPaused(
+        session,
+        first,
+        () -> {
+          // The database already has the first event, but this same object still has the old tail.
+          SessionException failure =
+              assertThrows(
+                  SessionException.class, () -> service.appendEvent(session, second).blockingGet());
+          assertThat(failure).hasMessageThat().contains("stale");
+          assertThat(session.toJson()).isEqualTo(before);
+        });
+
+    // Shared rows are updated before the tail check. Rejection must roll those writes back.
+    Session reloaded = load(session);
+    assertThat(reloaded.immutableEvents()).containsExactly(first);
+    assertThat(reloaded.state())
+        .containsExactly("app:original", 1, "user:original", 2, "value", "first");
+    assertThat(session.immutableEvents()).containsExactly(first);
+    assertThat(session.state()).containsExactlyEntriesIn(reloaded.state());
+    assertThat(session.lastUpdateTime()).isEqualTo(reloaded.lastUpdateTime());
+
+    service.appendEvent(reloaded, second).blockingGet();
+    Session retried = load(reloaded);
+    assertThat(retried.immutableEvents()).containsExactly(first, second).inOrder();
+    assertThat(retried.state())
+        .containsExactly("app:original", 3, "user:original", 4, "value", "second");
+  }
+
+  private void appendWithPublicationPaused(Session session, Event event, Runnable afterCommit)
+      throws Exception {
     var executor = Executors.newSingleThreadExecutor();
     CountDownLatch committed = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
@@ -400,21 +452,11 @@ final class DatabaseSessionJdbcContract {
           }
         };
     try {
-      var append =
-          executor.submit(() ->
-              service(probe)
-                  .appendEvent(
-                      session, DatabaseSessionContract.event("stored", 1, Map.of("value", "new")))
-                  .blockingGet());
+      var append = executor.submit(() -> service(probe).appendEvent(session, event).blockingGet());
       assertThat(committed.await(20, TimeUnit.SECONDS)).isTrue();
-      // An equal-but-distinct assignment outside the event delta is not replaced on publication.
-      Map<String, Object> pending = new HashMap<>(Map.of("k", 1));
-      session.state().put("unrelated", pending);
+      afterCommit.run();
       release.countDown();
       append.get(20, TimeUnit.SECONDS);
-      assertThat(session.state().get("unrelated")).isSameInstanceAs(pending);
-      assertThat(session.state()).containsEntry("value", "new");
-      assertThat(load(session).state()).containsEntry("value", "new");
     } finally {
       release.countDown();
       executor.shutdownNow();
