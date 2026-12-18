@@ -284,6 +284,13 @@ public class AgentTool extends BaseTool {
     } else {
       runnerBuilder.agent(this.agent).plugins(plugins);
     }
+    // As in Python, the nested run keeps its artifacts in the caller's session, so they outlive
+    // the discarded nested session. A caller without an artifact service leaves the nested run
+    // its own in-memory one.
+    if (parentContext.artifactService() != null) {
+      runnerBuilder.artifactService(
+          new ForwardingArtifactService(toolContext, parentContext.artifactService()));
+    }
     // The nested run inherits the caller's scheduler, clock, id provider, and file URI policy.
     Runner runner =
         runnerBuilder

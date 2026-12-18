@@ -39,12 +39,16 @@ import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.StreamingMode;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
 import com.google.adk.agents.SequentialAgent;
+import com.google.adk.artifacts.BaseArtifactService;
+import com.google.adk.artifacts.InMemoryArtifactService;
+import com.google.adk.artifacts.ListArtifactsResponse;
 import com.google.adk.events.Event;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.Plugin;
 import com.google.adk.plugins.PluginManager;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
+import com.google.adk.sessions.SessionKey;
 import com.google.adk.testing.RecordingScheduler;
 import com.google.adk.testing.TestBaseAgent;
 import com.google.adk.testing.TestLlm;
@@ -54,6 +58,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.CodeExecutionResult;
 import com.google.genai.types.Content;
 import com.google.genai.types.ExecutableCode;
+import com.google.genai.types.FileData;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
@@ -61,16 +66,21 @@ import com.google.genai.types.Language;
 import com.google.genai.types.Outcome;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
+import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jspecify.annotations.Nullable;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -2395,6 +2405,294 @@ public final class AgentToolTest {
   }
 
   @Test
+  public void call_agentSavesAnArtifact_savesItInTheCallersSession() {
+    LlmAgent testAgent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("done")))
+            .name("agent_name")
+            .description("agent description")
+            .beforeAgentCallback(
+                callbackContext ->
+                    callbackContext
+                        .saveArtifact("report.txt", Part.fromText("nested report"))
+                        .andThen(Maybe.<Content>empty()))
+            .build();
+    InMemoryArtifactService artifactService = new InMemoryArtifactService();
+    ToolContext toolContext = createToolContext(testAgent, artifactService);
+
+    Map<String, Object> unused =
+        AgentTool.create(testAgent)
+            .runAsync(ImmutableMap.of("request", "magic"), toolContext)
+            .blockingGet();
+
+    assertThat(
+            artifactService
+                .loadArtifact("test-app", "test-user", "test-session", "report.txt")
+                .blockingGet())
+        .isEqualTo(Part.fromText("nested report"));
+    assertThat(toolContext.actions().artifactDelta()).containsExactly("report.txt", 0);
+  }
+
+  @Test
+  public void call_agentLoadsAnArtifact_readsItFromTheCallersSession() {
+    AtomicReference<Part> loaded = new AtomicReference<>();
+    LlmAgent testAgent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("done")))
+            .name("agent_name")
+            .description("agent description")
+            .beforeAgentCallback(
+                callbackContext ->
+                    callbackContext
+                        .loadArtifact("input.txt")
+                        .doOnSuccess(loaded::set)
+                        .ignoreElement()
+                        .andThen(Maybe.<Content>empty()))
+            .build();
+    InMemoryArtifactService artifactService = new InMemoryArtifactService();
+    var unusedVersion =
+        artifactService
+            .saveArtifact(
+                "test-app", "test-user", "test-session", "input.txt", Part.fromText("caller input"))
+            .blockingGet();
+    ToolContext toolContext = createToolContext(testAgent, artifactService);
+
+    Map<String, Object> unused =
+        AgentTool.create(testAgent)
+            .runAsync(ImmutableMap.of("request", "magic"), toolContext)
+            .blockingGet();
+
+    assertThat(loaded.get()).isEqualTo(Part.fromText("caller input"));
+  }
+
+  @Test
+  public void call_callerWithoutAnArtifactService_keepsTheAgentsArtifactsInTheNestedRun() {
+    LlmAgent testAgent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("done")))
+            .name("agent_name")
+            .description("agent description")
+            .beforeAgentCallback(
+                callbackContext ->
+                    callbackContext
+                        .saveArtifact("report.txt", Part.fromText("nested report"))
+                        .andThen(Maybe.<Content>empty()))
+            .build();
+    ToolContext toolContext = createToolContext(testAgent);
+
+    Map<String, Object> result =
+        AgentTool.create(testAgent)
+            .runAsync(ImmutableMap.of("request", "magic"), toolContext)
+            .blockingGet();
+
+    assertThat(result).containsExactly("result", "done");
+    assertThat(toolContext.actions().artifactDelta()).isEmpty();
+  }
+
+  @Test
+  public void call_agentSavesAndReloadsAnArtifact_getsTheCallersServicesFileReference() {
+    Part reference =
+        Part.builder()
+            .fileData(FileData.builder().fileUri("gs://bucket/report.txt").build())
+            .build();
+    InMemoryArtifactService artifactService = new InMemoryArtifactService();
+    AtomicReference<Part> reloaded = new AtomicReference<>();
+    LlmAgent testAgent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("done")))
+            .name("agent_name")
+            .description("agent description")
+            .beforeAgentCallback(
+                callbackContext ->
+                    callbackContext
+                        .invocationContext()
+                        .artifactService()
+                        .saveAndReloadArtifact(
+                            callbackContext.invocationContext().session().sessionKey(),
+                            "report.txt",
+                            Part.fromText("nested report"))
+                        .doOnSuccess(reloaded::set)
+                        .ignoreElement()
+                        .andThen(Maybe.<Content>empty()))
+            .build();
+    ToolContext toolContext =
+        createToolContext(testAgent, referencingService(artifactService, reference));
+
+    Map<String, Object> unused =
+        AgentTool.create(testAgent)
+            .runAsync(ImmutableMap.of("request", "magic"), toolContext)
+            .blockingGet();
+
+    assertThat(reloaded.get()).isEqualTo(reference);
+    assertThat(
+            artifactService
+                .loadArtifact("test-app", "test-user", "test-session", "report.txt")
+                .blockingGet())
+        .isEqualTo(Part.fromText("nested report"));
+    assertThat(toolContext.actions().artifactDelta()).containsExactly("report.txt", 0);
+  }
+
+  @Test
+  public void call_agentListsArtifactsAndVersions_seesTheCallersSession() {
+    AtomicReference<ImmutableList<String>> filenames = new AtomicReference<>();
+    AtomicReference<ImmutableList<Integer>> versions = new AtomicReference<>();
+    LlmAgent testAgent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("done")))
+            .name("agent_name")
+            .description("agent description")
+            .beforeAgentCallback(
+                callbackContext -> {
+                  BaseArtifactService nested =
+                      callbackContext.invocationContext().artifactService();
+                  SessionKey sessionKey =
+                      callbackContext.invocationContext().session().sessionKey();
+                  return nested
+                      .listArtifactKeys(sessionKey)
+                      .doOnSuccess(response -> filenames.set(response.filenames()))
+                      .flatMap(unused -> nested.listVersions(sessionKey, "input.txt"))
+                      .doOnSuccess(versions::set)
+                      .ignoreElement()
+                      .andThen(Maybe.<Content>empty());
+                })
+            .build();
+    InMemoryArtifactService artifactService = new InMemoryArtifactService();
+    for (String text : ImmutableList.of("first", "second")) {
+      var unusedVersion =
+          artifactService
+              .saveArtifact(
+                  "test-app", "test-user", "test-session", "input.txt", Part.fromText(text))
+              .blockingGet();
+    }
+    ToolContext toolContext = createToolContext(testAgent, artifactService);
+
+    Map<String, Object> unused =
+        AgentTool.create(testAgent)
+            .runAsync(ImmutableMap.of("request", "magic"), toolContext)
+            .blockingGet();
+
+    assertThat(filenames.get()).containsExactly("input.txt");
+    assertThat(versions.get()).containsExactly(0, 1).inOrder();
+  }
+
+  @Test
+  public void call_agentSavesAUserArtifact_savesItInTheCallersUserNamespace() {
+    LlmAgent testAgent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("done")))
+            .name("agent_name")
+            .description("agent description")
+            .beforeAgentCallback(
+                callbackContext ->
+                    callbackContext
+                        .saveArtifact("user:notes.txt", Part.fromText("user notes"))
+                        .andThen(Maybe.<Content>empty()))
+            .build();
+    InMemoryArtifactService artifactService = new InMemoryArtifactService();
+    ToolContext toolContext = createToolContext(testAgent, artifactService);
+
+    Map<String, Object> unused =
+        AgentTool.create(testAgent)
+            .runAsync(ImmutableMap.of("request", "magic"), toolContext)
+            .blockingGet();
+
+    assertThat(
+            artifactService
+                .loadArtifact("test-app", "test-user", "another-session", "user:notes.txt")
+                .blockingGet())
+        .isEqualTo(Part.fromText("user notes"));
+    assertThat(toolContext.actions().artifactDelta()).containsExactly("user:notes.txt", 0);
+  }
+
+  @Test
+  public void call_nestedAgentToolSavesAnArtifact_recordsItAtEachLevel() {
+    LlmAgent innerAgent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("inner done")))
+            .name("inner_agent")
+            .description("inner agent")
+            .beforeAgentCallback(
+                callbackContext ->
+                    callbackContext
+                        .saveArtifact("report.txt", Part.fromText("inner report"))
+                        .andThen(Maybe.<Content>empty()))
+            .build();
+    Map<String, Integer> middleDelta = new ConcurrentHashMap<>();
+    LlmAgent middleAgent =
+        createTestAgentBuilder(
+                createTestLlm(
+                    createFunctionCallLlmResponse(
+                        "call1", "inner_agent", ImmutableMap.of("request", "go")),
+                    createTextLlmResponse("middle done")))
+            .name("middle_agent")
+            .description("middle agent")
+            .tools(AgentTool.create(innerAgent))
+            .afterAgentCallback(
+                callbackContext -> {
+                  for (Event event : callbackContext.invocationContext().session().events()) {
+                    middleDelta.putAll(event.actions().artifactDelta());
+                  }
+                  return Maybe.empty();
+                })
+            .build();
+    InMemoryArtifactService artifactService = new InMemoryArtifactService();
+    ToolContext toolContext = createToolContext(middleAgent, artifactService);
+
+    Map<String, Object> unused =
+        AgentTool.create(middleAgent)
+            .runAsync(ImmutableMap.of("request", "magic"), toolContext)
+            .blockingGet();
+
+    assertThat(
+            artifactService
+                .loadArtifact("test-app", "test-user", "test-session", "report.txt")
+                .blockingGet())
+        .isEqualTo(Part.fromText("inner report"));
+    assertThat(middleDelta).containsExactly("report.txt", 0);
+    assertThat(toolContext.actions().artifactDelta()).containsExactly("report.txt", 0);
+  }
+
+  /** A service whose {@code saveAndReloadArtifact} returns {@code reference} once saved. */
+  private static BaseArtifactService referencingService(
+      BaseArtifactService delegate, Part reference) {
+    return new BaseArtifactService() {
+      @Override
+      public Single<Integer> saveArtifact(
+          String appName, String userId, String sessionId, String filename, Part artifact) {
+        return delegate.saveArtifact(appName, userId, sessionId, filename, artifact);
+      }
+
+      @Override
+      public Single<Part> saveAndReloadArtifact(
+          String appName, String userId, String sessionId, String filename, Part artifact) {
+        return saveArtifact(appName, userId, sessionId, filename, artifact)
+            .map(unused -> reference);
+      }
+
+      @Override
+      public Maybe<Part> loadArtifact(
+          String appName,
+          String userId,
+          String sessionId,
+          String filename,
+          @Nullable Integer version) {
+        return delegate.loadArtifact(appName, userId, sessionId, filename, version);
+      }
+
+      @Override
+      public Single<ListArtifactsResponse> listArtifactKeys(
+          String appName, String userId, String sessionId) {
+        return delegate.listArtifactKeys(appName, userId, sessionId);
+      }
+
+      @Override
+      public Completable deleteArtifact(
+          String appName, String userId, String sessionId, String filename) {
+        return delegate.deleteArtifact(appName, userId, sessionId, filename);
+      }
+
+      @Override
+      public Single<ImmutableList<Integer>> listVersions(
+          String appName, String userId, String sessionId, String filename) {
+        return delegate.listVersions(appName, userId, sessionId, filename);
+      }
+    };
+  }
+
+  @Test
   public void call_createWithAgentOnly_defaultsIncludePluginsToFalse() throws Exception {
     AtomicBoolean callbackCalled = new AtomicBoolean(false);
     Plugin mockPlugin =
@@ -2610,6 +2908,11 @@ public final class AgentToolTest {
   }
 
   private ToolContext createToolContext(BaseAgent agent) {
+    return createToolContext(agent, /* artifactService= */ null);
+  }
+
+  private ToolContext createToolContext(
+      BaseAgent agent, @Nullable BaseArtifactService artifactService) {
     Session session =
         sessionService.createSession("test-app", "test-user", null, "test-session").blockingGet();
     return ToolContext.builder(
@@ -2618,6 +2921,7 @@ public final class AgentToolTest {
                 .agent(agent)
                 .session(session)
                 .sessionService(sessionService)
+                .artifactService(artifactService)
                 .build())
         .build();
   }
