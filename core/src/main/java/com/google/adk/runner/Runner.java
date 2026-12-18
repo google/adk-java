@@ -89,8 +89,10 @@ import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Scheduler;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.Disposable;
+import io.reactivex.rxjava3.schedulers.Schedulers;
 import io.reactivex.rxjava3.subjects.CompletableSubject;
 import java.time.InstantSource;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -100,6 +102,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -130,7 +133,8 @@ public class Runner {
   @Nullable private final Scheduler scheduler;
   private final InstantSource instantSource;
   private final UuidProvider uuidProvider;
-  private final ConcurrentMap<String, Completable> activeSessionCompletables =
+  // Tail of each session's run queue, including runs waiting to start.
+  private final ConcurrentMap<String, SessionRun> activeSessionRuns =
       new MapMaker().weakValues().makeMap();
 
   /** Builder for {@link Runner}. */
@@ -208,13 +212,13 @@ public class Runner {
      * invocations: the sub-agents of a {@code ParallelAgent}, tool calls in {@link
      * RunConfig.ToolExecutionMode#PARALLEL_SUBSCRIBE} mode, the nodes of a workflow graph and the
      * items of a {@code parallelNode}, workflow node retries and attempts with a timeout, the hop
-     * that starts the live send loop, and the work that resumes after a wait for this runner to
-     * save events. A workflow {@code FunctionNode} decodes its input and runs its confirmation
-     * predicate and body on it, unless {@code FunctionNode.Builder#scheduler} sets another; then
-     * only the hand-back after them runs on it. The runs that an {@code AgentTool} nests inherit
-     * it. An agent-level {@code ParallelAgent.Builder#scheduler} or {@code
-     * LlmAgent.Builder#executor} takes precedence. {@code null} (the default) selects {@code
-     * Schedulers.io()}.
+     * that starts the live send loop, the hop that starts a run queued behind another run of the
+     * same session, and the work that resumes after a wait for this runner to save events. A
+     * workflow {@code FunctionNode} decodes its input and runs its confirmation predicate and body
+     * on it, unless {@code FunctionNode.Builder#scheduler} sets another; then only the hand-back
+     * after them runs on it. The runs that an {@code AgentTool} nests inherit it. An agent-level
+     * {@code ParallelAgent.Builder#scheduler} or {@code LlmAgent.Builder#executor} takes
+     * precedence. {@code null} (the default) selects {@code Schedulers.io()}.
      *
      * <p>Only these hand-offs are affected; work that completes asynchronously elsewhere (model
      * clients, session services, MCP, plugins) stays on its own threads. {@code
@@ -222,7 +226,11 @@ public class Runner {
      * are subscribed sequentially, though anything they start asynchronously can still overlap;
      * similarly, a bounded scheduler limits how many thread-blocking graph nodes run at once, and
      * deadlocks once every thread holds a node blocked on {@code runNode(...).blockingGet()} for a
-     * child, such as a nested workflow or a {@code FunctionNode}, that also needs a thread.
+     * child, such as a nested workflow or a {@code FunctionNode}, that also needs a thread. With
+     * {@code Schedulers.trampoline()}, a queued run starts on the thread that finished the run
+     * before it, so cancelling it while one of its event callbacks blocks does not start the runs
+     * of that session waiting behind it until the callback returns; a callback that waits for one
+     * of those runs deadlocks.
      *
      * <p>When a workflow node's attempt has to wait for work it started, such as a child its body
      * left running or a body that ignores its interrupt, the rest of the attempt, including its
@@ -890,27 +898,92 @@ public class Runner {
         return result;
       }
 
-      CompletableSubject requestCompletion = CompletableSubject.create();
-
-      Completable[] previousHolder = new Completable[1];
-
-      activeSessionCompletables.compute(
-          sessionId,
-          (key, current) -> {
-            previousHolder[0] = current;
-            return requestCompletion;
+      SessionRun request =
+          activeSessionRuns.compute(sessionId, (key, previous) -> new SessionRun(previous));
+      Completable ready = request.predecessor;
+      if (request.queued) {
+        Context callerContext = Context.current();
+        Scheduler hop = scheduler != null ? scheduler : Schedulers.io();
+        ready =
+            ready.andThen(
+                Completable.create(emitter -> {
+                  // The task owns its worker until callbacks return, even if the run is cancelled.
+                  Disposable unused = hop.scheduleDirect(callerContext.wrap(emitter::onComplete));
+                }));
+      }
+      return ready
+          .andThen(result)
+          .doFinally(() -> {
+            // A cancelled run waits for its predecessor; the release queue keeps long queues off
+            // the stack.
+            Disposable unused =
+                request.predecessor.subscribe(() -> {
+                  if (activeSessionRuns.remove(sessionId, request)) {
+                    request.completed.onComplete();
+                  } else {
+                    request.releases.run(request.completed::onComplete);
+                  }
+                });
           });
-
-      Completable previous = previousHolder[0];
-
-      Flowable<Event> sequenced =
-          (previous == null) ? result : previous.onErrorComplete().andThen(result);
-
-      return sequenced.doFinally(() -> {
-        requestCompletion.onComplete();
-        activeSessionCompletables.remove(sessionId, requestCompletion);
-      });
     });
+  }
+
+  private static final class SessionRun {
+    final CompletableSubject completed = CompletableSubject.create();
+    final Completable predecessor;
+    final ReleaseQueue releases;
+    final boolean queued;
+
+    SessionRun(@Nullable SessionRun previous) {
+      queued = previous != null;
+      predecessor = previous == null ? Completable.complete() : previous.completed;
+      releases = previous == null ? new ReleaseQueue() : previous.releases;
+    }
+  }
+
+  /**
+   * Runs a session's releases one at a time, on the calling thread when none is running. A release
+   * submitted while another runs, including one that release triggers, waits in the queue rather
+   * than nesting on the stack. Uses no threads or executors, so it is safe in servers that ban
+   * them.
+   */
+  private static final class ReleaseQueue {
+    private final Queue<Runnable> pending = new ArrayDeque<>();
+    private boolean draining;
+
+    void run(Runnable release) {
+      synchronized (pending) {
+        pending.add(release);
+        if (draining) {
+          return;
+        }
+        draining = true;
+      }
+      try {
+        while (true) {
+          Runnable next;
+          synchronized (pending) {
+            next = pending.poll();
+            if (next == null) {
+              draining = false;
+              return;
+            }
+          }
+          try {
+            next.run();
+          } catch (RuntimeException e) {
+            // As in Guava's SequentialExecutor: a failed release must not strand the ones after it.
+            logger.error("A session release failed.", e);
+          }
+        }
+      } catch (Throwable t) {
+        // After an Error the next submission drains again, as SequentialExecutor does.
+        synchronized (pending) {
+          draining = false;
+        }
+        throw t;
+      }
+    }
   }
 
   /**
