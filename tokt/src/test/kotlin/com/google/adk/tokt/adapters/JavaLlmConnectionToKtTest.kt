@@ -18,6 +18,7 @@ package com.google.adk.tokt.adapters
 
 import com.google.adk.kt.agents.LiveRequestQueue as KtLiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent as KtLlmAgent
+import com.google.adk.kt.models.ContentInput as KtContentInput
 import com.google.adk.kt.models.LlmRequest as KtLlmRequest
 import com.google.adk.kt.models.LlmResponse as KtLlmResponse
 import com.google.adk.kt.models.RealtimeInput as KtRealtimeInput
@@ -98,6 +99,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assume.assumeTrue
 
 /** Tests [JavaLlmConnectionToKt], the live connection [JavaAdkToKt.asKtModel] opens. */
 private val testContext = ThreadLocal<String?>()
@@ -272,6 +274,69 @@ class JavaLlmConnectionToKtTest {
   }
 
   @Test
+  fun javaLiveConnection_answersBesideOtherParts_sendsTheAnswersFirstThenOneTurn(): Unit =
+    runBlocking {
+      fun answer(name: String) =
+        KtPart(functionResponse = KtFunctionResponse(name = name, id = name))
+      val parts =
+        listOf(KtPart(text = "first"), answer("f1"), KtPart(text = "second"), answer("f2"))
+      assumeMixedContentAllowed(parts)
+      // A turn without a role is the user's; any other role is kept.
+      for ((role, sentRole) in listOf(null to "user", "system" to "system")) {
+        val javaLlm = FakeJavaLiveLlm()
+        val connection = JavaAdkToKt.asKtModel(javaLlm).connect(KtLlmRequest())
+        try {
+          connection.sendContent(KtContent(role = role, parts = parts), partial = false)
+
+          val (answers, turn) = javaLlm.connections.single().contents
+          assertEquals(
+            listOf("f1", "f2"),
+            answers.parts().get().map { it.functionResponse().get().name().get() },
+          )
+          assertEquals(sentRole, turn.role().getOrNull())
+          assertEquals(listOf("first", "second"), turn.parts().get().map { it.text().get() })
+          assertEquals(listOf(false, false), javaLlm.connections.single().partials)
+        } finally {
+          withContext(NonCancellable) { connection.closeSession() }
+        }
+      }
+    }
+
+  @Test
+  fun javaGeminiLiveConnection_answerBesideText_sendsAToolResponseThenClientContent(): Unit =
+    runBlocking {
+      // The real ADK Java Gemini sends mixed content as client content, where answers are ignored.
+      val parts =
+        listOf(
+          KtPart(functionResponse = KtFunctionResponse(name = "f", id = "1")),
+          KtPart(text = "note"),
+        )
+      assumeMixedContentAllowed(parts)
+      val transport = ScriptedLiveTransport()
+      val connection = JavaAdkToKt.asKtModel(scriptedGemini(transport)).connect(KtLlmRequest())
+      try {
+        connection.sendContent(KtContent(parts = parts), partial = false)
+
+        val (answers, turnSend) = transport.sends
+        assertEquals(
+          listOf("f"),
+          (answers as GenaiLiveSendToolResponseParameters).functionResponses().get().map {
+            it.name().get()
+          },
+        )
+        assertEquals(
+          Optional.of(true),
+          (turnSend as GenaiLiveSendClientContentParameters).turnComplete(),
+        )
+        val turn = turnSend.turns().get().single()
+        assertEquals(Optional.of("user"), turn.role())
+        assertEquals(listOf("note"), turn.parts().get().map { it.text().get() })
+      } finally {
+        withContext(NonCancellable) { connection.closeSession() }
+      }
+    }
+
+  @Test
   fun asKtModelConnect_explicitVadSignal_failsBeforeConnecting(): Unit = runBlocking {
     // ADK Java's live connection turns the voice-activity messages this asks for into errors.
     val javaLlm = FakeJavaLiveLlm()
@@ -389,16 +454,9 @@ class JavaLlmConnectionToKtTest {
   fun ktRunnerRunLive_javaGeminiStreamedText_isStoredOnce(): Unit = runBlocking {
     // The real ADK Java Gemini and its live connection, over a scripted in-process transport.
     val transport = ScriptedLiveTransport()
-    val gemini =
-      object : JavaGemini("gemini-live-test", GenaiClient.builder().apiKey("unused").build()) {
-        override fun connectLiveTransport(
-          modelName: String,
-          config: GenaiLiveConnectConfig,
-        ): CompletableFuture<JavaGeminiLiveTransport> = CompletableFuture.completedFuture(transport)
-      }
     val runner =
       KtInMemoryRunner(
-        agent = KtLlmAgent(name = "a", model = JavaAdkToKt.asKtModel(gemini)),
+        agent = KtLlmAgent(name = "a", model = JavaAdkToKt.asKtModel(scriptedGemini(transport))),
         appName = "app",
       )
     val queue = KtLiveRequestQueue()
@@ -901,6 +959,9 @@ class JavaLlmConnectionToKtTest {
   /** A [JavaGeminiLiveTransport] whose server messages the test sends with [serve]. */
   private class ScriptedLiveTransport : JavaGeminiLiveTransport {
     val clientContents = CopyOnWriteArrayList<GenaiLiveSendClientContentParameters>()
+
+    /** Every client-content and tool-response send, in the order they arrived. */
+    val sends = CopyOnWriteArrayList<Any>()
     @Volatile private var onMessage: Consumer<GenaiLiveServerMessage>? = null
 
     fun serve(content: GenaiContent?, turnComplete: Boolean) {
@@ -914,6 +975,7 @@ class JavaLlmConnectionToKtTest {
       params: GenaiLiveSendClientContentParameters
     ): CompletableFuture<Void> {
       clientContents += params
+      sends += params
       return CompletableFuture.completedFuture(null)
     }
 
@@ -923,7 +985,10 @@ class JavaLlmConnectionToKtTest {
 
     override fun sendToolResponse(
       params: GenaiLiveSendToolResponseParameters
-    ): CompletableFuture<Void> = CompletableFuture.completedFuture(null)
+    ): CompletableFuture<Void> {
+      sends += params
+      return CompletableFuture.completedFuture(null)
+    }
 
     override fun receive(
       onMessage: Consumer<GenaiLiveServerMessage>,
@@ -963,6 +1028,30 @@ class JavaLlmConnectionToKtTest {
       GenaiContent.builder().role("model").parts(GenaiPart.builder().text(text).build()).build()
 
     fun blobKt(mimeType: String) = KtBlob(mimeType = mimeType)
+
+    /** The real ADK Java Gemini, connected live over [transport]. */
+    fun scriptedGemini(transport: ScriptedLiveTransport): JavaGemini =
+      object : JavaGemini("gemini-live-test", GenaiClient.builder().apiKey("unused").build()) {
+        override fun connectLiveTransport(
+          modelName: String,
+          config: GenaiLiveConnectConfig,
+        ): CompletableFuture<JavaGeminiLiveTransport> = CompletableFuture.completedFuture(transport)
+      }
+
+    /**
+     * Skips the test under an ADK Kotlin that still rejects function responses beside other parts,
+     * as the released one Maven builds against may.
+     */
+    fun assumeMixedContentAllowed(parts: List<KtPart>) {
+      val allowed =
+        try {
+          val unused = KtContentInput(KtContent(parts = parts))
+          true
+        } catch (e: IllegalArgumentException) {
+          false
+        }
+      assumeTrue("This ADK Kotlin rejects function responses beside other parts.", allowed)
+    }
 
     /** A model-text live response in the shape `GeminiLlmConnection` builds: not partial. */
     fun javaLiveResponse(text: String, turnComplete: Boolean): JavaLlmResponse =

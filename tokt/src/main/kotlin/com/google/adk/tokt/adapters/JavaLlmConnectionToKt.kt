@@ -22,6 +22,7 @@ import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.Role
 import com.google.adk.models.BaseLlmConnection as JavaBaseLlmConnection
 import com.google.adk.tokt.codecs.ContentCodec
 import com.google.adk.tokt.codecs.LlmResponseCodec
@@ -79,7 +80,16 @@ internal class JavaLlmConnectionToKt(
   override suspend fun sendContent(content: Content, partial: Boolean) {
     // Enforces the LiveConnection contract: invalid content throws before anything is sent.
     val input = ContentInput(content, partial)
-    send { javaConnection.sendContent(ContentCodec.toJava(input.content), input.partial) }
+    val (answers, rest) = input.content.parts.partition { it.functionResponse != null }
+    if (answers.isEmpty() || rest.isEmpty()) {
+      send { javaConnection.sendContent(ContentCodec.toJava(input.content), input.partial) }
+      return
+    }
+    // Java sends answers mixed with other parts as client content, where Gemini Live ignores them.
+    val answerContent = input.content.copy(parts = answers)
+    send { javaConnection.sendContent(ContentCodec.toJava(answerContent), input.partial) }
+    val turn = input.content.copy(role = input.content.role ?: Role.USER, parts = rest)
+    send { javaConnection.sendContent(ContentCodec.toJava(turn), input.partial) }
   }
 
   override suspend fun sendRealtime(input: RealtimeInput) {
