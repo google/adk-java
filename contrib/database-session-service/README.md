@@ -16,12 +16,12 @@ Keep this module and ADK core on the same version. Java 17 or later.
 <dependency>
   <groupId>com.google.adk</groupId>
   <artifactId>google-adk-database-session-service</artifactId>
-  <version>2.0.0</version>
+  <version>2.0.1</version>
 </dependency>
 ```
 
 ```gradle
-implementation 'com.google.adk:google-adk-database-session-service:2.0.0'
+implementation 'com.google.adk:google-adk-database-session-service:2.0.1'
 ```
 
 <!-- x-release-please-released-end -->
