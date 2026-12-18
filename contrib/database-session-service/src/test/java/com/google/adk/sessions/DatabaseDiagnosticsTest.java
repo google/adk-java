@@ -19,6 +19,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.adk.sessions.DatabaseDiagnostics.Phase;
@@ -28,6 +29,7 @@ import java.sql.SQLException;
 import java.util.Optional;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.slf4j.Logger;
 
 final class DatabaseDiagnosticsTest {
   @Test
@@ -138,6 +140,94 @@ final class DatabaseDiagnosticsTest {
             () -> service(source).createSession("app", "user").blockingGet());
     assertThat(failure).hasMessageThat().contains("writable");
     verify(connection).close();
+  }
+
+  @Test
+  void causeChainLogsOnlyClassNamesAndSqlCodesWithoutMessages() {
+    SQLException sql =
+        new SQLException(
+            "jdbc:postgresql://admin:s3cr3t@db/adk ERROR: (user_prompt='hello')", "23505", 1062);
+    RuntimeException wrapper = new RuntimeException("outer-secret", sql);
+    String chain = DatabaseDiagnostics.causeChain(wrapper);
+    assertThat(chain)
+        .isEqualTo(
+            "java.lang.RuntimeException -> java.sql.SQLException[sqlState=23505,vendorCode=1062]");
+    assertThat(chain).doesNotContain("s3cr3t");
+    assertThat(chain).doesNotContain("user_prompt");
+    assertThat(chain).doesNotContain("outer-secret");
+  }
+
+  @Test
+  void causeChainStopsAtCycles() {
+    RuntimeException first = new RuntimeException("a");
+    RuntimeException second = new RuntimeException("b", first);
+    first.initCause(second);
+    assertThat(DatabaseDiagnostics.causeChain(first))
+        .isEqualTo("java.lang.RuntimeException -> java.lang.RuntimeException");
+  }
+
+  @Test
+  void causeChainCapsDepthAndRedactsMalformedSqlState() {
+    Throwable current = new SQLException("secret", "bad-token", 7);
+    assertThat(DatabaseDiagnostics.causeChain(current))
+        .isEqualTo("java.sql.SQLException[sqlState=unavailable,vendorCode=7]");
+    for (int i = 0; i < 12; i++) {
+      current = new RuntimeException("layer-" + i, current);
+    }
+    String chain = DatabaseDiagnostics.causeChain(current);
+    assertThat(chain).endsWith(" -> ...");
+    assertThat(chain.split(" -> ")).hasLength(9);
+  }
+
+  @Test
+  void reportAtDebugLogsCauseChainWithoutMessageOrThrowable() {
+    Logger log = mock(Logger.class);
+    when(log.isDebugEnabled()).thenReturn(true);
+    SQLException failure = new SQLException("jdbc:postgresql://user:p4ss@host/db", "23505", 1);
+
+    DatabaseDiagnostics.report(log, "append", Phase.STATEMENT, Dialect.POSTGRESQL, failure);
+
+    verify(log)
+        .warn(
+            "ADK JDBC failure: operation={} phase={} dialect={} exceptionType={} sqlState={}"
+                + " vendorCode={}",
+            "append",
+            Phase.STATEMENT,
+            Dialect.POSTGRESQL,
+            "java.sql.SQLException",
+            "23505",
+            1);
+    verify(log).isDebugEnabled();
+    verify(log)
+        .debug(
+            "ADK JDBC failure detail: operation={} phase={} dialect={} causes={}",
+            "append",
+            Phase.STATEMENT,
+            Dialect.POSTGRESQL,
+            "java.sql.SQLException[sqlState=23505,vendorCode=1]");
+    verifyNoMoreInteractions(log);
+  }
+
+  @Test
+  void reportSkipsDebugWhenDebugDisabled() {
+    Logger log = mock(Logger.class);
+    when(log.isDebugEnabled()).thenReturn(false);
+    SQLException failure = new SQLException("jdbc:postgresql://user:p4ss@host/db", "23505", 1);
+
+    DatabaseDiagnostics.report(log, "append", Phase.STATEMENT, Dialect.POSTGRESQL, failure);
+
+    verify(log)
+        .warn(
+            "ADK JDBC failure: operation={} phase={} dialect={} exceptionType={} sqlState={}"
+                + " vendorCode={}",
+            "append",
+            Phase.STATEMENT,
+            Dialect.POSTGRESQL,
+            "java.sql.SQLException",
+            "23505",
+            1);
+    verify(log).isDebugEnabled();
+    verifyNoMoreInteractions(log);
   }
 
   private static DatabaseSessionService service(DataSource source) {

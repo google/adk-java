@@ -244,12 +244,12 @@ reload before retrying. Errors distinguish these outcomes without exposing raw
 driver messages, credentials, or payloads.
 
 When the database itself gives up on a transaction because of a concurrent one
-(a deadlock victim, a serialization failure, or a lock wait that timed out),
-the error says that nothing was written and the same call can simply be
-repeated. Every failure is logged at WARN with its operation, phase, SQLSTATE
-and vendor code. The driver's own exception, whose message may quote SQL or
-data, is logged only at DEBUG for
-`com.google.adk.sessions.DatabaseDiagnostics`.
+(a deadlock victim, a serialization failure, or a lock wait that timed out), the
+error says that nothing was written and the same call can simply be repeated.
+Every failure is logged at WARN with its operation, phase, SQLSTATE and vendor
+code. At DEBUG for `com.google.adk.sessions.DatabaseDiagnostics`, the service
+adds the bounded cause chain's class names, SQLSTATEs, and vendor codes without
+logging exception messages, SQL, payloads, or credentials.
 
 ## Storage
 

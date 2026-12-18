@@ -26,17 +26,22 @@ import static org.mockito.Mockito.when;
 
 import com.google.adk.platform.UuidProvider;
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.InstantSource;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.sqlite.SQLiteDataSource;
 
 /** Verifies configuration and borrowed-connection ownership before persistence is wired in. */
 final class DatabaseSessionServiceConfigurationTest {
@@ -254,5 +259,102 @@ final class DatabaseSessionServiceConfigurationTest {
       workers.shutdownNow();
       assertThat(workers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
     }
+  }
+
+  @Test
+  void steadyStateOperationsDoNotBlockOnServiceMonitor(@TempDir Path directory) throws Exception {
+    SQLiteDataSource source = DatabaseSchemaMigratorTest.source(directory.resolve("monitor.db"));
+    DatabaseSessionService service =
+        DatabaseSessionService.builder(source).dialect(Dialect.SQLITE).autoMigrate(true).build();
+    assertThat(service.listSessions("app", "user").blockingGet().sessionIds()).isEmpty();
+
+    CountDownLatch holding = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    ExecutorService workers = Executors.newSingleThreadExecutor();
+    try {
+      Future<Boolean> holder =
+          workers.submit(() -> {
+            synchronized (service) {
+              holding.countDown();
+              return release.await(10, TimeUnit.SECONDS);
+            }
+          });
+      assertThat(holding.await(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(service.listSessions("app", "user").blockingGet().sessionIds()).isEmpty();
+      assertThat(holder.isDone()).isFalse();
+      release.countDown();
+      assertThat(holder.get(10, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      release.countDown();
+      workers.shutdownNow();
+      assertThat(workers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  void steadyStateOperationsDoNotBlockOnConcurrentMigrate(@TempDir Path directory)
+      throws Exception {
+    SQLiteDataSource source = DatabaseSchemaMigratorTest.source(directory.resolve("migrate.db"));
+    JdbcProbe probe = new JdbcProbe(source, Dialect.SQLITE);
+    DatabaseSessionService service =
+        DatabaseSessionService.builder(probe).dialect(Dialect.SQLITE).autoMigrate(true).build();
+    assertThat(service.listSessions("app", "user").blockingGet().sessionIds()).isEmpty();
+
+    CountDownLatch inMigrate = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicBoolean paused = new AtomicBoolean();
+    AtomicBoolean released = new AtomicBoolean();
+    probe.hook =
+        (sql, after) -> {
+          if (!after && sql.contains("sqlite_master") && paused.compareAndSet(false, true)) {
+            inMigrate.countDown();
+            released.set(release.await(10, TimeUnit.SECONDS));
+          }
+        };
+    ExecutorService workers = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> migrating = workers.submit(() -> service.migrate().blockingAwait());
+      assertThat(inMigrate.await(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(service.listSessions("app", "user").blockingGet().sessionIds()).isEmpty();
+      assertThat(migrating.isDone()).isFalse();
+      release.countDown();
+      migrating.get(10, TimeUnit.SECONDS);
+      assertThat(released.get()).isTrue();
+    } finally {
+      release.countDown();
+      workers.shutdownNow();
+      assertThat(workers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  void concurrentFirstUseAutoMigratesOnce(@TempDir Path directory) throws Exception {
+    SQLiteDataSource baseline = DatabaseSchemaMigratorTest.source(directory.resolve("baseline.db"));
+    JdbcProbe baselineProbe = new JdbcProbe(baseline, Dialect.SQLITE);
+    DatabaseSessionService.builder(baselineProbe)
+        .dialect(Dialect.SQLITE)
+        .autoMigrate(true)
+        .build()
+        .listSessions("app", "user")
+        .blockingGet();
+    long singleMigrateProbes =
+        baselineProbe.sql.stream().filter(s -> s.contains("sqlite_master")).count();
+    assertThat(singleMigrateProbes).isGreaterThan(0L);
+
+    SQLiteDataSource source = DatabaseSchemaMigratorTest.source(directory.resolve("init.db"));
+    JdbcProbe probe = new JdbcProbe(source, Dialect.SQLITE);
+    DatabaseSessionService service =
+        DatabaseSessionService.builder(probe).dialect(Dialect.SQLITE).autoMigrate(true).build();
+
+    DatabaseSessionContract.together(
+        () -> service.listSessions("app", "user").blockingGet(),
+        () -> service.listSessions("app", "user").blockingGet());
+
+    assertThat(probe.sql.stream().filter(s -> s.contains("sqlite_master")).count())
+        .isEqualTo(singleMigrateProbes);
+    assertThat(
+            DatabaseSchemaMigratorTest.scalar(
+                source, "SELECT COUNT(*) FROM adk_schema_history WHERE version='1'"))
+        .isEqualTo("1");
   }
 }

@@ -764,7 +764,7 @@ final class DatabaseSchemaMigratorTest {
     return names;
   }
 
-  private static String scalar(SQLiteDataSource source, String query) throws Exception {
+  static String scalar(SQLiteDataSource source, String query) throws Exception {
     try (Connection connection = source.getConnection();
         Statement statement = connection.createStatement();
         ResultSet result = statement.executeQuery(query)) {

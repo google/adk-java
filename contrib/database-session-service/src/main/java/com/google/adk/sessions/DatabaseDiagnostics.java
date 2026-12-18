@@ -16,23 +16,26 @@
 package com.google.adk.sessions;
 
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Sets;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Set;
+import java.util.StringJoiner;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Reports stable diagnostic fields without passing a driver exception to a caller. The driver's own
- * exception, whose message can quote SQL or data, is logged only at DEBUG, which an operator turns
- * on deliberately.
+ * Reports stable diagnostic fields without passing a driver exception to a caller or logging driver
+ * messages, SQL, payloads, or credentials at any level.
  *
- * <p>A database failure therefore reaches two audiences in two forms. The caller gets a {@link
- * SessionException} with a message from this module and no cause. The operator gets one WARN line
- * with the operation, the phase it failed in, the dialect, the exception's class, its SQLSTATE and
- * its vendor code, which is what is needed to look the failure up.
+ * <p>Callers get a {@link SessionException} with a fixed message and no cause. Operators get a WARN
+ * line with the operation, phase, dialect, exception class, SQLSTATE, and vendor code, plus the
+ * bounded cause-chain summary (class names and SQL codes only) at DEBUG.
  */
 final class DatabaseDiagnostics {
+  private static final int MAX_CAUSE_DEPTH = 8;
   private static final Logger logger = LoggerFactory.getLogger(DatabaseDiagnostics.class);
 
   private DatabaseDiagnostics() {}
@@ -89,14 +92,19 @@ final class DatabaseDiagnostics {
   }
 
   /**
-   * Logs a failure: its coded fields at WARN, and the exception itself with its stack trace at
-   * DEBUG.
+   * Logs coded fields at WARN and the bounded cause-chain structure (without messages) at DEBUG.
    *
    * @param dialect {@code null} while the dialect is still being detected
    */
   static void report(String operation, Phase phase, @Nullable Dialect dialect, Throwable failure) {
+    report(logger, operation, phase, dialect, failure);
+  }
+
+  @VisibleForTesting
+  static void report(
+      Logger log, String operation, Phase phase, @Nullable Dialect dialect, Throwable failure) {
     SqlDiagnostic code = sqlDiagnostic(failure);
-    logger.warn(
+    log.warn(
         "ADK JDBC failure: operation={} phase={} dialect={} exceptionType={} sqlState={}"
             + " vendorCode={}",
         operation,
@@ -105,9 +113,46 @@ final class DatabaseDiagnostics {
         failure.getClass().getName(),
         code.state(),
         code.vendorCode());
-    if (logger.isDebugEnabled()) {
-      logger.debug("ADK JDBC failure detail: operation={} phase={}", operation, phase, failure);
+    if (log.isDebugEnabled()) {
+      log.debug(
+          "ADK JDBC failure detail: operation={} phase={} dialect={} causes={}",
+          operation,
+          phase,
+          dialect,
+          causeChain(failure));
     }
+  }
+
+  /**
+   * Formats up to {@link #MAX_CAUSE_DEPTH} causes as class names and SQL codes, never reading
+   * exception messages or stack traces. Appends {@code ...} if deeper causes remain.
+   */
+  @VisibleForTesting
+  static String causeChain(Throwable failure) {
+    StringJoiner joiner = new StringJoiner(" -> ");
+    Set<Throwable> seen = Sets.newIdentityHashSet();
+    Throwable cause = failure;
+    int depth = 0;
+    for (; cause != null && depth < MAX_CAUSE_DEPTH && seen.add(cause); depth++) {
+      String name = cause.getClass().getName();
+      if (cause instanceof SQLException sql) {
+        String state = sql.getSQLState();
+        joiner.add(
+            name
+                + "[sqlState="
+                + (isSqlState(state) ? state : "unavailable")
+                + ",vendorCode="
+                + sql.getErrorCode()
+                + "]");
+      } else {
+        joiner.add(name);
+      }
+      cause = cause.getCause();
+    }
+    if (cause != null && depth == MAX_CAUSE_DEPTH && seen.add(cause)) {
+      joiner.add("...");
+    }
+    return joiner.toString();
   }
 
   /**
@@ -158,7 +203,9 @@ final class DatabaseDiagnostics {
   private static @Nullable SQLException sqlException(Throwable failure) {
     // Flyway may wrap the SQLException. Bound traversal and never read exception messages.
     Throwable cause = failure;
-    for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.getCause()) {
+    for (int depth = 0;
+        cause != null && depth < MAX_CAUSE_DEPTH;
+        depth++, cause = cause.getCause()) {
       if (cause instanceof SQLException sql) {
         return sql;
       }

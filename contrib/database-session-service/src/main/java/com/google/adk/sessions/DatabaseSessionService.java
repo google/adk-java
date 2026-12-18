@@ -19,6 +19,7 @@ import com.google.adk.events.Event;
 import com.google.adk.platform.UuidProvider;
 import com.google.common.collect.MapMaker;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
@@ -60,8 +61,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p><b>Errors.</b> Operations fail only with {@link SessionException} or {@link
  * SessionNotFoundException}. Their messages are written by this module: they never quote a driver
- * message, an identifier, or a payload, and they carry no cause. What the driver reported is in the
- * log.
+ * message, an identifier, or a payload, and they carry no cause. Only coded diagnostics (exception
+ * class names, SQLSTATE, and vendor code) are logged.
  *
  * <p>Instances are safe to share between threads. One instance per data source is enough.
  */
@@ -93,11 +94,16 @@ public final class DatabaseSessionService implements BaseSessionService {
   private final boolean autoMigrate;
   private final int statementTimeoutSeconds;
 
-  // The three fields below are resolved on first use, not at construction, and are guarded by
-  // this instance's monitor.
+  // Resolved on first use, not at construction; store is read lock-free via volatile.
+  private final Object initLock = new Object();
+
+  @GuardedBy("initLock")
   private @Nullable Dialect resolvedDialect;
+
+  @GuardedBy("initLock")
   private boolean initialized;
-  private @Nullable DatabaseSessionStore store;
+
+  private volatile @Nullable DatabaseSessionStore store;
 
   /**
    * Configures a service with migrations disabled and lazy JDBC metadata dialect detection.
@@ -148,41 +154,43 @@ public final class DatabaseSessionService implements BaseSessionService {
   }
 
   /** Runs the migration now and remembers that this instance needs no automatic one. */
-  private synchronized void migrateNow() {
-    try {
-      DatabaseSchemaMigrator.migrate(dataSource, resolveDialect());
-    } catch (LinkageError missingMigrationLibrary) {
-      // The migrator is the only class of this module that touches Flyway, so an application
-      // that provisions the schema itself gets this far only if it calls migrate() after all.
-      throw new SessionException(
-          "Unable to load the database migration library; verify the consumer dependencies.");
-    }
-    initialized = true;
-  }
-
-  /**
-   * Runs the opted-in migration before the first database operation of this instance. A failed
-   * attempt is not remembered, so the next operation tries again.
-   */
-  private synchronized void initialize() {
-    if (!initialized) {
-      if (autoMigrate) {
-        migrateNow();
+  private void migrateNow() {
+    synchronized (initLock) {
+      try {
+        DatabaseSchemaMigrator.migrate(dataSource, resolveDialect());
+      } catch (LinkageError missingMigrationLibrary) {
+        // The migrator is the only class of this module that touches Flyway, so an application
+        // that provisions the schema itself gets this far only if it calls migrate() after all.
+        throw new SessionException(
+            "Unable to load the database migration library; verify the consumer dependencies.");
       }
       initialized = true;
     }
   }
 
   /**
-   * Returns the store, creating it on first use. This is where a lazily detected dialect costs its
-   * one borrowed connection.
+   * Returns the store, creating it on first use. Runs opted-in migration once before publishing the
+   * store; failed attempts are not cached.
    */
-  private synchronized DatabaseSessionStore store() {
-    initialize();
-    if (store == null) {
-      store = new DatabaseSessionStore(dataSource, resolveDialect(), statementTimeoutSeconds);
+  private DatabaseSessionStore store() {
+    DatabaseSessionStore current = store;
+    if (current != null) {
+      return current;
     }
-    return store;
+    synchronized (initLock) {
+      current = store;
+      if (current == null) {
+        if (!initialized) {
+          if (autoMigrate) {
+            migrateNow();
+          }
+          initialized = true;
+        }
+        current = new DatabaseSessionStore(dataSource, resolveDialect(), statementTimeoutSeconds);
+        store = current;
+      }
+      return current;
+    }
   }
 
   /**
@@ -672,11 +680,13 @@ public final class DatabaseSessionService implements BaseSessionService {
   }
 
   /** Resolves once per instance. A failed attempt is not cached, allowing a later retry. */
-  synchronized Dialect resolveDialect() {
-    if (resolvedDialect == null) {
-      resolvedDialect = DatabaseDialect.detect(dataSource);
+  Dialect resolveDialect() {
+    synchronized (initLock) {
+      if (resolvedDialect == null) {
+        resolvedDialect = DatabaseDialect.detect(dataSource);
+      }
+      return resolvedDialect;
     }
-    return resolvedDialect;
   }
 
   /** Rejects a missing setting with the one exception type this service uses. */
