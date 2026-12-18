@@ -24,7 +24,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.introspect.AnnotatedMember;
 import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
-import com.fasterxml.jackson.databind.node.NullNode;
 import com.google.adk.JsonBaseModel;
 import com.google.common.base.Strings;
 import com.google.genai.types.FunctionDeclaration;
@@ -307,18 +306,19 @@ public final class FunctionCallingUtils {
       JsonNode node;
       try {
         node = objectMapper.valueToTree(constant);
-      } catch (IllegalArgumentException e) {
-        node = NullNode.getInstance();
+      } catch (Exception e) {
+        // A custom serializer can fail before writing a candidate.
+        node = null;
       }
       // Prefer the text Jackson writes, then the constant name, then toString(). A written
       // number, such as an enum index, is only used when none of those read back.
       List<String> candidates = new ArrayList<>();
-      if (node.isTextual()) {
+      if (node != null && node.isTextual()) {
         candidates.add(node.textValue());
       }
       candidates.add(((Enum<?>) constant).name());
       candidates.add(constant.toString());
-      if (node.isValueNode() && !node.isNull() && !node.isTextual()) {
+      if (node != null && node.isValueNode() && !node.isNull() && !node.isTextual()) {
         candidates.add(node.asText());
       }
       Optional<String> accepted =
@@ -340,7 +340,8 @@ public final class FunctionCallingUtils {
     }
     try {
       return objectMapper.convertValue(value, enumClass) == constant;
-    } catch (IllegalArgumentException e) {
+    } catch (Exception e) {
+      // Custom deserializers need not use Jackson's exception types to reject a candidate.
       return false;
     }
   }
