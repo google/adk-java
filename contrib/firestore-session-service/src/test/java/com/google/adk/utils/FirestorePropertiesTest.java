@@ -17,14 +17,18 @@
 package com.google.adk.utils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -96,7 +100,7 @@ public class FirestorePropertiesTest {
   void shouldLoadDefaultPropertiesWhenEnvIsNotSet() {
     FirestoreProperties props = FirestoreProperties.getInstance();
 
-    assertEquals("default-adk-session", props.getFirebaseRootCollectionName());
+    assertEquals("default-adk-session", props.getFirestoreRootCollectionName());
     assertEquals("default_value", props.getProperty("another.default.property"));
     assertEquals("common_default", props.getProperty("common.property"));
     assertNull(props.getProperty("non.existent.property"));
@@ -112,7 +116,7 @@ public class FirestorePropertiesTest {
     setEnv(ENV_VAR_NAME, "");
     FirestoreProperties props = FirestoreProperties.getInstance();
 
-    assertEquals("default-adk-session", props.getFirebaseRootCollectionName());
+    assertEquals("default-adk-session", props.getFirestoreRootCollectionName());
     assertEquals("default_value", props.getProperty("another.default.property"));
   }
 
@@ -126,7 +130,7 @@ public class FirestorePropertiesTest {
     setEnv(ENV_VAR_NAME, "dev");
     FirestoreProperties props = FirestoreProperties.getInstance();
 
-    assertEquals("dev-adk-session-override", props.getFirebaseRootCollectionName());
+    assertEquals("dev-adk-session-override", props.getFirestoreRootCollectionName());
     assertEquals("dev_value", props.getProperty("dev.specific.property"));
     assertEquals("common_dev", props.getProperty("common.property")); // Check overridden property
     // In JUnit 5, the message is the second argument.
@@ -147,7 +151,7 @@ public class FirestorePropertiesTest {
     setEnv(ENV_VAR_NAME, "nonexistent");
     FirestoreProperties props = FirestoreProperties.getInstance();
 
-    assertEquals("default-adk-session", props.getFirebaseRootCollectionName());
+    assertEquals("default-adk-session", props.getFirestoreRootCollectionName());
     assertEquals("default_value", props.getProperty("another.default.property"));
   }
 
@@ -159,12 +163,12 @@ public class FirestorePropertiesTest {
   @Test
   void shouldReturnHardcodedDefaultIfPropertyFileHasNoEntry() throws Exception {
     // This test requires 'src/test/resources/adk-firestore-empty.properties'
-    // which contains some properties but NOT 'firebase.root.collection.name'
+    // which contains some properties but NOT 'firestore.root.collection.name'
     setEnv(ENV_VAR_NAME, "empty");
     FirestoreProperties props = FirestoreProperties.getInstance();
 
     // Should fall back to the hardcoded default value
-    assertEquals("adk-session", props.getFirebaseRootCollectionName());
+    assertEquals("adk-session", props.getFirestoreRootCollectionName());
     // Verify that it did load the correct file
     assertEquals("other_value", props.getProperty("other.key"));
   }
@@ -172,6 +176,9 @@ public class FirestorePropertiesTest {
   @Test
   void getInstanceShouldReturnAnInstance() {
     assertNotNull(FirestoreProperties.getInstance());
+    assertEquals(
+        FirestoreProperties.getInstance().getFirestoreRootCollectionName(),
+        FirestoreProperties.getInstance().getFirebaseRootCollectionName());
   }
 
   /**
@@ -196,5 +203,42 @@ public class FirestorePropertiesTest {
                 "could", "should"));
 
     assertEquals(expectedStopWords, props.getStopWords());
+  }
+
+  /** Tests that a blank (whitespace-only) env var is treated the same as unset. */
+  @Test
+  void shouldLoadDefaultPropertiesWhenEnvIsBlankWhitespace() throws Exception {
+    setEnv(ENV_VAR_NAME, "   ");
+    FirestoreProperties props = FirestoreProperties.getInstance();
+
+    assertEquals("default-adk-session", props.getFirestoreRootCollectionName());
+  }
+
+  /** Tests that a blank firestore.root.collection.name falls back to the hardcoded default. */
+  @Test
+  void getFirestoreRootCollectionName_whenPropertyIsBlank_fallsBackToDefault() throws Exception {
+    FirestoreProperties props = FirestoreProperties.getInstance();
+    Field propsField = FirestoreProperties.class.getDeclaredField("properties");
+    propsField.setAccessible(true);
+    Properties internalProps = (Properties) propsField.get(props);
+    internalProps.setProperty("firestore.root.collection.name", "   ");
+    internalProps.remove("firebase.root.collection.name");
+
+    assertEquals("adk-session", props.getFirestoreRootCollectionName());
+  }
+
+  /** Tests that a blank keyword.extraction.stopwords falls back to the default stop-word set. */
+  @Test
+  void getStopWords_whenPropertyIsBlank_returnsDefaultStopWords() throws Exception {
+    FirestoreProperties props = FirestoreProperties.getInstance();
+    Field propsField = FirestoreProperties.class.getDeclaredField("properties");
+    propsField.setAccessible(true);
+    Properties internalProps = (Properties) propsField.get(props);
+    internalProps.setProperty("keyword.extraction.stopwords", "   ");
+
+    Set<String> stopWords = props.getStopWords();
+    assertNotNull(stopWords);
+    assertFalse(stopWords.isEmpty());
+    assertTrue(stopWords.contains("a"));
   }
 }
