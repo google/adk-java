@@ -135,9 +135,9 @@ final class DatabaseSessionStore {
           // App before user, the lock order of this class. Both rows are created here, once, so
           // that an append can lock a row that is certain to exist instead of racing to insert it.
           ensureShared(connection, key, false);
-          updateShared(connection, key, false, split.app());
+          updateShared(connection, key, false, split.app(), /* checkSessionExists= */ false);
           ensureShared(connection, key, true);
-          updateShared(connection, key, true, split.user());
+          updateShared(connection, key, true, split.user(), /* checkSessionExists= */ false);
           try (PreparedStatement insert =
               prepare(
                   connection,
@@ -293,8 +293,8 @@ final class DatabaseSessionStore {
    * with the stored one while the session row is locked, so of two writers that loaded the same
    * history the second is rejected rather than appended after an event it never saw.
    *
-   * @param expectedTailId the ID of the last event in the caller's copy of the session, or {@code
-   *     null} if that copy has no events
+   * @param expectedTailId the ID of the last persisted event for the caller's session (or the last
+   *     event in a detached copy), or {@code null} if none
    * @param liveDelta the event's state delta as it was when the call started, with prefixed keys
    * @param timestamp the event's time at storage precision; it becomes the session's {@code
    *     update_time}
@@ -312,7 +312,7 @@ final class DatabaseSessionStore {
       String invocationId) {
     // Encode before borrowing a connection: an event that cannot be written should not cost a
     // transaction, and no lock is held while JSON is produced.
-    String json = codec.writeEvent(event);
+    String json = codec.writeEvent(event, liveDelta);
     SessionDataCodec.ScopedState delta = codec.splitState(liveDelta);
     transaction(
         "append",
@@ -320,8 +320,8 @@ final class DatabaseSessionStore {
         connection -> {
           // Global lock order is app -> user -> session, matching create. Unchanged scopes are not
           // locked, ensured, or updated. In particular a local event never locks the app-wide row.
-          updateShared(connection, key, false, delta.app());
-          updateShared(connection, key, true, delta.user());
+          updateShared(connection, key, false, delta.app(), /* checkSessionExists= */ true);
+          updateShared(connection, key, true, delta.user(), /* checkSessionExists= */ true);
           // Most events carry no local delta. Lock the session either way, but leave its state
           // document unread and unwritten then: rewriting it would cost a full decode, encode and
           // row/TOAST write per event, growing with the size of the session state.
@@ -533,7 +533,8 @@ final class DatabaseSessionStore {
    * is what keeps a second writer from reading the same tail and taking the same position. The
    * unique constraint on the position is a second line of defense, not the mechanism.
    *
-   * @param expectedTailId the caller's last event ID, or {@code null} for an empty history
+   * @param expectedTailId the ID of the last persisted event for the caller's session (or the last
+   *     event in a detached copy), or {@code null} for an empty history
    */
   private long nextSequence(Connection connection, SessionKey key, @Nullable String expectedTailId)
       throws SQLException {
@@ -609,9 +610,15 @@ final class DatabaseSessionStore {
    *
    * @param user {@code true} for {@code user_states}, {@code false} for {@code app_states}
    * @param delta keys without their scope prefix; a {@link State#REMOVED} value deletes the key
+   * @param checkSessionExists when {@code true}, throw {@link Reason#MISSING} if the shared row is
+   *     absent because the session itself does not exist
    */
   private void updateShared(
-      Connection connection, SessionKey key, boolean user, Map<String, Object> delta)
+      Connection connection,
+      SessionKey key,
+      boolean user,
+      Map<String, Object> delta,
+      boolean checkSessionExists)
       throws SQLException {
     if (delta.isEmpty()) {
       return;
@@ -626,6 +633,9 @@ final class DatabaseSessionStore {
       bindShared(query, 1, key, user);
       try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {
+          if (checkSessionExists && !sessionExists(connection, key)) {
+            throw new Rejected(Reason.MISSING);
+          }
           // createSession made this row and nothing in the service deletes it, so its absence
           // means the tables were changed from outside. Fail rather than quietly recreate it.
           throw new SQLException();

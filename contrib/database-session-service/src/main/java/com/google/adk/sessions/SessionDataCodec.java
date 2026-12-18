@@ -215,20 +215,25 @@ final class SessionDataCodec {
     }
   }
 
+  String writeEvent(Event event) {
+    return writeEvent(event, null);
+  }
+
   /**
    * Writes the full Java event in the form ADK Python stores; see {@link PythonEventFormat}. In the
    * event's own state delta {@code temp:} keys are left out and removals are written as {@code
    * null}. The event itself is not changed.
    *
+   * @param stateDeltaSnapshot when non-null, serialized instead of the live map on {@code event}
    * @throws SessionException if the event has no ID, without which it could not be read back, or
    *     holds a value that cannot be written as JSON
    */
-  String writeEvent(Event event) {
+  String writeEvent(Event event, @Nullable Map<String, Object> stateDeltaSnapshot) {
     try {
       if (event.id() == null) {
         throw new IllegalArgumentException();
       }
-      return events.write(event);
+      return events.write(event, stateDeltaSnapshot);
     } catch (JsonProcessingException | RuntimeException e) {
       throw new SessionException("Unable to encode session event.");
     }

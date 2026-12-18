@@ -216,16 +216,19 @@ class SessionServiceConfiguration {
 | Delete / list events | A missing session throws `SessionNotFoundException` per the Java interface Javadocs. Deleting a session cascades its events but preserves shared state. |
 | State | App/user state is shared, local state is per session, and `temp:` is never persisted (including event deltas). A committed append applies only its delta to the supplied session; as in InMemory that includes its `temp:` keys, so later steps of the same invocation can read them, and they are gone on reload. Other sessions' shared changes are visible on reload. |
 
-**Append needs the current tail.** The transaction compares the ID of the last
-event in the supplied session with the last stored one, or requires both
-histories to be empty. A session loaded with `numRecentEvents` or
-`afterTimestamp` in its `GetSessionConfig` may lack the stored tail, so load it
-again without a filter before passing it to `appendEvent`; the `Runner` always
-loads the full history. Of two appends that start from the same history,
-through one `Session` object or two copies, the one that commits second is
-rejected and has to reload. Do not reuse a session object after the session was
-deleted and created again: an empty history, or a reused event ID, cannot tell
-the old session from the new one.
+**Append needs the current tail.** For each `Session` returned by
+`createSession`, `getSession`, or updated by `appendEvent`, the service tracks
+the last persisted event ID (and falls back to the session's last event ID for
+detached copies), so unpersisted in-memory events such as workflow node inputs
+do not make a session appear stale. The transaction compares that ID with the
+last stored one, or requires both to be empty. A session loaded with
+`numRecentEvents` or `afterTimestamp` in its `GetSessionConfig` may lack the
+stored tail, so load it again without a filter before passing it to
+`appendEvent`. Of two appends that start from the same history, through one
+`Session` object or two copies, the one that commits second is rejected and has
+to reload. Do not reuse a session object after the session was deleted and
+created again: an empty history, or a reused event ID, cannot tell the old
+session from the new one.
 
 Only after commit and connection cleanup succeed does the service update the
 supplied session. Do not mutate the submitted event/delta while it is being

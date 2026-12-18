@@ -21,6 +21,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -300,6 +301,45 @@ final class DatabaseSessionStoreTest {
     Session session = service.createSession("app", "user").blockingGet();
     assertThat(service.getSession(session.sessionKey(), null).blockingGet()).isNotNull();
     assertThat(probe.closed.get()).isEqualTo(2);
+  }
+
+  @Test
+  void appendSerializesSnapshottedStateDeltaInsteadOfLiveMap() {
+    create(key, Map.of());
+    Event event =
+        Event.builder()
+            .id("e1")
+            .timestamp(1000)
+            .actions(
+                EventActions.builder().stateDelta(Map.of("k", "mutated-after-snapshot")).build())
+            .build();
+    store.append(key, null, event, Map.of("k", "snapshot-value"), Instant.ofEpochMilli(1000), "");
+    Session restored = load(key);
+    assertThat(restored.state()).containsEntry("k", "snapshot-value");
+    assertThat(restored.immutableEvents().get(0).actions().stateDelta())
+        .containsEntry("k", "snapshot-value");
+  }
+
+  @Test
+  void appendWithDeletedSharedRowThrowsGenericSessionException() throws Exception {
+    create(key, Map.of());
+    try (Connection connection = source.getConnection();
+        var delete = connection.createStatement()) {
+      delete.executeUpdate("DELETE FROM app_states WHERE app_name='app'");
+    }
+    Event event =
+        Event.builder()
+            .id("e1")
+            .timestamp(1000)
+            .actions(EventActions.builder().stateDelta(Map.of("app:k", "v")).build())
+            .build();
+    SessionException failure =
+        assertThrows(
+            SessionException.class,
+            () ->
+                store.append(
+                    key, null, event, Map.of("app:k", "v"), Instant.ofEpochMilli(1000), ""));
+    assertThat(failure).isNotInstanceOf(SessionNotFoundException.class);
   }
 
   private Session create(SessionKey key, Map<String, Object> state) {

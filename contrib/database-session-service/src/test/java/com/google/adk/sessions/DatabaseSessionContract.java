@@ -15,18 +15,27 @@
  */
 package com.google.adk.sessions;
 
+import static com.google.adk.testing.WorkflowTestNodes.emitter;
+import static com.google.adk.testing.WorkflowTestNodes.workflow;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
 
 import com.google.adk.JsonBaseModel;
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.apps.App;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
+import com.google.adk.summarizer.EventsCompactionConfig;
 import com.google.adk.testing.TestLlm;
+import com.google.adk.workflow.Edge;
+import com.google.adk.workflow.Node;
+import com.google.adk.workflow.Start;
+import com.google.adk.workflow.Workflow;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import java.math.BigInteger;
@@ -99,6 +108,15 @@ final class DatabaseSessionContract {
             "JSON values retain signed zero, floating exponent and escaped NUL", this::jsonValues),
         dynamicTest("UTC timestamp range and precision", this::timeRange),
         dynamicTest("Runner restart persists conversation without cloud LLM", this::runner),
+        dynamicTest(
+            "Runner workflow with SINGLE_TURN LlmAgent persists events", this::runnerWorkflow),
+        dynamicTest("Runner event compaction persists summary", this::runnerCompaction),
+        dynamicTest(
+            "append to missing session with shared delta throws SessionNotFoundException",
+            this::appendMissingWithSharedDelta),
+        dynamicTest(
+            "append ignores unpersisted in-memory events right after create and get",
+            this::appendIgnoresUnpersistedEventsRightAfterCreateAndGet),
         dynamicTest("same-session concurrent append rejects one writer", this::concurrentStale),
         dynamicTest(
             "concurrent appends through one session object stay consistent",
@@ -768,6 +786,104 @@ final class DatabaseSessionContract {
     assertThat(load(service(), session).state()).containsEntry("retained", true);
     assertThat(llm.getRequests()).hasSize(2);
     assertThat(llm.getLastRequest().contents()).hasSize(3);
+  }
+
+  private void runnerWorkflow() {
+    TestLlm llm =
+        new TestLlm(
+            List.of(
+                LlmResponse.builder()
+                    .content(Content.builder().role("model").parts(Part.fromText("hi")).build())
+                    .build()));
+    Node first = emitter("first", "hello");
+    LlmAgent child =
+        LlmAgent.builder().name("child").model(llm).mode(AgentMode.SINGLE_TURN).build();
+    Workflow wf = workflow(new Edge(Start.INSTANCE, first), new Edge(first, child));
+    DatabaseSessionService service = service();
+    Session session = create(service, app().replace('-', '_'), "u", "id", Map.of());
+    Runner.builder()
+        .app(App.builder().name(session.appName()).rootNode(wf).build())
+        .sessionService(service)
+        .build()
+        .runAsync("u", "id", Content.fromParts(Part.fromText("go")))
+        .toList()
+        .blockingGet();
+    List<Event> stored = load(service(), session).immutableEvents();
+    assertThat(stored.stream().map(Event::author).toList())
+        .containsExactly("user", "wf", "child")
+        .inOrder();
+    assertThat(
+            stored.stream()
+                .flatMap(e -> e.content().stream())
+                .flatMap(c -> c.parts().stream())
+                .flatMap(List::stream)
+                .flatMap(p -> p.text().stream())
+                .toList())
+        .containsExactly("go", "hi")
+        .inOrder();
+  }
+
+  private void runnerCompaction() {
+    TestLlm llm =
+        new TestLlm(
+            List.of(
+                LlmResponse.builder()
+                    .content(
+                        Content.builder().role("model").parts(Part.fromText("answer 1")).build())
+                    .build(),
+                LlmResponse.builder()
+                    .content(
+                        Content.builder().role("model").parts(Part.fromText("summary 1")).build())
+                    .build()));
+    LlmAgent agent = LlmAgent.builder().name("test_agent").model(llm).build();
+    DatabaseSessionService service = service();
+    Session session = create(service, app().replace('-', '_'), "u", "id", Map.of());
+    Runner.builder()
+        .app(
+            App.builder()
+                .name(session.appName())
+                .rootAgent(agent)
+                .eventsCompactionConfig(new EventsCompactionConfig(1, 0))
+                .build())
+        .sessionService(service)
+        .build()
+        .runAsync("u", "id", Content.fromParts(Part.fromText("question 1")))
+        .toList()
+        .blockingGet();
+    List<Event> stored = load(service(), session).immutableEvents();
+    assertThat(
+            stored.stream()
+                .filter(e -> e.actions() != null && e.actions().compaction().isPresent())
+                .map(Event::author)
+                .toList())
+        .containsExactly("user");
+  }
+
+  private void appendMissingWithSharedDelta() {
+    DatabaseSessionService service = service();
+    String freshApp = app();
+    Session missing = Session.builder("missing").appName(freshApp).userId("u").build();
+    assertThrows(
+        SessionNotFoundException.class,
+        () -> service.appendEvent(missing, event("e1", 1, Map.of("app:k", "v"))).blockingGet());
+    assertThrows(
+        SessionNotFoundException.class,
+        () -> service.appendEvent(missing, event("e2", 2, Map.of("user:k", "v"))).blockingGet());
+  }
+
+  private void appendIgnoresUnpersistedEventsRightAfterCreateAndGet() {
+    DatabaseSessionService service = service();
+    Session created = create(service, app(), "u", "id", Map.of());
+    created.addEvent(event("unpersisted-after-create", 1, Map.of()));
+    service.appendEvent(created, event("persisted-1", 2, Map.of())).blockingGet();
+
+    Session loaded = load(service, created);
+    loaded.addEvent(event("unpersisted-after-get", 3, Map.of()));
+    service.appendEvent(loaded, event("persisted-2", 4, Map.of())).blockingGet();
+
+    assertThat(load(service(), created).immutableEvents().stream().map(Event::id).toList())
+        .containsExactly("persisted-1", "persisted-2")
+        .inOrder();
   }
 
   private void concurrentStale() throws Exception {

@@ -17,6 +17,7 @@ package com.google.adk.sessions;
 
 import com.google.adk.events.Event;
 import com.google.adk.platform.UuidProvider;
+import com.google.common.collect.MapMaker;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
@@ -81,6 +82,10 @@ public final class DatabaseSessionService implements BaseSessionService {
   private static final int DEFAULT_STATEMENT_TIMEOUT_SECONDS = 15;
   // SQLite takes its busy timeout in milliseconds as an int.
   private static final int MAX_STATEMENT_TIMEOUT_SECONDS = Integer.MAX_VALUE / 1000;
+  // Static because callers may append to one Session through distinct DatabaseSessionService
+  // instances backed by the same database; weak identity keys allow GC with the Session.
+  private static final ConcurrentMap<Session, PersistedTail> persistedTails =
+      new MapMaker().weakKeys().makeMap();
 
   private final DataSource dataSource;
   private final InstantSource instantSource;
@@ -242,6 +247,7 @@ public final class DatabaseSessionService implements BaseSessionService {
       }
       now = DatabaseTime.forStorage(now);
       Session created = store().create(key, state == null ? Map.of() : state, now);
+      persistedTails.put(created, PersistedTail.EMPTY);
       created.state().putAll(temporary);
       return created;
     });
@@ -272,7 +278,12 @@ public final class DatabaseSessionService implements BaseSessionService {
       if (config == null) {
         throw new SessionException("Session configuration cannot be null.");
       }
-      return store().get(key, config.orElseGet(() -> GetSessionConfig.builder().build()));
+      Session session =
+          store().get(key, config.orElseGet(() -> GetSessionConfig.builder().build()));
+      if (session != null) {
+        persistedTails.put(session, new PersistedTail(lastEventId(session)));
+      }
+      return session;
     });
   }
 
@@ -328,8 +339,10 @@ public final class DatabaseSessionService implements BaseSessionService {
   }
 
   /**
-   * Persists atomically, then updates the supplied session. The supplied history must contain the
-   * last stored event (or both histories must be empty); reload a stale or filtered snapshot.
+   * Persists atomically, then updates the supplied session. The supplied history must match the
+   * last stored event (or both must be empty); reload a stale or filtered snapshot. For a session
+   * created, loaded, or appended through this service, events added to it by other code are
+   * ignored; the last event this service persisted is compared.
    *
    * <p>In one transaction the event is added to the history, its state delta is applied to the
    * session's own state and to the shared {@code app:} and {@code user:} state, and the session's
@@ -379,7 +392,8 @@ public final class DatabaseSessionService implements BaseSessionService {
       // Copy the delta once. What is stored and what is then applied to the session must be
       // the same entries, even if the caller's map changes in the meantime.
       Map<String, Object> delta = snapshotDelta(event);
-      store().append(key, lastEventId(session), event, delta, timestamp, invocationId);
+      String expectedTailId = expectedTailId(session);
+      store().append(key, expectedTailId, event, delta, timestamp, invocationId);
       // Reached only after a confirmed commit.
       // temp: values are never stored, but as in InMemorySessionService they reach the
       // supplied session, where later steps of the same invocation read them.
@@ -391,15 +405,43 @@ public final class DatabaseSessionService implements BaseSessionService {
         }
       });
       session.lastUpdateTime(timestamp);
-      session.addEvent(event);
+      recordAppendedEvent(session, event);
       return event;
     });
   }
 
   /**
-   * Returns the ID of the last event the caller's session holds, or {@code null} if it holds none.
-   * The store compares it with the last stored event to tell a current copy from a stale one; no
-   * extra field on {@link Session} is needed for that.
+   * Under the session's event-list monitor, returns the tracked persisted tail, or the last event
+   * ID of an untracked (detached) copy.
+   */
+  @SuppressWarnings("deprecation") // Synchronize on Session's list monitor for detached copies.
+  private static @Nullable String expectedTailId(Session session) {
+    synchronized (session.events()) {
+      PersistedTail tracked = persistedTails.get(session);
+      return tracked != null ? tracked.eventId() : lastEventId(session);
+    }
+  }
+
+  /**
+   * Adds {@code event} to {@code session} and updates {@link #persistedTails} atomically under the
+   * session's event-list monitor so concurrent appends on a detached copy cannot overwrite a newer
+   * tail.
+   */
+  @SuppressWarnings("deprecation") // Synchronize on Session's list monitor for detached copies.
+  private static void recordAppendedEvent(Session session, Event event) {
+    synchronized (session.events()) {
+      session.addEvent(event);
+      persistedTails.put(session, new PersistedTail(event.id()));
+    }
+  }
+
+  private record PersistedTail(@Nullable String eventId) {
+    static final PersistedTail EMPTY = new PersistedTail(null);
+  }
+
+  /**
+   * Returns the ID of the last event the caller's session holds, or {@code null} if empty. Used to
+   * seed {@link #persistedTails} on load and as a fallback for detached session copies.
    */
   @SuppressWarnings("deprecation") // Use Session's list monitor without copying the whole history.
   private static @Nullable String lastEventId(Session session) {
