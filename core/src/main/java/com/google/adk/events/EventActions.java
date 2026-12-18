@@ -35,51 +35,30 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import org.jspecify.annotations.Nullable;
 
+// BEGIN_GENERATED_CODE: EventActions
+// Do not edit, code generation overwrites it.
 /** Represents the actions attached to an event. */
 @JsonDeserialize(builder = EventActions.Builder.class)
 public class EventActions extends JsonBaseModel {
 
   private @Nullable Boolean skipSummarization;
-  private ConcurrentMap<String, Object> stateDelta;
-  private ConcurrentMap<String, Integer> artifactDelta;
-  private Set<String> deletedArtifactIds;
+  private ConcurrentMap<String, Object> stateDelta = new ConcurrentHashMap<>();
+  private ConcurrentMap<String, Integer> artifactDelta = new ConcurrentHashMap<>();
+  private Set<String> deletedArtifactIds = new HashSet<>();
   private @Nullable String transferToAgent;
   private @Nullable Boolean escalate;
-  private ConcurrentMap<String, Map<String, Object>> requestedAuthConfigs;
-  private ConcurrentMap<String, ToolConfirmation> requestedToolConfirmations;
-  private boolean endOfAgent;
+  private ConcurrentMap<String, Map<String, Object>> requestedAuthConfigs =
+      new ConcurrentHashMap<>();
+  private ConcurrentMap<String, ToolConfirmation> requestedToolConfirmations =
+      new ConcurrentHashMap<>();
+  private boolean endOfAgent = false;
   private @Nullable Map<String, Object> agentState;
   private @Nullable EventCompaction compaction;
   private @Nullable Object setModelResponse;
   private @Nullable String rewindBeforeInvocationId;
   private @Nullable ImmutableList<Route> route;
 
-  /** Default constructor for Jackson. */
-  public EventActions() {
-    this.stateDelta = new ConcurrentHashMap<>();
-    this.artifactDelta = new ConcurrentHashMap<>();
-    this.deletedArtifactIds = new HashSet<>();
-    this.requestedAuthConfigs = new ConcurrentHashMap<>();
-    this.requestedToolConfirmations = new ConcurrentHashMap<>();
-    this.endOfAgent = false;
-  }
-
-  private EventActions(Builder builder) {
-    this.skipSummarization = builder.skipSummarization;
-    this.stateDelta = builder.stateDelta;
-    this.artifactDelta = builder.artifactDelta;
-    this.deletedArtifactIds = builder.deletedArtifactIds;
-    this.transferToAgent = builder.transferToAgent;
-    this.escalate = builder.escalate;
-    this.requestedAuthConfigs = builder.requestedAuthConfigs;
-    this.requestedToolConfirmations = builder.requestedToolConfirmations;
-    this.endOfAgent = builder.endOfAgent;
-    this.agentState = builder.agentState;
-    this.compaction = builder.compaction;
-    this.setModelResponse = builder.setModelResponse;
-    this.rewindBeforeInvocationId = builder.rewindBeforeInvocationId;
-    this.route = builder.route;
-  }
+  public EventActions() {}
 
   @JsonProperty("skipSummarization")
   public Optional<Boolean> skipSummarization() {
@@ -90,33 +69,9 @@ public class EventActions extends JsonBaseModel {
     this.skipSummarization = skipSummarization;
   }
 
-  public void setSkipSummarization(boolean skipSummarization) {
-    this.skipSummarization = skipSummarization;
-  }
-
   @JsonProperty("stateDelta")
   public Map<String, Object> stateDelta() {
     return stateDelta;
-  }
-
-  /**
-   * Replaces the state delta.
-   *
-   * @deprecated Update the map returned by {@link #stateDelta()} instead, and use {@link
-   *     #removeStateByKey(String)} to remove a key.
-   */
-  @Deprecated
-  public void setStateDelta(ConcurrentMap<String, Object> stateDelta) {
-    this.stateDelta = stateDelta;
-  }
-
-  /**
-   * Removes a key from the state delta.
-   *
-   * @param key The key to remove.
-   */
-  public void removeStateByKey(String key) {
-    stateDelta.put(key, State.REMOVED);
   }
 
   @JsonProperty("artifactDelta")
@@ -125,7 +80,8 @@ public class EventActions extends JsonBaseModel {
   }
 
   public void setArtifactDelta(Map<String, Integer> artifactDelta) {
-    this.artifactDelta = new ConcurrentHashMap<>(artifactDelta);
+    this.artifactDelta =
+        artifactDelta == null ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(artifactDelta);
   }
 
   @JsonProperty("deletedArtifactIds")
@@ -135,7 +91,8 @@ public class EventActions extends JsonBaseModel {
   }
 
   public void setDeletedArtifactIds(Set<String> deletedArtifactIds) {
-    this.deletedArtifactIds = deletedArtifactIds;
+    this.deletedArtifactIds =
+        deletedArtifactIds == null ? new HashSet<>() : new HashSet<>(deletedArtifactIds);
   }
 
   @JsonProperty("transferToAgent")
@@ -163,11 +120,10 @@ public class EventActions extends JsonBaseModel {
 
   public void setRequestedAuthConfigs(
       Map<String, ? extends Map<String, Object>> requestedAuthConfigs) {
-    if (requestedAuthConfigs == null) {
-      this.requestedAuthConfigs = new ConcurrentHashMap<>();
-    } else {
-      this.requestedAuthConfigs = new ConcurrentHashMap<>(requestedAuthConfigs);
-    }
+    this.requestedAuthConfigs =
+        requestedAuthConfigs == null
+            ? new ConcurrentHashMap<>()
+            : new ConcurrentHashMap<>(requestedAuthConfigs);
   }
 
   @JsonProperty("requestedToolConfirmations")
@@ -177,11 +133,10 @@ public class EventActions extends JsonBaseModel {
 
   public void setRequestedToolConfirmations(
       Map<String, ToolConfirmation> requestedToolConfirmations) {
-    if (requestedToolConfirmations == null) {
-      this.requestedToolConfirmations = new ConcurrentHashMap<>();
-    } else {
-      this.requestedToolConfirmations = new ConcurrentHashMap<>(requestedToolConfirmations);
-    }
+    this.requestedToolConfirmations =
+        requestedToolConfirmations == null
+            ? new ConcurrentHashMap<>()
+            : new ConcurrentHashMap<>(requestedToolConfirmations);
   }
 
   @JsonProperty("endOfAgent")
@@ -192,22 +147,6 @@ public class EventActions extends JsonBaseModel {
 
   public void setEndOfAgent(boolean endOfAgent) {
     this.endOfAgent = endOfAgent;
-  }
-
-  /**
-   * @deprecated Use {@link #endOfAgent()} instead.
-   */
-  @Deprecated
-  public Optional<Boolean> endInvocation() {
-    return endOfAgent ? Optional.of(true) : Optional.empty();
-  }
-
-  /**
-   * @deprecated Use {@link #setEndOfAgent(boolean)} instead.
-   */
-  @Deprecated
-  public void setEndInvocation(boolean endInvocation) {
-    this.endOfAgent = endInvocation;
   }
 
   /**
@@ -274,12 +213,70 @@ public class EventActions extends JsonBaseModel {
     this.route = route == null ? null : ImmutableList.copyOf(route);
   }
 
+  /** Returns a new builder for creating a {@link EventActions}. */
   public static Builder builder() {
     return new Builder();
   }
 
+  /** Returns a builder initialized with the values of this {@link EventActions}. */
   public Builder toBuilder() {
-    return new Builder(this);
+    return new Builder()
+        .skipSummarization(skipSummarization)
+        .stateDelta(stateDelta())
+        .artifactDelta(artifactDelta())
+        .deletedArtifactIds(deletedArtifactIds())
+        .transferToAgent(transferToAgent)
+        .escalate(escalate)
+        .requestedAuthConfigs(requestedAuthConfigs())
+        .requestedToolConfirmations(requestedToolConfirmations())
+        .endOfAgent(endOfAgent)
+        .agentState(agentState)
+        .compaction(compaction)
+        .setModelResponse(setModelResponse)
+        .rewindBeforeInvocationId(rewindBeforeInvocationId)
+        .route(route);
+  }
+
+  // END_GENERATED_CODE: EventActions
+
+  public void setSkipSummarization(boolean skipSummarization) {
+    this.skipSummarization = skipSummarization;
+  }
+
+  /**
+   * Replaces the state delta.
+   *
+   * @deprecated Update the map returned by {@link #stateDelta()} instead, and use {@link
+   *     #removeStateByKey(String)} to remove a key.
+   */
+  @Deprecated
+  public void setStateDelta(ConcurrentMap<String, Object> stateDelta) {
+    this.stateDelta = stateDelta;
+  }
+
+  /**
+   * Removes a key from the state delta.
+   *
+   * @param key The key to remove.
+   */
+  public void removeStateByKey(String key) {
+    stateDelta.put(key, State.REMOVED);
+  }
+
+  /**
+   * @deprecated Use {@link #endOfAgent()} instead.
+   */
+  @Deprecated
+  public Optional<Boolean> endInvocation() {
+    return endOfAgent ? Optional.of(true) : Optional.empty();
+  }
+
+  /**
+   * @deprecated Use {@link #setEndOfAgent(boolean)} instead.
+   */
+  @Deprecated
+  public void setEndInvocation(boolean endInvocation) {
+    this.endOfAgent = endInvocation;
   }
 
   @Override
@@ -325,48 +322,27 @@ public class EventActions extends JsonBaseModel {
         route);
   }
 
+  // BEGIN_GENERATED_CODE: EventActions.Builder
+  // Do not edit, code generation overwrites it.
   /** Builder for {@link EventActions}. */
   public static class Builder {
+
     private @Nullable Boolean skipSummarization;
-    private ConcurrentMap<String, Object> stateDelta;
-    private ConcurrentMap<String, Integer> artifactDelta;
-    private Set<String> deletedArtifactIds;
+    private ConcurrentMap<String, Object> stateDelta = new ConcurrentHashMap<>();
+    private ConcurrentMap<String, Integer> artifactDelta = new ConcurrentHashMap<>();
+    private Set<String> deletedArtifactIds = new HashSet<>();
     private @Nullable String transferToAgent;
     private @Nullable Boolean escalate;
-    private ConcurrentMap<String, Map<String, Object>> requestedAuthConfigs;
-    private ConcurrentMap<String, ToolConfirmation> requestedToolConfirmations;
+    private ConcurrentMap<String, Map<String, Object>> requestedAuthConfigs =
+        new ConcurrentHashMap<>();
+    private ConcurrentMap<String, ToolConfirmation> requestedToolConfirmations =
+        new ConcurrentHashMap<>();
     private boolean endOfAgent = false;
     private @Nullable Map<String, Object> agentState;
     private @Nullable EventCompaction compaction;
     private @Nullable Object setModelResponse;
     private @Nullable String rewindBeforeInvocationId;
     private @Nullable ImmutableList<Route> route;
-
-    public Builder() {
-      this.stateDelta = new ConcurrentHashMap<>();
-      this.artifactDelta = new ConcurrentHashMap<>();
-      this.deletedArtifactIds = new HashSet<>();
-      this.requestedAuthConfigs = new ConcurrentHashMap<>();
-      this.requestedToolConfirmations = new ConcurrentHashMap<>();
-    }
-
-    private Builder(EventActions eventActions) {
-      this.skipSummarization = eventActions.skipSummarization;
-      this.stateDelta = new ConcurrentHashMap<>(eventActions.stateDelta());
-      this.artifactDelta = new ConcurrentHashMap<>(eventActions.artifactDelta());
-      this.deletedArtifactIds = new HashSet<>(eventActions.deletedArtifactIds());
-      this.transferToAgent = eventActions.transferToAgent;
-      this.escalate = eventActions.escalate;
-      this.requestedAuthConfigs = new ConcurrentHashMap<>(eventActions.requestedAuthConfigs());
-      this.requestedToolConfirmations =
-          new ConcurrentHashMap<>(eventActions.requestedToolConfirmations());
-      this.endOfAgent = eventActions.endOfAgent;
-      this.agentState = eventActions.agentState;
-      this.compaction = eventActions.compaction;
-      this.setModelResponse = eventActions.setModelResponse;
-      this.rewindBeforeInvocationId = eventActions.rewindBeforeInvocationId;
-      this.route = eventActions.route;
-    }
 
     @CanIgnoreReturnValue
     @JsonProperty("skipSummarization")
@@ -376,44 +352,27 @@ public class EventActions extends JsonBaseModel {
     }
 
     @CanIgnoreReturnValue
-    @JsonProperty("stateDelta")
-    public Builder stateDelta(@Nullable Map<String, Object> value) {
-      this.stateDelta = new ConcurrentHashMap<>();
-      if (value != null) {
-        // Convert null values to State.REMOVED to avoid NPEs.
-        value
-            .entrySet()
-            .forEach(
-                entry -> {
-                  stateDelta.put(
-                      entry.getKey(), Optional.ofNullable(entry.getValue()).orElse(State.REMOVED));
-                });
-      }
-      return this;
-    }
-
-    @CanIgnoreReturnValue
     @JsonProperty("artifactDelta")
-    public Builder artifactDelta(@Nullable Map<String, Integer> value) {
-      if (value == null) {
-        this.artifactDelta = new ConcurrentHashMap<>();
-      } else {
-        this.artifactDelta = new ConcurrentHashMap<>(value);
-      }
+    public Builder artifactDelta(@Nullable Map<String, Integer> artifactDelta) {
+      this.artifactDelta =
+          artifactDelta == null
+              ? new ConcurrentHashMap<>()
+              : new ConcurrentHashMap<>(artifactDelta);
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("deletedArtifactIds")
-    public Builder deletedArtifactIds(Set<String> value) {
-      this.deletedArtifactIds = value;
+    public Builder deletedArtifactIds(@Nullable Set<String> deletedArtifactIds) {
+      this.deletedArtifactIds =
+          deletedArtifactIds == null ? new HashSet<>() : new HashSet<>(deletedArtifactIds);
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("transferToAgent")
-    public Builder transferToAgent(@Nullable String agentId) {
-      this.transferToAgent = agentId;
+    public Builder transferToAgent(@Nullable String transferToAgent) {
+      this.transferToAgent = transferToAgent;
       return this;
     }
 
@@ -427,23 +386,22 @@ public class EventActions extends JsonBaseModel {
     @CanIgnoreReturnValue
     @JsonProperty("requestedAuthConfigs")
     public Builder requestedAuthConfigs(
-        @Nullable Map<String, ? extends Map<String, Object>> value) {
-      if (value == null) {
-        this.requestedAuthConfigs = new ConcurrentHashMap<>();
-      } else {
-        this.requestedAuthConfigs = new ConcurrentHashMap<>(value);
-      }
+        @Nullable Map<String, ? extends Map<String, Object>> requestedAuthConfigs) {
+      this.requestedAuthConfigs =
+          requestedAuthConfigs == null
+              ? new ConcurrentHashMap<>()
+              : new ConcurrentHashMap<>(requestedAuthConfigs);
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("requestedToolConfirmations")
-    public Builder requestedToolConfirmations(@Nullable Map<String, ToolConfirmation> value) {
-      if (value == null) {
-        this.requestedToolConfirmations = new ConcurrentHashMap<>();
-      } else {
-        this.requestedToolConfirmations = new ConcurrentHashMap<>(value);
-      }
+    public Builder requestedToolConfirmations(
+        @Nullable Map<String, ToolConfirmation> requestedToolConfirmations) {
+      this.requestedToolConfirmations =
+          requestedToolConfirmations == null
+              ? new ConcurrentHashMap<>()
+              : new ConcurrentHashMap<>(requestedToolConfirmations);
       return this;
     }
 
@@ -451,17 +409,6 @@ public class EventActions extends JsonBaseModel {
     @JsonProperty("endOfAgent")
     public Builder endOfAgent(boolean endOfAgent) {
       this.endOfAgent = endOfAgent;
-      return this;
-    }
-
-    /**
-     * @deprecated Use {@link #endOfAgent(boolean)} instead.
-     */
-    @CanIgnoreReturnValue
-    @JsonProperty("endInvocation")
-    @Deprecated
-    public Builder endInvocation(boolean endInvocation) {
-      this.endOfAgent = endInvocation;
       return this;
     }
 
@@ -474,31 +421,78 @@ public class EventActions extends JsonBaseModel {
 
     @CanIgnoreReturnValue
     @JsonProperty("compaction")
-    public Builder compaction(@Nullable EventCompaction value) {
-      this.compaction = value;
+    public Builder compaction(@Nullable EventCompaction compaction) {
+      this.compaction = compaction;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("setModelResponse")
-    public Builder setModelResponse(@Nullable Object value) {
-      this.setModelResponse = value;
+    public Builder setModelResponse(@Nullable Object setModelResponse) {
+      this.setModelResponse = setModelResponse;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("rewindBeforeInvocationId")
-    public Builder rewindBeforeInvocationId(@Nullable String value) {
-      this.rewindBeforeInvocationId = value;
+    public Builder rewindBeforeInvocationId(@Nullable String rewindBeforeInvocationId) {
+      this.rewindBeforeInvocationId = rewindBeforeInvocationId;
       return this;
     }
 
-    // ADK Python writes a single route as a bare value rather than a one-element list.
     @CanIgnoreReturnValue
     @JsonProperty("route")
     @JsonFormat(with = JsonFormat.Feature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
-    public Builder route(@Nullable List<Route> value) {
-      this.route = value == null ? null : ImmutableList.copyOf(value);
+    public Builder route(@Nullable List<Route> route) {
+      this.route = route == null ? null : ImmutableList.copyOf(route);
+      return this;
+    }
+
+    public EventActions build() {
+      EventActions built = new EventActions();
+      built.skipSummarization = skipSummarization;
+      built.stateDelta = stateDelta;
+      built.artifactDelta = artifactDelta;
+      built.deletedArtifactIds = deletedArtifactIds;
+      built.transferToAgent = transferToAgent;
+      built.escalate = escalate;
+      built.requestedAuthConfigs = requestedAuthConfigs;
+      built.requestedToolConfirmations = requestedToolConfirmations;
+      built.endOfAgent = endOfAgent;
+      built.agentState = agentState;
+      built.compaction = compaction;
+      built.setModelResponse = setModelResponse;
+      built.rewindBeforeInvocationId = rewindBeforeInvocationId;
+      built.route = route;
+      return built;
+    }
+
+    // END_GENERATED_CODE: EventActions.Builder
+
+    @CanIgnoreReturnValue
+    @JsonProperty("stateDelta")
+    public Builder stateDelta(@Nullable Map<String, Object> value) {
+      this.stateDelta = new ConcurrentHashMap<>();
+      if (value != null) {
+        // Convert null values to State.REMOVED to avoid NPEs.
+        value
+            .entrySet()
+            .forEach(entry -> {
+              stateDelta.put(
+                  entry.getKey(), Optional.ofNullable(entry.getValue()).orElse(State.REMOVED));
+            });
+      }
+      return this;
+    }
+
+    /**
+     * @deprecated Use {@link #endOfAgent(boolean)} instead.
+     */
+    @CanIgnoreReturnValue
+    @JsonProperty("endInvocation")
+    @Deprecated
+    public Builder endInvocation(boolean endInvocation) {
+      this.endOfAgent = endInvocation;
       return this;
     }
 
@@ -550,10 +544,6 @@ public class EventActions extends JsonBaseModel {
         mergedMap.put(key, deepMerge(mergedMap.get(key), entry.getValue()));
       }
       return mergedMap;
-    }
-
-    public EventActions build() {
-      return new EventActions(this);
     }
   }
 }

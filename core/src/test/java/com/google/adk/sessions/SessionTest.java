@@ -172,4 +172,14 @@ public final class SessionTest {
     assertThat(deserialized.immutableEvents()).hasSize(1);
     assertThat(deserialized.immutableEvents().get(0).author()).isEqualTo("user");
   }
+
+  @Test
+  @SuppressWarnings("deprecation") // Exercises the deprecated eventsView.
+  public void eventsView_withNull_storesEmptyEvents() {
+    Session session = Session.builder("session-id").eventsView(null).build();
+
+    session.addEvent(Event.builder().author("user").build());
+
+    assertThat(session.immutableEvents()).hasSize(1);
+  }
 }

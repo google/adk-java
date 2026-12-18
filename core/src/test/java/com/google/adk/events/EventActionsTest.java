@@ -27,8 +27,10 @@ import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import org.junit.Test;
@@ -475,5 +477,46 @@ public final class EventActionsTest {
     assertThat(actions.requestedToolConfirmations()).isNotSameInstanceAs(map);
     assertThat(actions.requestedToolConfirmations()).isInstanceOf(ConcurrentMap.class);
     assertThat(actions.requestedToolConfirmations()).containsExactly("tool", TOOL_CONFIRMATION);
+  }
+
+  @Test
+  public void builderDeletedArtifactIds_withNull_mergesAsEmpty() {
+    EventActions actions = EventActions.builder().deletedArtifactIds(null).build();
+
+    EventActions merged = actions.toBuilder().merge(actions).build();
+
+    assertThat(merged.deletedArtifactIds()).isEmpty();
+  }
+
+  @Test
+  public void setDeletedArtifactIds_copiesTheSet() {
+    Set<String> ids = new HashSet<>();
+    EventActions actions = new EventActions();
+    actions.setDeletedArtifactIds(ids);
+
+    ids.add("later");
+
+    assertThat(actions.deletedArtifactIds()).isEmpty();
+  }
+
+  @Test
+  public void setArtifactDelta_withNull_isEmpty() {
+    EventActions actions = new EventActions();
+    actions.setArtifactDelta(null);
+
+    assertThat(actions.artifactDelta()).isEmpty();
+  }
+
+  @Test
+  public void toBuilder_copiesCollectionsThroughTheirGetters() {
+    EventActions view =
+        new EventActions() {
+          @Override
+          public Map<String, Object> stateDelta() {
+            return new ConcurrentHashMap<>(ImmutableMap.of("k", "v"));
+          }
+        };
+
+    assertThat(view.toBuilder().build().stateDelta()).containsExactly("k", "v");
   }
 }
