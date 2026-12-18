@@ -1,5 +1,5 @@
 {
-  "adk_python_version": "2.16.0",
+  "adk_python_version": "2.17.0",
   "events": [
     {
       "id": "user-message",
@@ -15,7 +15,7 @@
     },
     {
       "id": "model-answer",
-      "event_data": "{\"content\": {\"parts\": [{\"inline_data\": {\"data\": \"-__-AA==\", \"mime_type\": \"image/png\"}}, {\"text\": \"It is 3 °C in Prague.\"}], \"role\": \"model\"}, \"grounding_metadata\": {\"web_search_queries\": [\"weather Prague\"]}, \"turn_complete\": true, \"input_transcription\": {\"text\": \"weather\", \"finished\": true}, \"output_transcription\": {\"text\": \"cold\", \"finished\": false}, \"cache_metadata\": {\"cache_name\": \"cachedContents/1\", \"expire_time\": 1765363600.5, \"fingerprint\": \"fingerprint\", \"invocations_used\": 1, \"contents_count\": 2, \"created_at\": 1765360000.25}, \"id\": \"model-answer\", \"invocation_id\": \"invocation-1\", \"author\": \"weather_agent\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360003.75}"
+      "event_data": "{\"content\": {\"parts\": [{\"inline_data\": {\"data\": \"-__-AA==\", \"mime_type\": \"image/png\"}, \"video_metadata\": {\"end_offset\": \"25.5s\", \"start_offset\": \"10s\"}}, {\"text\": \"It is 3 °C in Prague.\"}], \"role\": \"model\"}, \"grounding_metadata\": {\"web_search_queries\": [\"weather Prague\"]}, \"turn_complete\": true, \"input_transcription\": {\"text\": \"weather\", \"finished\": true}, \"output_transcription\": {\"text\": \"cold\", \"finished\": false}, \"cache_metadata\": {\"cache_name\": \"cachedContents/1\", \"expire_time\": 1765363600.5, \"fingerprint\": \"fingerprint\", \"invocations_used\": 1, \"contents_count\": 2, \"created_at\": 1765360000.25}, \"id\": \"model-answer\", \"invocation_id\": \"invocation-1\", \"author\": \"weather_agent\", \"actions\": {\"state_delta\": {}, \"artifact_delta\": {}, \"requested_auth_configs\": {}, \"requested_tool_confirmations\": {}}, \"node_info\": {\"path\": \"\"}, \"timestamp\": 1765360003.75}"
     },
     {
       "id": "workflow-output",

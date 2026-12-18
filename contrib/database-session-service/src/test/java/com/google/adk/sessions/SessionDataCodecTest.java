@@ -39,7 +39,9 @@ import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.StringList;
 import com.google.genai.types.Transcription;
+import com.google.genai.types.VideoMetadata;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -185,7 +187,9 @@ final class SessionDataCodecTest {
             .build();
     String json = codec.writeEvent(original);
     assertThat(tree(json).path("output").path("model")).isEqualTo(tree(nested.toJson()));
-    assertThat(tree(json).path("actions").path("stateDelta").has("temp:root")).isFalse();
+    JsonNode stateDelta = tree(json).path("actions").path("state_delta");
+    assertThat(stateDelta.has("temp:root")).isFalse();
+    assertThat(stateDelta.has("removed")).isTrue();
     assertThat(codec.readEvent(json).actions().stateDelta().get("removed"))
         .isSameInstanceAs(State.REMOVED);
   }
@@ -469,6 +473,106 @@ final class SessionDataCodecTest {
     assertThat(readTimestamp("1.7653600001E9")).isEqualTo(1_765_360_000_100L);
     // Exact far from 1970, where a double would lose the last millisecond.
     assertThat(readTimestamp("253402300799.999")).isEqualTo(253_402_300_799_999L);
+    // Tiny negative exponents short-circuit to 0 without expanding; -0.5us still floors to -1ms.
+    assertThat(readTimestamp("1e-20000000")).isEqualTo(0L);
+    assertThat(readTimestamp("-1e-20000000")).isEqualTo(0L);
+    assertThat(readTimestamp("-0.0000005")).isEqualTo(-1L);
+  }
+
+  @Test
+  void videoMetadataDurationsRoundTripAsProtobufStrings() throws Exception {
+    for (Map.Entry<Duration, String> entry :
+        Map.of(
+                Duration.ZERO,
+                "0s",
+                Duration.ofSeconds(10),
+                "10s",
+                Duration.ofMillis(25_500),
+                "25.5s",
+                Duration.ofMillis(-1_250),
+                "-1.25s",
+                Duration.ofNanos(1),
+                "0.000000001s")
+            .entrySet()) {
+      VideoMetadata video = VideoMetadata.builder().startOffset(entry.getKey()).build();
+      Event event =
+          event(Map.of()).toBuilder()
+              .content(Content.fromParts(Part.builder().videoMetadata(video).build()))
+              .build();
+      String json = codec.writeEvent(event);
+      assertThat(
+              tree(json)
+                  .path("content")
+                  .path("parts")
+                  .path(0)
+                  .path("video_metadata")
+                  .path("start_offset")
+                  .asText())
+          .isEqualTo(entry.getValue());
+      assertThat(readVideoMetadata(json).startOffset()).hasValue(entry.getKey());
+    }
+  }
+
+  @Test
+  void videoMetadataDurationsAcceptNumericFallbackEmptyAndNull() {
+    VideoMetadata fromNumeric =
+        readVideoMetadata(
+            videoMetadataEventJson("{\"start_offset\":10.000000000,\"end_offset\":-1.25}"));
+    assertThat(fromNumeric.startOffset()).hasValue(Duration.ofSeconds(10));
+    assertThat(fromNumeric.endOffset()).hasValue(Duration.ofMillis(-1_250));
+
+    assertThat(
+            readVideoMetadata(videoMetadataEventJson("{\"start_offset\":1e-999999999}"))
+                .startOffset())
+        .hasValue(Duration.ZERO);
+    assertThat(readVideoMetadata(videoMetadataEventJson("{\"start_offset\":\"\"}")).startOffset())
+        .isEmpty();
+    assertThat(readVideoMetadata(videoMetadataEventJson("{\"start_offset\":null}")).startOffset())
+        .isEmpty();
+  }
+
+  @Test
+  void videoMetadataDurationsRejectMalformedOutOfRangeAndNonScalarValues() {
+    for (String bad :
+        List.of(
+            "\"bad\"",
+            "\"10\"",
+            "\"10.1234567890s\"",
+            "\"99999999999999999999s\"",
+            "\"-99999999999999999999s\"",
+            "\"" + "9".repeat(500_000) + "s\"",
+            "99999999999999999999",
+            "-99999999999999999999",
+            "{}",
+            "{\"end_offset\":\"5s\"}",
+            "[]",
+            "true")) {
+      SessionException error =
+          assertThrows(
+              SessionException.class,
+              () ->
+                  codec.readEvent(
+                      videoMetadataEventJson("{\"start_offset\":" + bad + ",\"fps\":2.0}")));
+      assertSafeError(error, "Unable to decode session event.");
+    }
+  }
+
+  private static String videoMetadataEventJson(String metadataJson) {
+    return "{\"id\":\"vid\",\"timestamp\":1.0,\"content\":{\"parts\":[{\"video_metadata\":"
+        + metadataJson
+        + "}]}}";
+  }
+
+  private VideoMetadata readVideoMetadata(String json) {
+    return codec
+        .readEvent(json)
+        .content()
+        .orElseThrow()
+        .parts()
+        .orElseThrow()
+        .get(0)
+        .videoMetadata()
+        .orElseThrow();
   }
 
   @Test

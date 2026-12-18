@@ -13,7 +13,7 @@ column of each one exactly as ADK Python wrote it to SQLite. To regenerate it, f
 the module directory:
 
   docker run --rm -v "$PWD/src/test/resources/python-v1:/fixture" python:3.12-slim \
-    sh -c "pip install -q 'google-adk[db]==2.16.0' aiosqlite \
+    sh -c "pip install -q 'google-adk[db]==2.17.0' aiosqlite \
       && python /fixture/write_events.py /fixture/events.json"
 """
 
@@ -60,7 +60,11 @@ def events():
           finish_reason=types.FinishReason.STOP,
           avg_logprobs=-0.25,
           long_running_tool_ids={"call-1"},
-          custom_metadata={"source": "fixture", "score": 0.5, "tags": ["a", "b"]},
+          custom_metadata={
+              "source": "fixture",
+              "score": 0.5,
+              "tags": ["a", "b"],
+          },
           usage_metadata=types.GenerateContentResponseUsageMetadata(
               prompt_token_count=10,
               candidates_token_count=5,
@@ -70,7 +74,9 @@ def events():
               role="model",
               parts=[
                   types.Part(
-                      text="Looking it up.", thought=True, thought_signature=BINARY
+                      text="Looking it up.",
+                      thought=True,
+                      thought_signature=BINARY,
                   ),
                   types.Part(
                       function_call=types.FunctionCall(
@@ -78,7 +84,10 @@ def events():
                           name="get_weather",
                           args={
                               "cityName": "Prague",
-                              "options": {"unitSystem": "metric", "days": [1, 2]},
+                              "options": {
+                                  "unitSystem": "metric",
+                                  "days": [1, 2],
+                              },
                               "nothing": None,
                           },
                       )
@@ -99,7 +108,10 @@ def events():
                           id="call-1",
                           name="get_weather",
                           response={
-                              "forecastFor": {"cityName": "Prague", "degreesCelsius": 3}
+                              "forecastFor": {
+                                  "cityName": "Prague",
+                                  "degreesCelsius": 3,
+                              }
                           },
                       )
                   )
@@ -126,7 +138,9 @@ def events():
           grounding_metadata=types.GroundingMetadata(
               web_search_queries=["weather Prague"]
           ),
-          input_transcription=types.Transcription(text="weather", finished=True),
+          input_transcription=types.Transcription(
+              text="weather", finished=True
+          ),
           output_transcription=types.Transcription(text="cold", finished=False),
           cache_metadata=CacheMetadata(
               cache_name="cachedContents/1",
@@ -140,7 +154,12 @@ def events():
               role="model",
               parts=[
                   types.Part(
-                      inline_data=types.Blob(mime_type="image/png", data=BINARY)
+                      inline_data=types.Blob(
+                          mime_type="image/png", data=BINARY
+                      ),
+                      video_metadata=types.VideoMetadata(
+                          start_offset="10s", end_offset="25.5s"
+                      ),
                   ),
                   types.Part(text="It is 3 °C in Prague."),
               ],
@@ -174,7 +193,9 @@ def events():
           actions=EventActions(
               requested_tool_confirmations={
                   "call-2": ToolConfirmation(
-                      hint="Approve?", confirmed=False, payload={"amountEur": 10}
+                      hint="Approve?",
+                      confirmed=False,
+                      payload={"amountEur": 10},
                   )
               }
           ),
@@ -189,7 +210,8 @@ def events():
                   start_timestamp=1765360000.1,
                   end_timestamp=1765360005.5,
                   compacted_content=types.Content(
-                      role="model", parts=[types.Part(text="Weather was asked.")]
+                      role="model",
+                      parts=[types.Part(text="Weather was asked.")],
                   ),
               )
           ),
@@ -209,7 +231,9 @@ def events():
           invocation_id="invocation-3",
           author="user",
           timestamp=1765360008.122999,
-          content=types.Content(role="user", parts=[types.Part(text="Thanks.")]),
+          content=types.Content(
+              role="user", parts=[types.Part(text="Thanks.")]
+          ),
       ),
   ]
 

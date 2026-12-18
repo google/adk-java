@@ -30,10 +30,12 @@ import com.google.adk.workflow.NodeInfo;
 import com.google.genai.types.CustomMetadata;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.Part;
+import com.google.genai.types.VideoMetadata;
 import java.io.InputStream;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -58,7 +60,7 @@ final class PythonEventFixtureTest {
 
   @Test
   void fixtureWasWrittenByAdkPython() throws Exception {
-    assertThat(fixture().path("adk_python_version").asText()).isEqualTo("2.16.0");
+    assertThat(fixture().path("adk_python_version").asText()).isEqualTo("2.17.0");
     assertThat(STORED.keySet())
         .containsExactly(
             "user-message",
@@ -118,18 +120,11 @@ final class PythonEventFixtureTest {
         .inOrder();
 
     Event answer = read("model-answer");
-    assertThat(
-            answer
-                .content()
-                .orElseThrow()
-                .parts()
-                .orElseThrow()
-                .get(0)
-                .inlineData()
-                .orElseThrow()
-                .data()
-                .orElseThrow())
-        .isEqualTo(BINARY);
+    Part mediaPart = answer.content().orElseThrow().parts().orElseThrow().get(0);
+    assertThat(mediaPart.inlineData().orElseThrow().data().orElseThrow()).isEqualTo(BINARY);
+    VideoMetadata video = mediaPart.videoMetadata().orElseThrow();
+    assertThat(video.startOffset()).hasValue(Duration.ofSeconds(10));
+    assertThat(video.endOffset()).hasValue(Duration.ofSeconds(25, 500_000_000));
     assertThat(answer.turnComplete()).hasValue(true);
     CacheMetadata cache = answer.cacheMetadata().orElseThrow();
     assertThat(cache.expireTime()).hasValue(Instant.ofEpochSecond(1_765_363_600L, 500_000_000));
@@ -223,7 +218,7 @@ final class PythonEventFixtureTest {
     Session session =
         service.getSession(new SessionKey("app", "user", "session"), null).blockingGet();
 
-    assertThat(session.events().stream().map(Event::id).toList())
+    assertThat(session.immutableEvents().stream().map(Event::id).toList())
         .containsExactlyElementsIn(STORED.keySet())
         .inOrder();
     service
@@ -235,7 +230,7 @@ final class PythonEventFixtureTest {
             service
                 .getSession(new SessionKey("app", "user", "session"), null)
                 .blockingGet()
-                .events()
+                .immutableEvents()
                 .get(STORED.size())
                 .id())
         .isEqualTo("from-java");

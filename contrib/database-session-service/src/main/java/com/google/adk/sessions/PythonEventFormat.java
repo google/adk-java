@@ -16,10 +16,13 @@
 package com.google.adk.sessions;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.JsonStreamContext;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.BeanDescription;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -49,13 +52,14 @@ import com.google.genai.types.StringList;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -110,6 +114,7 @@ final class PythonEventFormat {
     events.setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
     events.setDefaultPropertyInclusion(
         JsonInclude.Value.construct(JsonInclude.Include.NON_NULL, JsonInclude.Include.ALWAYS));
+    events.configOverride(Duration.class).setSetterInfo(JsonSetter.Value.forValueNulls(Nulls.SKIP));
     events.addMixIn(Event.class, EventSeconds.class);
     events.addMixIn(Event.Builder.class, EventBuilderSeconds.class);
     events.addMixIn(EventCompaction.class, CompactionSeconds.class);
@@ -118,6 +123,8 @@ final class PythonEventFormat {
         new SimpleModule("adk-python-event")
             .addSerializer(byte[].class, new UrlSafeBase64Serializer())
             .addDeserializer(byte[].class, new LenientBase64Deserializer())
+            .addSerializer(Duration.class, new ProtobufDurationSerializer())
+            .addDeserializer(Duration.class, new ProtobufDurationDeserializer())
             .setSerializerModifier(new DataAsWritten(plain)));
     writer = events.writer();
     // Text after the document, such as a second object, means the column does not hold what was
@@ -314,6 +321,8 @@ final class PythonEventFormat {
     /** About the largest number of seconds whose milliseconds fit a long. */
     private static final BigDecimal MAX_SECONDS = new BigDecimal("9.2e15");
 
+    private static final BigDecimal MIN_ROUNDED_MICROS = BigDecimal.valueOf(5, 7);
+
     EpochSecondsDeserializer() {
       super(Long.class);
     }
@@ -328,6 +337,10 @@ final class PythonEventFormat {
       // Compared before any arithmetic, which a huge exponent would make costly.
       if (seconds.abs().compareTo(MAX_SECONDS) > 0) {
         return (Long) context.handleWeirdNumberValue(Long.class, seconds, "out of range");
+      }
+      // Guard against tiny huge-negative-exponent decimals (e.g. 1e-20000000) before setScale.
+      if (seconds.abs().compareTo(MIN_ROUNDED_MICROS) < 0) {
+        return 0L;
       }
       // As core's SessionJsonConverter: rounding to microseconds first cancels the error of a
       // float written by Python, then the time is floored to milliseconds.
@@ -354,6 +367,7 @@ final class PythonEventFormat {
     public void serialize(
         List<CustomMetadata> entries, JsonGenerator generator, SerializerProvider provider)
         throws IOException {
+      // Mirrors core's SessionJsonConverter locally to avoid cross-JAR package-private coupling.
       Map<String, @Nullable Object> json = new LinkedHashMap<>();
       for (CustomMetadata entry : entries) {
         entry
@@ -396,8 +410,7 @@ final class PythonEventFormat {
         return context.reportInputMismatch(this, "custom_metadata must be an object");
       }
       List<CustomMetadata> entries = new ArrayList<>();
-      for (Iterator<Map.Entry<String, JsonNode>> fields = json.fields(); fields.hasNext(); ) {
-        Map.Entry<String, JsonNode> field = fields.next();
+      for (Map.Entry<String, JsonNode> field : json.properties()) {
         CustomMetadata.Builder entry = CustomMetadata.builder().key(field.getKey());
         JsonNode value = field.getValue();
         if (value.isTextual()) {
@@ -430,7 +443,82 @@ final class PythonEventFormat {
     }
   }
 
-  /** Reads binary data in either base64 alphabet. */
+  /**
+   * Writes {@link Duration} in protobuf JSON format (e.g. {@code "10s"}, {@code "25.5s"}). Copied
+   * from {@code google-genai} instead of delegating because its deserializer echoes input values in
+   * exception messages, and its classes are package-private.
+   */
+  private static final class ProtobufDurationSerializer extends StdSerializer<Duration> {
+    ProtobufDurationSerializer() {
+      super(Duration.class);
+    }
+
+    @Override
+    public void serialize(Duration value, JsonGenerator generator, SerializerProvider provider)
+        throws IOException {
+      BigDecimal seconds =
+          BigDecimal.valueOf(value.getSeconds()).add(BigDecimal.valueOf(value.getNano(), 9));
+      generator.writeString(seconds.stripTrailingZeros().toPlainString() + "s");
+    }
+  }
+
+  /** Reads {@link Duration} from protobuf JSON strings (e.g. {@code "10s"}) or numeric seconds. */
+  private static final class ProtobufDurationDeserializer extends StdDeserializer<Duration> {
+    private static final Pattern DURATION_PATTERN = Pattern.compile("-?\\d{1,19}(\\.\\d{1,9})?s");
+    private static final BigDecimal MIN_SECONDS = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal MAX_SECONDS =
+        BigDecimal.valueOf(Long.MAX_VALUE).add(BigDecimal.valueOf(999_999_999, 9));
+    private static final BigDecimal MIN_ROUNDED_NANOS = BigDecimal.valueOf(5, 10);
+
+    ProtobufDurationDeserializer() {
+      super(Duration.class);
+    }
+
+    @Override
+    public @Nullable Duration deserialize(JsonParser parser, DeserializationContext context)
+        throws IOException {
+      JsonToken token = parser.currentToken();
+      if (token.isNumeric()) {
+        return fromSeconds(parser.getDecimalValue(), parser);
+      }
+      if (token != JsonToken.VALUE_STRING) {
+        throw JsonMappingException.from(parser, "Invalid duration value");
+      }
+      String text = parser.getText();
+      if (text.isEmpty()) {
+        return null;
+      }
+      if (!DURATION_PATTERN.matcher(text).matches()) {
+        // Leave the value out of the message: it is event content.
+        throw JsonMappingException.from(parser, "Invalid duration value");
+      }
+      return fromSeconds(new BigDecimal(text.substring(0, text.length() - 1)), parser);
+    }
+
+    private static Duration fromSeconds(BigDecimal seconds, JsonParser parser)
+        throws JsonMappingException {
+      if (seconds.compareTo(MIN_SECONDS) < 0 || seconds.compareTo(MAX_SECONDS) > 0) {
+        throw JsonMappingException.from(parser, "Duration value is out of range");
+      }
+      // Guard against tiny huge-negative-exponent decimals (e.g. 1e-999999999) before setScale.
+      if (seconds.abs().compareTo(MIN_ROUNDED_NANOS) < 0) {
+        return Duration.ZERO;
+      }
+      long wholeSeconds = seconds.setScale(0, RoundingMode.DOWN).longValue();
+      int nanos =
+          seconds
+              .subtract(BigDecimal.valueOf(wholeSeconds))
+              .movePointRight(9)
+              .setScale(0, RoundingMode.HALF_UP)
+              .intValue();
+      return Duration.ofSeconds(wholeSeconds, nanos);
+    }
+  }
+
+  /**
+   * Reads binary data in either base64 alphabet. Mirrors core's {@code SessionJsonConverter}
+   * locally to avoid cross-JAR package-private coupling.
+   */
   private static final class LenientBase64Deserializer extends StdDeserializer<byte[]> {
     LenientBase64Deserializer() {
       super(byte[].class);
