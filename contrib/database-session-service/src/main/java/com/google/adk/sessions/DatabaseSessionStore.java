@@ -785,7 +785,7 @@ final class DatabaseSessionStore {
           try (PreparedStatement query =
                   prepare(connection, DatabaseDialect.metadataQuery(dialect));
               ResultSet metadata = query.executeQuery()) {
-            DatabaseSchemaMigrator.requireMetadata(metadata);
+            DatabaseDialect.requireMetadata(metadata);
           }
           schemaVerified = true;
         }

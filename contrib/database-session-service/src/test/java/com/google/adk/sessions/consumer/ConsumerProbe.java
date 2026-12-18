@@ -75,14 +75,8 @@ public final class ConsumerProbe {
               System.getenv("ADK_TEST_PASSWORD"));
       DatabaseSessionService service =
           DatabaseSessionService.builder(source).dialect(dialect).build();
-      if (migrations) service.migrate().blockingAwait();
-      else {
-        try {
-          service.migrate().blockingAwait();
-          throw new IllegalStateException();
-        } catch (SessionException expected) {
-          if (expected.getCause() != null) throw new IllegalStateException();
-        }
+      if (migrations) {
+        service.migrate().blockingAwait();
       }
       Session session =
           service.createSession("consumer-" + UUID.randomUUID(), "user").blockingGet();
@@ -100,8 +94,20 @@ public final class ConsumerProbe {
           new DatabaseSessionService(source).getSession(session.sessionKey(), null).blockingGet();
       if (restored == null
           || restored.immutableEvents().size() != 1
-          || !Boolean.TRUE.equals(restored.state().get("retained")))
+          || !Boolean.TRUE.equals(restored.state().get("retained"))) {
         throw new IllegalStateException();
+      }
+      System.out.println("ADK_CRUD_OK");
+      if (!migrations) {
+        try {
+          service.migrate().blockingAwait();
+          throw new IllegalStateException();
+        } catch (SessionException expected) {
+          if (expected.getCause() != null) {
+            throw new IllegalStateException();
+          }
+        }
+      }
       System.out.println("ADK_CONSUMER_OK dialect=" + dialect + " migrations=" + migrations);
     } catch (Exception | LinkageError failure) {
       // Never print raw URLs/passwords or nested JDBC exception messages, even on test failure.

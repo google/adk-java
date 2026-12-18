@@ -19,20 +19,60 @@ import com.google.adk.sessions.DatabaseDiagnostics.Phase;
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.Locale;
 import javax.sql.DataSource;
 
 /**
- * The places where the four engines need different SQL or a different JDBC call. Everything else in
- * {@link DatabaseSessionStore} is the same statement for all of them.
+ * Engine-specific SQL and JDBC calls for the four supported databases, plus shared schema metadata
+ * validation (kept here so {@link DatabaseSchemaMigrator} and Flyway stay unloaded on reads and
+ * writes). Everything else in {@link DatabaseSessionStore} uses the same statement for all engines.
  *
  * <p>The table definitions differ too; those are in the per-dialect migration scripts under {@code
  * com/google/adk/sessions/migration}.
  */
 final class DatabaseDialect {
+  /** Value of {@code schema_version}: the layout version, shared with the Python v1 schema. */
+  static final String SCHEMA_VERSION = "1";
+
+  /**
+   * Value of {@code adk_java_storage_format}: indicates this module created the tables and writes
+   * events in ADK Python's JSON form ({@link PythonEventFormat}). A Python v1 schema shares {@link
+   * #SCHEMA_VERSION} but lacks this marker and lacks the {@code event_sequence} column in {@code
+   * events}, so it is refused.
+   */
+  static final String STORAGE_FORMAT = "python-v1";
+
   private DatabaseDialect() {}
+
+  /**
+   * Requires both identifying rows of {@code adk_internal_metadata} to match this module's version
+   * and storage format.
+   *
+   * @param metadata key and value columns returned by {@link #metadataQuery}
+   * @throws DatabaseDiagnostics.Configuration if the marker or version is missing or unsupported
+   */
+  static void requireMetadata(ResultSet metadata) throws SQLException {
+    String format = null;
+    String version = null;
+    while (metadata.next()) {
+      switch (metadata.getString(1)) {
+        case "adk_java_storage_format" -> format = metadata.getString(2);
+        case "schema_version" -> version = metadata.getString(2);
+        default -> {}
+      }
+    }
+    if (!STORAGE_FORMAT.equals(format)) {
+      throw new DatabaseDiagnostics.Configuration(
+          "The database session schema was not created by ADK Java.");
+    }
+    if (!SCHEMA_VERSION.equals(version)) {
+      throw new DatabaseDiagnostics.Configuration(
+          "The ADK database schema version is missing or unsupported.");
+    }
+  }
 
   /**
    * The statement that reads the two rows identifying the schema: the layout version, which the

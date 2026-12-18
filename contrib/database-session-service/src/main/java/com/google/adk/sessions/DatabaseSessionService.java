@@ -43,7 +43,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <pre>{@code
  * DatabaseSessionService sessions = new DatabaseSessionService(dataSource);
- * sessions.migrate().blockingAwait(); // once, before workers start
+ * sessions.migrate().blockingAwait(); // idempotent; see migrate() for SQLite multi-process caveat
  *
  * Runner runner =
  *     Runner.builder().appName("my-app").agent(agent).sessionService(sessions).build();
@@ -126,8 +126,12 @@ public final class DatabaseSessionService implements BaseSessionService {
   }
 
   /**
-   * Migrates only this module's schema when subscribed. Run once before starting concurrent
-   * workers. Does not run application migrations or take ownership of the data source.
+   * Migrates only this module's schema when subscribed. On PostgreSQL, MySQL, and MariaDB,
+   * concurrent callers coordinate through Flyway's lock; on SQLite, Flyway takes no lock, so in-JVM
+   * calls are serialized and cross-process callers rely on SQLite's locking plus bounded retry. A
+   * narrow cross-process SQLite race remains (callback refusals are not retried), so prefer a
+   * single migration owner when multiple processes share one SQLite file. Does not run application
+   * migrations or take ownership of the data source.
    *
    * <p>The migration creates the five session tables and its own history table, {@code
    * adk_schema_history}, in the schema the data source connects to. Repeating it on an up-to-date
@@ -160,7 +164,7 @@ public final class DatabaseSessionService implements BaseSessionService {
    * Runs the opted-in migration before the first database operation of this instance. A failed
    * attempt is not remembered, so the next operation tries again.
    */
-  synchronized void initialize() {
+  private synchronized void initialize() {
     if (!initialized) {
       if (autoMigrate) {
         migrateNow();
@@ -597,9 +601,13 @@ public final class DatabaseSessionService implements BaseSessionService {
     /**
      * Enables schema migration before the first database operation; disabled by default.
      *
-     * <p>The builder and constructor remain side-effect free even when this is enabled. Arrange for
-     * one migration owner before starting workers. This flag does not coordinate bootstrap across
-     * services or processes, particularly with SQLite or non-transactional DDL.
+     * <p>The builder and constructor remain side-effect free even when this is enabled. On
+     * PostgreSQL, MySQL, and MariaDB, concurrent instances coordinate through Flyway's lock; on
+     * SQLite, Flyway takes no lock, so in-JVM calls are serialized and cross-process callers rely
+     * on SQLite's locking plus bounded retry (a narrow cross-process race remains because callback
+     * refusals are not retried; prefer a single migration owner for multi-process SQLite). On MySQL
+     * and MariaDB, a migration interrupted mid-script leaves partial tables behind that must be
+     * dropped before retrying.
      *
      * <p>Leave it off when the schema is created by {@link DatabaseSessionService#migrate()} at
      * deployment time, or by running the module's SQL yourself.

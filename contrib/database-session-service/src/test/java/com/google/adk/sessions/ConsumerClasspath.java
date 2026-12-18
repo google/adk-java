@@ -22,7 +22,9 @@ import com.google.adk.sessions.DatabaseSessionService.Dialect;
 import com.google.adk.sessions.consumer.ConsumerProbe;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -48,15 +50,20 @@ final class ConsumerClasspath {
                   "bin",
                   System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java")
               .toString();
-      ProcessBuilder builder =
-          new ProcessBuilder(
-                  executable,
-                  "-cp",
-                  classpath,
-                  ConsumerProbe.class.getName(),
-                  dialect.name(),
-                  Boolean.toString(migrations))
-              .redirectErrorStream(true);
+      List<String> command = new ArrayList<>();
+      command.add(executable);
+      if (!migrations) {
+        command.add("-Xlog:class+load=info");
+      }
+      command.addAll(
+          List.of(
+              "-cp",
+              classpath,
+              ConsumerProbe.class.getName(),
+              dialect.name(),
+              Boolean.toString(migrations)));
+      ProcessBuilder builder = new ProcessBuilder(command);
+      builder.redirectErrorStream(true);
       builder.environment().put("ADK_TEST_JDBC_URL", url);
       builder.environment().put("ADK_TEST_USERNAME", username);
       builder.environment().put("ADK_TEST_PASSWORD", password);
@@ -64,17 +71,29 @@ final class ConsumerClasspath {
       builder.environment().put("FLYWAY_URL", "jdbc:invalid:consumer-isolation-probe");
       builder.environment().put("FLYWAY_LOCATIONS", "classpath:not_an_adk_location");
       builder.environment().put("FLYWAY_CALLBACKS", "missing_callback_for_isolation_probe");
-      Process process = builder.start();
+      // Redirect to a file so verbose -Xlog:class+load output cannot fill the stdout pipe buffer.
+      Path outputFile = Files.createTempFile("adk-consumer-probe-", ".log");
+      builder.redirectOutput(outputFile.toFile());
+      Process process = null;
       try {
-        assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        process = builder.start();
+        boolean finished = process.waitFor(60, TimeUnit.SECONDS);
+        String output = Files.readString(outputFile, StandardCharsets.UTF_8);
+        assertWithMessage(output).that(finished).isTrue();
         assertWithMessage(output).that(process.exitValue()).isEqualTo(0);
         assertThat(output).contains("ADK_CONSUMER_OK");
+        if (!migrations) {
+          int crudDone = output.indexOf("ADK_CRUD_OK");
+          assertThat(crudDone).isAtLeast(0);
+          assertThat(output.substring(0, crudDone))
+              .doesNotContain("com.google.adk.sessions.DatabaseSchemaMigrator");
+        }
       } finally {
-        if (process.isAlive()) {
+        if (process != null && process.isAlive()) {
           process.destroyForcibly();
           process.waitFor(10, TimeUnit.SECONDS);
         }
+        Files.deleteIfExists(outputFile);
       }
     }
   }

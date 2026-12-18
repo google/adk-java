@@ -17,14 +17,22 @@ package com.google.adk.sessions;
 
 import com.google.adk.sessions.DatabaseDiagnostics.Phase;
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
+import com.google.common.annotations.VisibleForTesting;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.sql.DataSource;
+import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
 import org.flywaydb.core.api.MigrationInfo;
 import org.flywaydb.core.api.callback.Callback;
@@ -57,22 +65,19 @@ import org.jspecify.annotations.Nullable;
  * SQL scripts itself, and never calls {@code migrate()}, does not load it.
  */
 final class DatabaseSchemaMigrator {
-  /** Value of {@code schema_version}: the layout version, shared with the Python v1 schema. */
-  static final String SCHEMA_VERSION = "1";
-
-  /**
-   * Value of {@code adk_java_storage_format}: says that this module created the tables and writes
-   * its events in the JSON form of ADK Python; see {@link PythonEventFormat}. A schema created by
-   * ADK Python has the same {@link #SCHEMA_VERSION} but lacks this row, and its {@code events}
-   * table lacks the {@code event_sequence} column this module needs.
-   */
-  static final String STORAGE_FORMAT = "python-v1";
+  // Flyway script version for V1, distinct from DatabaseDialect.SCHEMA_VERSION (the metadata row).
+  private static final String INITIAL_SCHEMA_VERSION = "1";
+  // Serializes in-JVM SQLite attempts because Flyway takes no lock on SQLite.
+  private static final Lock sqliteMigrationLock = new ReentrantLock();
+  private static final Duration SQLITE_RETRY_BUDGET = Duration.ofSeconds(30);
+  private static final long INITIAL_SQLITE_BACKOFF_MS = 20L;
+  private static final long MAX_SQLITE_BACKOFF_MS = 250L;
+  private static final String MIGRATION_FAILURE_MESSAGE =
+      "Unable to migrate the ADK database schema; verify database and Flyway configuration. If"
+          + " another instance was migrating at the same time, call migrate() again.";
 
   /** This module's Flyway history table, kept apart from the application's. */
   private static final String HISTORY_TABLE = "adk_schema_history";
-
-  /** One retry when another instance creates {@link #HISTORY_TABLE} during Flyway's check. */
-  private static final int MAX_HISTORY_RACE_ATTEMPTS = 2;
 
   /** The tables of the session schema, all created by version 1. */
   private static final Set<String> SESSION_TABLES =
@@ -103,7 +108,8 @@ final class DatabaseSchemaMigrator {
    *       creates anything next to them. With the history table, the decision waits for Flyway's
    *       lock: an earlier migration may have stopped right after creating it, or another instance
    *       may be creating the tables at this moment, which on MySQL and MariaDB cannot be hidden in
-   *       a transaction.
+   *       a transaction. If only {@code adk_schema_history} exists and it holds a failed version 1
+   *       row, {@code repair()} removes that row before migrating.
    *   <li><b>Under Flyway's lock.</b> Version 1 is applied only when none of its tables exists yet;
    *       see {@link RefuseExistingTables}. A second instance that waited for the lock finds
    *       version 1 applied and does nothing.
@@ -115,33 +121,106 @@ final class DatabaseSchemaMigrator {
    *     schema is only partly there, or the migration itself fails
    */
   static void migrate(DataSource dataSource, Dialect dialect) {
-    for (int attempt = 1; ; attempt++) {
+    migrate(
+        dataSource,
+        dialect,
+        SQLITE_RETRY_BUDGET,
+        sqliteMigrationLock,
+        DatabaseSchemaMigrator::sleepBeforeRetry);
+  }
+
+  @VisibleForTesting
+  static void migrate(
+      DataSource dataSource, Dialect dialect, Duration sqliteRetryBudget, Lock sqliteLock) {
+    migrate(
+        dataSource,
+        dialect,
+        sqliteRetryBudget,
+        sqliteLock,
+        DatabaseSchemaMigrator::sleepBeforeRetry);
+  }
+
+  @VisibleForTesting
+  static void migrate(
+      DataSource dataSource,
+      Dialect dialect,
+      Duration sqliteRetryBudget,
+      Lock sqliteLock,
+      RetrySleeper retrySleeper) {
+    boolean sqlite = dialect == Dialect.SQLITE;
+    long deadlineNanos = sqlite ? System.nanoTime() + sqliteRetryBudget.toNanos() : 0L;
+    int sqliteAttempt = 0;
+    boolean retriedHistoryRace = false;
+    @Nullable Throwable lastConflict = null;
+    for (; ; ) {
+      if (sqlite) {
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        try {
+          if (remainingNanos <= 0 || !sqliteLock.tryLock(remainingNanos, TimeUnit.NANOSECONDS)) {
+            throw DatabaseDiagnostics.failure(
+                "migrate",
+                Phase.MIGRATION,
+                dialect,
+                MIGRATION_FAILURE_MESSAGE,
+                lastConflict != null
+                    ? lastConflict
+                    : new TimeoutException("Timed out waiting for SQLite migration lock."));
+          }
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw DatabaseDiagnostics.failure(
+              "migrate",
+              Phase.SCHEMA,
+              dialect,
+              "Interrupted while waiting to migrate the ADK database schema.",
+              interrupted);
+        }
+      }
       Phase phase = Phase.SCHEMA;
       boolean hadHistory = false;
+      @Nullable Throwable conflict = null;
+      Phase conflictPhase = Phase.MIGRATION;
+      long remainingMs = 0L;
       try {
-        hadHistory = refuseForeignTables(dataSource, dialect).contains(HISTORY_TABLE);
+        Set<String> existing = refuseForeignTables(dataSource, dialect);
+        hadHistory = existing.contains(HISTORY_TABLE);
+        boolean historyOnly = existing.equals(Set.of(HISTORY_TABLE));
         phase = Phase.MIGRATION;
         // The class loader of this module, so that the scripts are found in its jar whatever the
         // thread's context class loader is.
-        new FluentConfiguration(DatabaseSchemaMigrator.class.getClassLoader())
-            .dataSource(dataSource)
-            .locations(
-                "classpath:com/google/adk/sessions/migration/"
-                    + dialect.name().toLowerCase(Locale.ROOT))
-            .table(HISTORY_TABLE)
-            // Without a baseline Flyway refuses a schema that has tables but no history table,
-            // which is what an application's own database looks like on the first run.
-            .baselineOnMigrate(true)
-            .baselineVersion("0")
-            // This module must never be able to drop the tables of the schema it shares.
-            .cleanDisabled(true)
-            .failOnMissingLocations(true)
-            .validateMigrationNaming(true)
-            .callbacks(new RefuseExistingTables())
-            // An empty list of loggers keeps Flyway quiet; its own log lines include the JDBC URL.
-            .loggers(new String[0])
-            .load()
-            .migrate();
+        Flyway flyway =
+            new FluentConfiguration(DatabaseSchemaMigrator.class.getClassLoader())
+                .dataSource(dataSource)
+                .locations(
+                    "classpath:com/google/adk/sessions/migration/"
+                        + dialect.name().toLowerCase(Locale.ROOT))
+                .table(HISTORY_TABLE)
+                // Without a baseline Flyway refuses a schema that has tables but no history table,
+                // which is what an application's own database looks like on the first run.
+                .baselineOnMigrate(true)
+                .baselineVersion("0")
+                // This module must never be able to drop the tables of the schema it shares.
+                .cleanDisabled(true)
+                .failOnMissingLocations(true)
+                .validateMigrationNaming(true)
+                .callbacks(new RefuseExistingTables())
+                // An empty list of loggers keeps Flyway quiet; its own log lines include the JDBC
+                // URL.
+                .loggers(new String[0])
+                .load();
+        if (historyOnly && hasFailedInitialMigration(flyway)) {
+          try {
+            flyway.repair();
+          } catch (RuntimeException e) {
+            // Another caller cleared the failed V1 while keeping history; migrate() re-checks.
+            if (refusal(e) == null
+                || !historyTableExists(dataSource)
+                || hasFailedInitialMigration(flyway)) {
+              throw e;
+            }
+          }
+        }
+        flyway.migrate();
         phase = Phase.SCHEMA;
         // On a new connection, as the service will use: a data source that hands out private
         // in-memory databases would have migrated one that nobody can reach afterwards.
@@ -159,24 +238,45 @@ final class DatabaseSchemaMigrator {
           throw new SessionException(refusal.getMessage());
         }
         // Flyway skips re-checking history before baselining; retry once another caller creates it.
-        if (attempt < MAX_HISTORY_RACE_ATTEMPTS
+        if (!retriedHistoryRace
             && phase == Phase.MIGRATION
             && !hadHistory
             && e.getClass() == FlywayException.class
             && e.getCause() == null
             && historyTableExists(dataSource)) {
+          retriedHistoryRace = true;
           continue;
         }
+        remainingMs = sqlite ? (deadlineNanos - System.nanoTime()) / 1_000_000L : 0L;
+        if (sqlite && remainingMs > 0 && DatabaseDiagnostics.concurrencyConflict(e, dialect)) {
+          lastConflict = e;
+          conflict = e;
+          conflictPhase = phase;
+        } else {
+          throw DatabaseDiagnostics.failure(
+              "migrate",
+              phase,
+              dialect,
+              phase == Phase.SCHEMA
+                  ? "Unable to verify ADK schema ownership before or after migration."
+                  : MIGRATION_FAILURE_MESSAGE,
+              e);
+        }
+      } finally {
+        if (sqlite) {
+          sqliteLock.unlock();
+        }
+      }
+      // Sleep outside try/finally so sqliteLock is released before backing off.
+      if (conflict != null && !retrySleeper.sleep(++sqliteAttempt, remainingMs)) {
         throw DatabaseDiagnostics.failure(
             "migrate",
-            phase,
+            conflictPhase,
             dialect,
-            phase == Phase.SCHEMA
+            conflictPhase == Phase.SCHEMA
                 ? "Unable to verify ADK schema ownership before or after migration."
-                : "Unable to migrate the ADK database schema; verify database and Flyway"
-                    + " configuration. If another instance was migrating at the same time, call"
-                    + " migrate() again.",
-            e);
+                : MIGRATION_FAILURE_MESSAGE,
+            conflict);
       }
     }
   }
@@ -187,6 +287,33 @@ final class DatabaseSchemaMigrator {
       return existingTables(connection).contains(HISTORY_TABLE);
     } catch (SQLException | RuntimeException ignored) {
       // Preserve the original migration failure instead of masking it with a probe error.
+      return false;
+    }
+  }
+
+  private static boolean hasFailedInitialMigration(Flyway flyway) {
+    for (MigrationInfo info : flyway.info().all()) {
+      if (info.getState().isFailed()
+          && info.getVersion() != null
+          && INITIAL_SCHEMA_VERSION.equals(info.getVersion().getVersion())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @VisibleForTesting
+  static boolean sleepBeforeRetry(int attempt, long remainingMs) {
+    long base = Math.min(INITIAL_SQLITE_BACKOFF_MS * attempt, MAX_SQLITE_BACKOFF_MS);
+    long delayMs = base + ThreadLocalRandom.current().nextLong(base + 1);
+    if (delayMs >= remainingMs) {
+      return false;
+    }
+    try {
+      Thread.sleep(delayMs);
+      return true;
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
       return false;
     }
   }
@@ -257,7 +384,7 @@ final class DatabaseSchemaMigrator {
     try (Statement statement = connection.createStatement();
         ResultSet metadata = statement.executeQuery(DatabaseDialect.metadataQuery(dialect))) {
       // A Python V1 schema has the same version but no Java storage-format marker.
-      requireMetadata(metadata);
+      DatabaseDialect.requireMetadata(metadata);
     }
     if (!existing.equals(TABLES)) {
       throw new DatabaseDiagnostics.Configuration(
@@ -302,19 +429,30 @@ final class DatabaseSchemaMigrator {
     return null;
   }
 
+  @VisibleForTesting
+  @FunctionalInterface
+  interface RetrySleeper {
+    boolean sleep(int attempt, long remainingMs);
+  }
+
   /**
-   * Refuses version 1 when any of the tables it creates exists already. Flyway calls it on its
-   * migration connection, under the lock that it holds while it applies migrations, after it has
-   * read the history again. Its exception stops the migration before the script runs, and Flyway
-   * records no failed migration for it.
+   * Refuses version 1 when any of the tables it creates exists already, and refuses repair when
+   * partial session tables remain. Flyway calls {@code BEFORE_EACH_MIGRATE} on its migration
+   * connection under its schema-history lock, while {@code BEFORE_REPAIR} runs just before history
+   * cleanup without holding that lock (narrowing the race window). Its exception stops the
+   * migration or repair before the script or history cleanup runs, and Flyway records no failed
+   * migration for it.
    *
    * <p>Such tables are someone else's that appeared after the check before Flyway, or the remains
    * of a version 1 that stopped half way without a record in the history, which is possible on
-   * MySQL and MariaDB; either way they are not adopted.
+   * MySQL and MariaDB; either way they are not adopted and any failed history row is preserved.
    */
   private static final class RefuseExistingTables implements Callback {
     @Override
     public boolean supports(Event event, @Nullable Context context) {
+      if (event == Event.BEFORE_REPAIR) {
+        return true;
+      }
       if (event != Event.BEFORE_EACH_MIGRATE) {
         return false;
       }
@@ -325,7 +463,7 @@ final class DatabaseSchemaMigrator {
       MigrationInfo migration = context.getMigrationInfo();
       return migration != null
           && migration.getVersion() != null
-          && SCHEMA_VERSION.equals(migration.getVersion().getVersion());
+          && INITIAL_SCHEMA_VERSION.equals(migration.getVersion().getVersion());
     }
 
     @Override
@@ -351,35 +489,6 @@ final class DatabaseSchemaMigrator {
     @Override
     public String getCallbackName() {
       return "adk-session-schema-refuse-existing-tables";
-    }
-  }
-
-  /**
-   * Requires both identifying rows of {@code adk_internal_metadata} to have the values this version
-   * writes. The store calls it in its first transaction, with the rows read inside that
-   * transaction.
-   *
-   * @param metadata key and value columns, as selected by {@link DatabaseDialect#metadataQuery}
-   * @throws DatabaseDiagnostics.Configuration if the Java marker is missing or different, or the
-   *     layout version is not the supported one
-   */
-  static void requireMetadata(ResultSet metadata) throws SQLException {
-    String format = null;
-    String version = null;
-    while (metadata.next()) {
-      switch (metadata.getString(1)) {
-        case "adk_java_storage_format" -> format = metadata.getString(2);
-        case "schema_version" -> version = metadata.getString(2);
-        default -> {}
-      }
-    }
-    if (!STORAGE_FORMAT.equals(format)) {
-      throw new DatabaseDiagnostics.Configuration(
-          "The database session schema was not created by ADK Java.");
-    }
-    if (!SCHEMA_VERSION.equals(version)) {
-      throw new DatabaseDiagnostics.Configuration(
-          "The ADK database schema version is missing or unsupported.");
     }
   }
 }

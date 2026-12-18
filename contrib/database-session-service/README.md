@@ -90,16 +90,23 @@ DatabaseSessionService sessions = new DatabaseSessionService(ownerDataSource);
 sessions.migrate().blockingAwait();
 ```
 
-`migrate()` can be repeated; on an up-to-date schema it changes nothing.
-Instances may call it at the same time: one of them creates the tables, the
-others find them created. A first migration that stopped before its tables
-were created, or on PostgreSQL and SQLite before it committed, can be repeated
-as well. On MySQL and MariaDB, whose DDL is not transactional, a migration that
-stopped after creating some of its tables leaves them behind; they are refused
-and have to be dropped first. A service built with `.autoMigrate(true)` runs
-it before its first operation instead. Migrations use only the ADK migration
-locations and `adk_schema_history`; they neither scan application migrations
-nor adopt foreign or partial tables.
+`migrate()` can be repeated; on an up-to-date schema it changes nothing. On
+PostgreSQL, MySQL, and MariaDB, instances may call it at the same time: one of
+them creates the tables, the others coordinate through Flyway's lock and find
+them created. On SQLite, Flyway takes no lock, so in-JVM calls are serialized
+and cross-process callers rely on SQLite's locking plus bounded retry; a narrow
+cross-process race remains (callback refusals are not retried), so prefer a
+single migration owner when multiple processes share one SQLite file. A first
+migration that stopped before its tables were created, or on PostgreSQL and
+SQLite before it committed, can be repeated as well. On MySQL and MariaDB, whose
+DDL is not transactional, a migration that stopped after creating some of its
+tables leaves them behind along with a failed entry in `adk_schema_history`;
+drop the partial session tables (and optionally `adk_schema_history`), then call
+`migrate()` again (it repairs a failed version 1 entry automatically when no
+session tables remain). A service built with `.autoMigrate(true)` runs it before
+its first operation instead. Migrations use only the ADK migration locations and
+`adk_schema_history`; they neither scan application migrations nor adopt foreign
+or partial tables.
 
 Or run the schema script yourself, as the owner. There is one per database, in
 this repository under
