@@ -29,6 +29,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import io.modelcontextprotocol.client.McpAsyncClient;
 import io.modelcontextprotocol.client.transport.ServerParameters;
+import io.modelcontextprotocol.spec.McpSchema.ListToolsResult;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
@@ -201,68 +202,61 @@ public class McpAsyncToolset implements BaseToolset {
   }
 
   private Mono<List<McpAsyncTool>> initTools() {
-    return Mono.defer(
-            () -> {
-              McpAsyncClient mcpSession = this.mcpSessionManager.createAsyncSession();
-              return mcpSession
-                  .initialize()
-                  .doOnSuccess(
-                      initResult -> logger.debug("Initialize Client Result: {}", initResult))
-                  .thenReturn(mcpSession);
-            })
-        .flatMap(
-            mcpSession ->
-                mcpSession
-                    .listTools()
-                    .map(
-                        toolsResponse ->
-                            toolsResponse.tools().stream()
-                                .map(
-                                    tool ->
-                                        new McpAsyncTool(
-                                            tool,
-                                            mcpSession, // move mcpSession to McpAsyncTool
-                                            this.mcpSessionManager,
-                                            this.objectMapper,
-                                            this.callToolResultMapper))
-                                .toList()))
+    return Mono.defer(() -> {
+          McpAsyncClient mcpSession = this.mcpSessionManager.createAsyncSession();
+          return mcpSession
+              .initialize()
+              .doOnSuccess(initResult -> logger.debug("Initialize Client Result: {}", initResult))
+              .thenReturn(mcpSession);
+        })
+        .flatMap(mcpSession ->
+            mcpSession.listTools().map(toolsResponse -> createTools(mcpSession, toolsResponse)))
         .retryWhen(
-            RetrySpec.from(
-                retrySignal ->
-                    retrySignal.flatMap(
-                        signal -> {
-                          Throwable err = signal.failure();
-                          if (err instanceof IllegalArgumentException) {
-                            // This could happen if parameters for tool loading are somehow
-                            // invalid.
-                            // This is likely a fatal error and should not be retried.
-                            logger.error("Invalid argument encountered during tool loading.", err);
-                            return Mono.error(
-                                new McpToolsetException.McpToolLoadingException(
-                                    "Invalid argument encountered during tool loading.", err));
-                          }
-                          long totalRetries = signal.totalRetries();
-                          logger.error(
-                              "Unexpected error during tool loading, retry attempt "
-                                  + (totalRetries + 1),
-                              err);
-                          if (totalRetries < MAX_RETRIES) {
-                            logger.info(
-                                "Reinitializing MCP session before next retry for unexpected"
-                                    + " error.");
-                            return Mono.just(err).delayElement(RETRY_DELAY);
-                          } else {
-                            logger.error(
-                                "Failed to load tools after multiple retries due to unexpected"
-                                    + " error.",
-                                err);
-                            return Mono.error(
-                                new McpToolsetException.McpToolLoadingException(
-                                    "Failed to load tools after multiple retries due to unexpected"
-                                        + " error.",
-                                    err));
-                          }
-                        })));
+            RetrySpec.from(retrySignal ->
+                retrySignal.flatMap(signal -> {
+                  Throwable err = signal.failure();
+                  if (err instanceof IllegalArgumentException) {
+                    // This could happen if parameters for tool loading are somehow
+                    // invalid.
+                    // This is likely a fatal error and should not be retried.
+                    logger.error("Invalid argument encountered during tool loading.", err);
+                    return Mono.error(
+                        new McpToolsetException.McpToolLoadingException(
+                            "Invalid argument encountered during tool loading.", err));
+                  }
+                  long totalRetries = signal.totalRetries();
+                  logger.error(
+                      "Unexpected error during tool loading, retry attempt " + (totalRetries + 1),
+                      err);
+                  if (totalRetries < MAX_RETRIES) {
+                    logger.info(
+                        "Reinitializing MCP session before next retry for unexpected" + " error.");
+                    return Mono.just(err).delayElement(RETRY_DELAY);
+                  } else {
+                    logger.error(
+                        "Failed to load tools after multiple retries due to unexpected" + " error.",
+                        err);
+                    return Mono.error(
+                        new McpToolsetException.McpToolLoadingException(
+                            "Failed to load tools after multiple retries due to unexpected"
+                                + " error.",
+                            err));
+                  }
+                })));
+  }
+
+  private List<McpAsyncTool> createTools(McpAsyncClient mcpSession, ListToolsResult response) {
+    McpSessionHolder<McpAsyncClient> sessionHolder = new McpSessionHolder<>(mcpSession);
+    return response.tools().stream()
+        .map(tool ->
+            new McpAsyncTool(
+                tool,
+                sessionHolder,
+                this.mcpSessionManager,
+                this.objectMapper,
+                this.callToolResultMapper,
+                AbstractMcpTool.LIVENESS_PROBE_TIMEOUT))
+        .toList();
   }
 
   @Override
@@ -270,23 +264,30 @@ public class McpAsyncToolset implements BaseToolset {
     Mono<List<McpAsyncTool>> tools = this.mcpTools.getAndSet(null);
     if (tools != null) {
       tools
-          .flatMapIterable(it -> it)
-          .flatMap(
-              it ->
-                  it.mcpSession
-                      .closeGracefully()
-                      .onErrorResume(
-                          e -> {
-                            logger.error("Failed to close MCP session", e);
-                            // We don't throw an exception here, as closing is a cleanup operation
-                            // and
-                            // failing to close shouldn't prevent the program from continuing (or
-                            // exiting).
-                            // However, we log the error for debugging purposes.
-                            return Mono.empty();
-                          }))
+          .flatMapIterable(McpAsyncToolset::closeSessionHolder)
+          .flatMap(session ->
+              session
+                  .closeGracefully()
+                  .onErrorResume(e -> {
+                    logger.error("Failed to close MCP session", e);
+                    // We don't throw an exception here, as closing is a cleanup operation
+                    // and
+                    // failing to close shouldn't prevent the program from continuing (or
+                    // exiting).
+                    // However, we log the error for debugging purposes.
+                    return Mono.empty();
+                  }))
           .doOnComplete(() -> logger.debug("MCP session closed successfully."))
           .subscribe();
     }
+  }
+
+  // Stops the tools from replacing their session, and returns the sessions they used.
+  private static ImmutableList<McpAsyncClient> closeSessionHolder(List<McpAsyncTool> tools) {
+    if (tools.isEmpty()) {
+      return ImmutableList.of();
+    }
+    McpSessionHolder<McpAsyncClient> holder = tools.get(0).sessionHolder();
+    return holder != null ? holder.close() : ImmutableList.of();
   }
 }
