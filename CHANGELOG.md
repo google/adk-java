@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.0.1](https://github.com/google/adk-java/compare/v2.0.0...v2.0.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **models:** warn when the stream aggregator drops a different call ([467437a](https://github.com/google/adk-java/commit/467437a06c9cd3b18e5b01ae160d06afa86569d8))
+* **sessions:** fix appendEvent stale tracking, missing-session error, and delta snapshot ([4e98c7b](https://github.com/google/adk-java/commit/4e98c7b58a5cdf627cafe8af434b15249bcb30ba))
+* **sessions:** fix protobuf Duration codec in PythonEventFormat ([ef5a123](https://github.com/google/adk-java/commit/ef5a1237c0a70a36d454ab387958bdd26b2fa55b))
+* **sessions:** fix SQLite concurrent migrate, failed V1 recovery, and lazy migrator loading ([041b902](https://github.com/google/adk-java/commit/041b9023d63908474dcd3e11389d4517147d4910))
+* **sessions:** redact DEBUG failure logs and remove hot-path store lock ([dfd384f](https://github.com/google/adk-java/commit/dfd384f92ef94c3982f5bb4fb13569b2333c2af9))
+* **sessions:** retry Flyway baselineOnMigrate history-table creation race ([0ad194b](https://github.com/google/adk-java/commit/0ad194b2a46e4e15414392ccc2d77e5f0f8ee3d7))
+* **skills:** discover resources in executable JAR classpaths ([dc89397](https://github.com/google/adk-java/commit/dc89397d2cf6c5585c79f7da1d6976c5bd61b1a3)), closes [#1895](https://github.com/google/adk-java/issues/1895)
+* **spring-ai:** preserve reasoning content across model turns ([a4cab42](https://github.com/google/adk-java/commit/a4cab42d3a09446fb5421aa9bae5eb066062c6b7))
+* **tokt:** keep name-derived live capabilities on Java models ([e932a95](https://github.com/google/adk-java/commit/e932a9519eb75ed9bdf5e806f40113aa51fdb6b9))
+* treat Gemini names without a version number as current models ([e388bd0](https://github.com/google/adk-java/commit/e388bd0d47589fb80b77574df3d866e8818c4e5f))
+* write few-shot examples the way ADK Python does ([9218108](https://github.com/google/adk-java/commit/92181083949da9bdb71a632b5815ad6913b3cdf1))
+
 ## [2.0.0](https://github.com/google/adk-java/compare/v1.16.0...v2.0.0) (2026-12-11)
 
 
