@@ -2596,6 +2596,13 @@ class KtRunnerInteropTest {
         .inputAudioTranscription(
           GenaiAudioTranscriptionConfig.builder().languageCodes(listOf("pl-PL")).build()
         )
+        .realtimeInputConfig(
+          GenaiRealtimeInputConfig.builder()
+            .automaticActivityDetection(
+              GenaiAutomaticActivityDetection.builder().silenceDurationMs(500).build()
+            )
+            .build()
+        )
         .build()
     val events = liveJavaRunner(model).runLive("u", "s", queue, config).test()
 
@@ -2612,6 +2619,8 @@ class KtRunnerInteropTest {
     assertThat(liveConfig.inputAudioTranscription).isNotNull()
     assertThat(liveConfig.inputAudioTranscription?.languageCodes).containsExactly("pl-PL")
     assertThat(liveConfig.outputAudioTranscription).isNull()
+    assertThat(liveConfig.realtimeInputConfig?.automaticActivityDetection?.silenceDurationMs)
+      .isEqualTo(500)
   }
 
   @Test
@@ -2815,6 +2824,22 @@ class KtRunnerInteropTest {
   }
 
   @Test
+  fun runConfigFromJavaLive_rejectsInterimTranscriptTimestamps() {
+    val config =
+      JavaRunConfig.builder()
+        .realtimeInputConfig(
+          GenaiRealtimeInputConfig.builder().interimTranscriptTimestampEnabled(true).build()
+        )
+        .build()
+
+    val failure = assertFailsWith<IllegalArgumentException> { RunConfigCodec.fromJavaLive(config) }
+
+    assertThat(failure)
+      .hasMessageThat()
+      .contains("realtimeInputConfig.interimTranscriptTimestampEnabled")
+  }
+
+  @Test
   fun runConfigToJava_bidiWithLiveSettings_showsLiveSettings() {
     val kt =
       KtRunConfig(
@@ -2825,6 +2850,11 @@ class KtRunnerInteropTest {
             speechConfig = ktSpeechConfig(),
             outputAudioTranscription = ktTranscriptionConfig(),
             inputAudioTranscription = KtAudioTranscriptionConfig(languageCodes = listOf("de-DE")),
+            realtimeInputConfig =
+              KtRealtimeInputConfig(
+                automaticActivityDetection = KtAutomaticActivityDetection(silenceDurationMs = 500),
+                activityHandling = KtActivityHandling.NO_INTERRUPTION,
+              ),
           ),
       )
 
@@ -2837,6 +2867,10 @@ class KtRunnerInteropTest {
     assertThat(java.outputAudioTranscription()).isEqualTo(genaiTranscriptionConfig())
     assertThat(java.inputAudioTranscription())
       .isEqualTo(GenaiAudioTranscriptionConfig.builder().languageCodes(listOf("de-DE")).build())
+    assertEquals(
+      kt.live.realtimeInputConfig,
+      RunConfigCodec.fromJavaLive(java).live.realtimeInputConfig,
+    )
   }
 
   @Test
