@@ -23,6 +23,7 @@ import static java.util.stream.Collectors.toCollection;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
+import com.google.adk.codeexecutors.BaseCodeExecutor;
 import com.google.adk.codeexecutors.BuiltInCodeExecutor;
 import com.google.adk.codeexecutors.CodeExecutionUtils;
 import com.google.adk.codeexecutors.CodeExecutionUtils.CodeExecutionInput;
@@ -113,7 +114,8 @@ public final class CodeExecution {
             RequestProcessor.RequestProcessingResult.create(llmRequest, ImmutableList.of()));
       }
 
-      if (llmAgent.codeExecutor().get() instanceof BuiltInCodeExecutor builtInCodeExecutor) {
+      BaseCodeExecutor baseCodeExecutor = llmAgent.codeExecutor().get();
+      if (baseCodeExecutor instanceof BuiltInCodeExecutor builtInCodeExecutor) {
         var llmRequestBuilder = llmRequest.toBuilder();
         builtInCodeExecutor.processLlmRequest(llmRequestBuilder);
         LlmRequest updatedLlmRequest = llmRequestBuilder.build();
@@ -121,36 +123,33 @@ public final class CodeExecution {
             RequestProcessor.RequestProcessingResult.create(updatedLlmRequest, ImmutableList.of()));
       }
 
-      Flowable<Event> preprocessorEvents = runPreProcessor(invocationContext, llmRequest);
+      List<Content> mutableContents = new ArrayList<>(llmRequest.contents());
+      Flowable<Event> preprocessorEvents = runPreProcessor(invocationContext, mutableContents);
 
-      // Convert the code execution parts to text parts.
-      final LlmRequest finalLlmRequest =
-          llmAgent
-              .codeExecutor()
-              .map(
-                  baseCodeExecutor -> {
-                    List<String> delimiters =
-                        !baseCodeExecutor.codeBlockDelimiters().isEmpty()
-                            ? baseCodeExecutor.codeBlockDelimiters().get(0)
-                            : ImmutableList.of("", "");
-                    ImmutableList<Content> updatedContents =
-                        llmRequest.contents().stream()
-                            .map(
-                                content ->
-                                    CodeExecutionUtils.convertCodeExecutionParts(
-                                        content,
-                                        delimiters,
-                                        baseCodeExecutor.executionResultDelimiters()))
-                            .collect(toImmutableList());
-                    return llmRequest.toBuilder().contents(updatedContents).build();
-                  })
-              .orElse(llmRequest);
+      // Convert code execution parts after preprocessing finishes so inline-file replacements,
+      // injected preprocessing code, and execution results are all included in the final request.
       return preprocessorEvents
           .toList()
           .map(
-              events ->
-                  RequestProcessor.RequestProcessingResult.create(
-                      finalLlmRequest, ImmutableList.copyOf(events)));
+              events -> {
+                List<String> delimiters =
+                    !baseCodeExecutor.codeBlockDelimiters().isEmpty()
+                        ? baseCodeExecutor.codeBlockDelimiters().get(0)
+                        : ImmutableList.of("", "");
+                ImmutableList<Content> updatedContents =
+                    mutableContents.stream()
+                        .map(
+                            content ->
+                                CodeExecutionUtils.convertCodeExecutionParts(
+                                    content,
+                                    delimiters,
+                                    baseCodeExecutor.executionResultDelimiters()))
+                        .collect(toImmutableList());
+                LlmRequest finalLlmRequest =
+                    llmRequest.toBuilder().contents(updatedContents).build();
+                return RequestProcessor.RequestProcessingResult.create(
+                    finalLlmRequest, ImmutableList.copyOf(events));
+              });
     }
   }
 
@@ -173,7 +172,7 @@ public final class CodeExecution {
   }
 
   private static Flowable<Event> runPreProcessor(
-      InvocationContext invocationContext, LlmRequest llmRequest) {
+      InvocationContext invocationContext, List<Content> contents) {
     if (!(invocationContext.agent() instanceof LlmAgent llmAgent)) {
       return Flowable.empty();
     }
@@ -199,7 +198,7 @@ public final class CodeExecution {
       return Flowable.empty();
     }
 
-    List<File> allInputFiles = extractAndReplaceInlineFiles(codeExecutorContext, llmRequest);
+    List<File> allInputFiles = extractAndReplaceInlineFiles(codeExecutorContext, contents);
 
     var processedFileNames = new HashSet<>(codeExecutorContext.getProcessedFileNames());
     ImmutableList<File> filesToProcess =
@@ -224,7 +223,7 @@ public final class CodeExecution {
                           CodeExecutionUtils.buildExecutableCodePart(codeStr))
                       .build();
 
-              llmRequest.contents().add(codeContent);
+              contents.add(codeContent);
               Event codeEvent =
                   Event.builder()
                       .id(invocationContext.newUuid())
@@ -260,12 +259,10 @@ public final class CodeExecution {
                       })
                   .doOnNext(
                       executionResultEvent ->
-                          llmRequest
-                              .contents()
-                              .add(
-                                  executionResultEvent
-                                      .content()
-                                      .orElseGet(() -> Content.builder().build())))
+                          contents.add(
+                              executionResultEvent
+                                  .content()
+                                  .orElseGet(() -> Content.builder().build())))
                   .map(executionResultEvent -> ImmutableList.of(codeEvent, executionResultEvent))
                   .flatMap(Flowable::fromIterable);
             });
@@ -344,13 +341,13 @@ public final class CodeExecution {
   }
 
   private static List<File> extractAndReplaceInlineFiles(
-      CodeExecutorContext codeExecutorContext, LlmRequest llmRequest) {
+      CodeExecutorContext codeExecutorContext, List<Content> contents) {
     List<File> allInputFiles = new ArrayList<>(codeExecutorContext.getInputFiles());
     Set<String> savedFileNames =
         allInputFiles.stream().map(File::name).collect(toCollection(HashSet::new));
 
-    for (int i = 0; i < llmRequest.contents().size(); i++) {
-      Content content = llmRequest.contents().get(i);
+    for (int i = 0; i < contents.size(); i++) {
+      Content content = contents.get(i);
       if (content.role().isEmpty()
           || !Objects.equals(content.role().get(), Role.USER)
           || content.parts().isEmpty()) {
@@ -392,7 +389,7 @@ public final class CodeExecution {
 
       if (modified) {
         Content newContent = content.toBuilder().parts(newParts).build();
-        llmRequest.contents().set(i, newContent);
+        contents.set(i, newContent);
       }
     }
     return allInputFiles;
