@@ -259,7 +259,7 @@ class JavaLlmConnectionToKtTest {
         listOf(
           KtContent(role = "user", parts = emptyList()) to false,
           KtContent(role = "user", parts = listOf(call)) to false,
-          KtContent(role = "user", parts = listOf(answer, KtPart(text = "x"))) to false,
+          KtContent(role = "user", parts = listOf(answer, KtPart(text = "x"))) to true,
           KtContent(role = "user", parts = listOf(answer)) to true,
         )) {
         assertFailsWith<IllegalArgumentException> { connection.sendContent(content, partial) }
