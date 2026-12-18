@@ -626,6 +626,97 @@ public final class ComputerUseToolsetTest {
   }
 
   @Test
+  public void processLlmRequest_unnumberedCurrentModel_excludesUnimplementedActions() {
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-flash-latest");
+
+    toolset.processLlmRequest(builder, toolContext).blockingAwait();
+
+    assertThat(
+            builder
+                .build()
+                .config()
+                .get()
+                .tools()
+                .get()
+                .get(0)
+                .computerUse()
+                .get()
+                .excludedPredefinedFunctions()
+                .get())
+        .contains("double_click");
+  }
+
+  @Test
+  public void processLlmRequest_legacyUnnumberedModel_excludesNothing() {
+    LlmRequest.Builder builder = LlmRequest.builder().model("gemini-pro");
+
+    toolset.processLlmRequest(builder, toolContext).blockingAwait();
+
+    assertThat(
+            builder
+                .build()
+                .config()
+                .get()
+                .tools()
+                .get()
+                .get(0)
+                .computerUse()
+                .get()
+                .excludedPredefinedFunctions())
+        .isEmpty();
+  }
+
+  @Test
+  public void processLlmRequest_pathPrefixedGemini3Model_excludesUnimplementedActions() {
+    for (String model :
+        ImmutableList.of(
+            "models/gemini-3.8-flash",
+            "projects/p/locations/global/publishers/google/models/gemini-3.8-flash")) {
+      LlmRequest.Builder builder = LlmRequest.builder().model(model);
+
+      toolset.processLlmRequest(builder, toolContext).blockingAwait();
+
+      assertThat(
+              builder
+                  .build()
+                  .config()
+                  .get()
+                  .tools()
+                  .get()
+                  .get(0)
+                  .computerUse()
+                  .get()
+                  .excludedPredefinedFunctions()
+                  .get())
+          .contains("double_click");
+    }
+  }
+
+  @Test
+  public void processLlmRequest_malformedGemini3Path_excludesNothing() {
+    for (String model :
+        ImmutableList.of(
+            "projects/x/models/gemini-3.8-flash", "models/gemini-flash-latest/gemini-3")) {
+      LlmRequest.Builder builder = LlmRequest.builder().model(model);
+
+      toolset.processLlmRequest(builder, toolContext).blockingAwait();
+
+      assertThat(
+              builder
+                  .build()
+                  .config()
+                  .get()
+                  .tools()
+                  .get()
+                  .get(0)
+                  .computerUse()
+                  .get()
+                  .excludedPredefinedFunctions())
+          .isEmpty();
+    }
+  }
+
+  @Test
   public void runAsync_safetyDecisionRequiresConfirmation_runsActionOnlyAfterApproval() {
     TestLlm testLlm =
         createTestLlm(

@@ -561,7 +561,7 @@ public final class OutputSchemaTest {
             new RenamedLlm("models/gemini-2.5-flash", testLlm)
                 .capabilities()
                 .outputSchemaAndTools())
-        .isTrue();
+        .isFalse();
     assertThat(new RenamedLlm("my-model", testLlm).capabilities().outputSchemaAndTools()).isTrue();
   }
 

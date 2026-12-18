@@ -40,7 +40,7 @@ final class FakeLiveModel extends Gemini {
   final List<LlmRequest> connectRequests = new CopyOnWriteArrayList<>();
 
   FakeLiveModel() {
-    super("gemini-live-test", "test-api-key");
+    super("gemini-live-2.5-flash", "test-api-key");
   }
 
   @Override

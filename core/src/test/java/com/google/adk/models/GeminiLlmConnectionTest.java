@@ -841,6 +841,33 @@ public final class GeminiLlmConnectionTest {
   }
 
   @Test
+  public void sendRealtime_gemini4LiveTranslate_sendsAudioInItsOwnField() {
+    Blob audio = Blob.builder().mimeType("audio/pcm;rate=16000").data(new byte[] {1}).build();
+    try (LiveConnectionFixture fixture = new LiveConnectionFixture("gemini-4-live-translate")) {
+      fixture.connection.sendRealtime(audio).test().awaitDone(5, TimeUnit.SECONDS).assertComplete();
+
+      assertThat(fixture.transport.realtimeInputs)
+          .containsExactly(LiveSendRealtimeInputParameters.builder().audio(audio).build());
+    }
+  }
+
+  @Test
+  public void sendRealtime_unnumberedCurrentLive_sendsAudioAndVideoInTheirOwnFields() {
+    Blob audio = Blob.builder().mimeType("audio/pcm;rate=16000").data(new byte[] {1}).build();
+    Blob frame = Blob.builder().mimeType("image/jpeg").data(new byte[] {2}).build();
+    try (LiveConnectionFixture fixture = new LiveConnectionFixture("gemini-flash-live-preview")) {
+      fixture.connection.sendRealtime(audio).test().awaitDone(5, TimeUnit.SECONDS).assertComplete();
+      fixture.connection.sendRealtime(frame).test().awaitDone(5, TimeUnit.SECONDS).assertComplete();
+
+      assertThat(fixture.transport.realtimeInputs)
+          .containsExactly(
+              LiveSendRealtimeInputParameters.builder().audio(audio).build(),
+              LiveSendRealtimeInputParameters.builder().video(frame).build())
+          .inOrder();
+    }
+  }
+
+  @Test
   public void sendRealtime_gemini3xLiveAndNoAudioOrImageMimeType_sendsNothing() {
     try (LiveConnectionFixture fixture = new LiveConnectionFixture("gemini-3.8-live")) {
       fixture
@@ -863,7 +890,7 @@ public final class GeminiLlmConnectionTest {
   @Test
   public void sendRealtime_olderLiveModel_sendsMedia() {
     Blob frame = Blob.builder().mimeType("image/jpeg").data(new byte[] {2}).build();
-    try (LiveConnectionFixture fixture = new LiveConnectionFixture()) {
+    try (LiveConnectionFixture fixture = new LiveConnectionFixture("gemini-live-2.5-flash")) {
       fixture.connection.sendRealtime(frame).test().awaitDone(5, TimeUnit.SECONDS).assertComplete();
 
       assertThat(fixture.transport.realtimeInputs)
@@ -1276,18 +1303,41 @@ public final class GeminiLlmConnectionTest {
   }
 
   @Test
-  public void isGemini3xLive_matchesGemini3LiveModelsExceptLiveTranslate() {
-    assertThat(GeminiLlmConnection.isGemini3xLive("gemini-3.8-live")).isTrue();
+  public void isGemini3LiveOrAbove_matchesGemini3AndUnnumberedLiveModelsExceptLiveTranslate() {
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-3.8-live")).isTrue();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-3-flash-live")).isTrue();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-4-live")).isTrue();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-flash-live-preview")).isTrue();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("models/gemini-flash-live-preview"))
+        .isTrue();
     assertThat(
-            GeminiLlmConnection.isGemini3xLive(
+            GeminiLlmConnection.isGemini3LiveOrAbove(
                 "projects/p/locations/l/publishers/google/models/gemini-3.1-flash-live-preview"))
         .isTrue();
-    assertThat(GeminiLlmConnection.isGemini3xLive("models/gemini-3.8-live")).isTrue();
-    assertThat(GeminiLlmConnection.isGemini3xLive("apigee/v1/gemini-3.8-live")).isTrue();
-    assertThat(GeminiLlmConnection.isGemini3xLive("gemini-3.5-live-translate")).isFalse();
-    assertThat(GeminiLlmConnection.isGemini3xLive("gemini-live-2.5-flash-native-audio")).isFalse();
-    assertThat(GeminiLlmConnection.isGemini3xLive("gemini-3.8-flash")).isFalse();
-    assertThat(GeminiLlmConnection.isGemini3xLive(null)).isFalse();
+    assertThat(
+            GeminiLlmConnection.isGemini3LiveOrAbove(
+                "projects/p/locations/l/publishers/google/models/gemini-flash-live-preview"))
+        .isTrue();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("models/gemini-3.8-live")).isTrue();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("apigee/v1/gemini-3.8-live")).isTrue();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-3.5-live-translate")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-4-live-translate")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-live-2.5-flash-native-audio"))
+        .isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-live-2.0-flash")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-live-2.5")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-live-2.")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-3.8-flash")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-pro")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-3.-live")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("models/nested/gemini-3.8-live")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("models/gemini-3.8-flash/foo-live"))
+        .isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("gemini-3.8-flash/foo-live")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("apigee/a/b/c/gemini-3.8-live")).isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove("projects/x/models/gemini-3.8-live"))
+        .isFalse();
+    assertThat(GeminiLlmConnection.isGemini3LiveOrAbove(null)).isFalse();
   }
 
   @Test
@@ -1594,14 +1644,21 @@ public final class GeminiLlmConnectionTest {
   }
 
   @Test
-  public void isGemini35LiveTranslate_matchesOnlyLiveTranslateModels() {
-    assertThat(GeminiLlmConnection.isGemini35LiveTranslate("gemini-3.5-live-translate")).isTrue();
+  public void isGeminiLiveTranslate_matchesOnlyGeminiLiveTranslateModels() {
+    assertThat(GeminiLlmConnection.isGeminiLiveTranslate("gemini-3.5-live-translate")).isTrue();
     assertThat(
-            GeminiLlmConnection.isGemini35LiveTranslate(
+            GeminiLlmConnection.isGeminiLiveTranslate(
                 "projects/p/locations/l/publishers/google/models/gemini-3.5-live-translate-preview"))
         .isTrue();
-    assertThat(GeminiLlmConnection.isGemini35LiveTranslate("gemini-3.8-live")).isFalse();
-    assertThat(GeminiLlmConnection.isGemini35LiveTranslate(null)).isFalse();
+    assertThat(GeminiLlmConnection.isGeminiLiveTranslate("gemini-4-live-translate")).isTrue();
+    assertThat(GeminiLlmConnection.isGeminiLiveTranslate("gemini-live-translate")).isTrue();
+    assertThat(GeminiLlmConnection.isGeminiLiveTranslate("gemini-3.8-live")).isFalse();
+    assertThat(GeminiLlmConnection.isGeminiLiveTranslate("palm-4-live-translate")).isFalse();
+    assertThat(
+            GeminiLlmConnection.isGeminiLiveTranslate(
+                "projects/x/models/gemini-3.5-live-translate"))
+        .isFalse();
+    assertThat(GeminiLlmConnection.isGeminiLiveTranslate(null)).isFalse();
   }
 
   /**

@@ -18,6 +18,7 @@ package com.google.adk.models;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
+import com.google.adk.utils.ModelNameUtils;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
@@ -75,7 +76,8 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   // Both used only by handleServerMessage, which genai's WebSocket listener calls one at a time.
   private final PendingText pendingText = new PendingText();
   private final PendingTranscriptions pendingTranscriptions;
-  // Gemini 3.x Live models expect audio and video in dedicated fields, as in ADK Python.
+  // Gemini 3.0+ Live (including unnumbered current Live) and Live Translate models expect audio and
+  // video in dedicated fields, as in ADK Python.
   private final boolean sendsAudioAndVideoSeparately;
   private final boolean vertexAi;
 
@@ -96,9 +98,9 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   GeminiLlmConnection(
       String modelName, CompletableFuture<GeminiLiveTransport> transportFuture, boolean vertexAi) {
     this.vertexAi = vertexAi;
-    this.pendingTranscriptions = new PendingTranscriptions(isGemini3xLive(modelName));
+    this.pendingTranscriptions = new PendingTranscriptions(isGemini3LiveOrAbove(modelName));
     this.sendsAudioAndVideoSeparately =
-        isGemini3xLive(modelName) || isGemini35LiveTranslate(modelName);
+        isGemini3LiveOrAbove(modelName) || isGeminiLiveTranslate(modelName);
     this.transportFuture =
         Objects.requireNonNull(transportFuture)
             .whenCompleteAsync(
@@ -308,19 +310,19 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   }
 
   /**
-   * Returns whether {@code modelName} names a Gemini 3.x Live model, which sends each input
-   * transcription once, in full.
+   * Returns whether {@code modelName} names a Gemini 3.0 or later Live model (including unnumbered
+   * current Live names), which sends each input transcription once, in full.
    */
-  static boolean isGemini3xLive(@Nullable String modelName) {
-    String modelId = modelId(modelName);
-    return modelId.startsWith("gemini-3.")
-        && modelId.contains("-live")
-        && !isGemini35LiveTranslate(modelName);
+  static boolean isGemini3LiveOrAbove(@Nullable String modelName) {
+    return ModelNameUtils.isGemini3OrAbove(modelName)
+        && modelId(modelName).contains("-live")
+        && !isGeminiLiveTranslate(modelName);
   }
 
-  /** Returns whether {@code modelName} names a Gemini 3.5 Live Translate model. */
-  static boolean isGemini35LiveTranslate(@Nullable String modelName) {
-    return modelId(modelName).startsWith("gemini-3.5-live-translate");
+  /** Returns whether {@code modelName} names a Gemini Live Translate model of any version. */
+  static boolean isGeminiLiveTranslate(@Nullable String modelName) {
+    return ModelNameUtils.isGeminiModel(modelName)
+        && modelId(modelName).contains("-live-translate");
   }
 
   /** Returns the trailing model id from {@code modelName}, which may be a resource path. */
@@ -550,8 +552,8 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
     /**
      * Creates the pending state for one connection.
      *
-     * @param inputArrivesInFull whether each input transcription is already complete, as Gemini 3.x
-     *     Live models send it
+     * @param inputArrivesInFull whether each input transcription is already complete, as Gemini
+     *     3.0+ Live (and unnumbered current Live) models send it
      */
     PendingTranscriptions(boolean inputArrivesInFull) {
       this.inputArrivesInFull = inputArrivesInFull;

@@ -60,6 +60,32 @@ public class BuiltInCodeExecutorTest {
   }
 
   @Test
+  public void processLlmRequest_withUnnumberedCurrentModel_addsCodeExecutionTool() {
+    BuiltInCodeExecutor executor = new BuiltInCodeExecutor();
+    LlmRequest.Builder requestBuilder = LlmRequest.builder().model("gemini-flash-latest");
+
+    executor.processLlmRequest(requestBuilder);
+
+    List<Tool> tools = requestBuilder.build().config().get().tools().get();
+    assertThat(tools).hasSize(1);
+    assertThat(tools.get(0).codeExecution()).isPresent();
+  }
+
+  @Test
+  public void processLlmRequest_withLegacyUnnumberedModel_throwsException() {
+    BuiltInCodeExecutor executor = new BuiltInCodeExecutor();
+    LlmRequest.Builder requestBuilder = LlmRequest.builder().model("gemini-pro");
+
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class, () -> executor.processLlmRequest(requestBuilder));
+
+    assertThat(exception)
+        .hasMessageThat()
+        .contains("Gemini code execution tool is not supported for model gemini-pro");
+  }
+
+  @Test
   public void processLlmRequest_withGemini1_throwsException() {
     BuiltInCodeExecutor executor = new BuiltInCodeExecutor();
     LlmRequest.Builder requestBuilder = LlmRequest.builder().model("gemini-1.5-pro");
