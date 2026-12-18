@@ -48,6 +48,7 @@ import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Single;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.List;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -202,5 +203,78 @@ public class CodeExecutionTest {
       assertThat(event.id()).isEqualTo("test-event-id");
       assertThat(event.timestamp()).isEqualTo(1234L);
     }
+  }
+
+  @Test
+  public void processRequest_withImmutableContentsAndOptimizeDataFile_updatesContents() {
+    when(mockCodeExecutor.codeBlockDelimiters())
+        .thenReturn(ImmutableList.of(ImmutableList.of("```tool_code\n", "\n```")));
+    when(mockCodeExecutor.executionResultDelimiters())
+        .thenReturn(ImmutableList.of("```tool_output\n", "\n```"));
+    when(mockCodeExecutor.optimizeDataFile()).thenReturn(true);
+    when(mockCodeExecutor.errorRetryAttempts()).thenReturn(2);
+    CodeExecutionResult executionResult = CodeExecutionResult.builder().stdout("rows: 1\n").build();
+    when(mockCodeExecutor.executeCode(any(), any())).thenReturn(executionResult);
+
+    LlmRequest request =
+        LlmRequest.builder()
+            .contents(
+                ImmutableList.of(
+                    Content.builder()
+                        .role("user")
+                        .parts(
+                            ImmutableList.of(
+                                Part.builder()
+                                    .inlineData(
+                                        Blob.builder()
+                                            .mimeType("text/csv")
+                                            .data("a,b\n1,2\n".getBytes(UTF_8)))
+                                    .build()))
+                        .build()))
+            .build();
+
+    RequestProcessingResult result =
+        CodeExecution.requestProcessor.processRequest(invocationContext, request).blockingGet();
+
+    List<Content> updatedContents = result.updatedRequest().contents();
+    assertThat(updatedContents).hasSize(3);
+    assertThat(updatedContents.get(0).parts().get().get(0).text())
+        .hasValue("\nAvailable file: `data_1_1.csv`\n");
+    assertThat(updatedContents.get(2).parts().get().get(0).text().orElse(""))
+        .contains("rows: 1");
+  }
+
+  @Test
+  public void run_withOptimizeDataFileAndCsvThroughSingleFlow_succeedsEndToEnd() {
+    Content finalResponseContent = Content.fromParts(Part.fromText("CSV analyzed."));
+    testLlm = createTestLlm(createLlmResponse(finalResponseContent));
+    agent = createTestAgentBuilder(testLlm).codeExecutor(mockCodeExecutor).build();
+    InvocationContext realInvocationContext = createInvocationContext(agent);
+    realInvocationContext
+        .session()
+        .events()
+        .add(
+            Event.builder()
+                .id("user-csv-event")
+                .author("user")
+                .content(
+                    Content.fromParts(Part.fromBytes("a,b\n1,2\n".getBytes(UTF_8), "text/csv")))
+                .build());
+
+    when(mockCodeExecutor.errorRetryAttempts()).thenReturn(2);
+    when(mockCodeExecutor.optimizeDataFile()).thenReturn(true);
+    when(mockCodeExecutor.executeCode(any(), any()))
+        .thenReturn(CodeExecutionResult.builder().stdout("Total rows: 1\n").build());
+    when(mockCodeExecutor.codeBlockDelimiters())
+        .thenReturn(ImmutableList.of(ImmutableList.of("```tool_code\n", "\n```")));
+    when(mockCodeExecutor.executionResultDelimiters())
+        .thenReturn(ImmutableList.of("```tool_output\n", "\n```"));
+
+    ImmutableList<Event> events =
+        ImmutableList.copyOf(new SingleFlow().run(realInvocationContext).toList().blockingGet());
+
+    assertThat(testLlm.getRequests()).hasSize(1);
+    assertThat(events).hasSize(3);
+    assertThat(events.get(2).content()).hasValue(finalResponseContent);
   }
 }
