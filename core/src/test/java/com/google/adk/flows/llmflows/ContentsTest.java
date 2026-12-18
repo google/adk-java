@@ -899,18 +899,31 @@ public final class ContentsTest {
   @Test
   public void rearrangeHistory_groupingEnabled_multipleTurns_flushesEachTurnWithoutDuplicating() {
     Event u1 = createUserEvent("u1", "Query 1");
-    Event fc1 = createFunctionCallEvent("fc1", "tool1", "call1");
-    Event fr1 = createFunctionResponseEvent("fr1", "tool1", "call1");
+    Event fc1a = createFunctionCallEvent("fc1a", "tool1a", "call1a");
+    Event fr1a = createFunctionResponseEvent("fr1a", "tool1a", "call1a");
+    Event fc1b = createFunctionCallEvent("fc1b", "tool1b", "call1b");
+    Event fr1b = createFunctionResponseEvent("fr1b", "tool1b", "call1b");
     Event u2 = createUserEvent("u2", "Query 2");
     Event fc2 = createFunctionCallEvent("fc2", "tool2", "call2");
     Event fr2 = createFunctionResponseEvent("fr2", "tool2", "call2");
-    // Two user turns cause the response buffer to be flushed twice (before u2 and at the end). The
-    // buffer must be cleared between flushes; otherwise fr1 would be re-emitted, merged with fr2.
-    ImmutableList<Event> inputEvents = ImmutableList.of(u1, fc1, fr1, u2, fc2, fr2);
+    // Chained calls miss the fast path, so the buffer must clear between the two flushes.
+    ImmutableList<Event> inputEvents = ImmutableList.of(u1, fc1a, fr1a, fc1b, fr1b, u2, fc2, fr2);
 
+    assertThat(Contents.isAlreadyArranged(inputEvents, /* groupFunctionResponses= */ true))
+        .isFalse();
     List<Content> result = runContentsProcessorGrouped(inputEvents);
 
-    assertThat(result).isEqualTo(eventsToContents(inputEvents));
+    assertThat(result).hasSize(7);
+    assertThat(result.get(0)).isEqualTo(u1.content().get());
+    assertThat(result.get(1)).isEqualTo(fc1a.content().get());
+    assertThat(result.get(2)).isEqualTo(fc1b.content().get());
+    Content turn1Merged = result.get(3);
+    assertThat(turn1Merged.parts().get()).hasSize(2);
+    assertThat(turn1Merged.parts().get().get(0).functionResponse().get().name()).hasValue("tool1a");
+    assertThat(turn1Merged.parts().get().get(1).functionResponse().get().name()).hasValue("tool1b");
+    assertThat(result.get(4)).isEqualTo(u2.content().get());
+    assertThat(result.get(5)).isEqualTo(fc2.content().get());
+    assertThat(result.get(6)).isEqualTo(fr2.content().get());
   }
 
   @Test
@@ -2717,6 +2730,288 @@ public final class ContentsTest {
     assertThat(turns(contents))
         .containsExactly("user: My name is Ada.", "model: Hi Ada!")
         .inOrder();
+  }
+
+  @Test
+  public void processRequest_multiTurnHistoryWithToolsAndParallelCalls_buildsExactContents() {
+    Event u1 = createUserEvent("u1", "First question");
+    Event fc1 = createFunctionCallEvent("fc1", "lookup", "call1");
+    Event fr1 =
+        createFunctionResponseEvent(USER, "fr1", "lookup", "call1", ImmutableMap.of("v", 1));
+    Event thoughtOnly =
+        Event.builder()
+            .id("th1")
+            .author(AGENT)
+            .content(
+                Content.builder()
+                    .role("model")
+                    .parts(Part.builder().text("hidden thought").thought(true).build())
+                    .build())
+            .build();
+    Event a1 = createAgentEvent("a1", "First answer");
+    Event u2 = createUserEvent("u2", "Run two tools");
+    Event parallelFc = createParallelFunctionCallEvent("fc2", "t1", "call2", "t2", "call3");
+    Event parallelFr =
+        createFunctionResponseEvent(
+            "fr2",
+            FunctionResponse.builder()
+                .id("call2")
+                .name("t1")
+                .response(ImmutableMap.of("ok", true))
+                .build(),
+            FunctionResponse.builder()
+                .id("call3")
+                .name("t2")
+                .response(ImmutableMap.of("ok", false))
+                .build());
+    Event confirmCall =
+        createFunctionCallEvent(
+            "conf1", Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME, "c_conf");
+    Event confirmResp =
+        createFunctionResponseEvent(
+            USER,
+            "conf2",
+            Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+            "c_conf",
+            ImmutableMap.of("confirmed", true));
+    Event a2 = createAgentEvent("a2", "Both done");
+
+    ImmutableList<Event> unbranched =
+        ImmutableList.of(
+            u1,
+            fc1,
+            fr1,
+            thoughtOnly,
+            a1,
+            u2,
+            parallelFc,
+            parallelFr,
+            confirmCall,
+            confirmResp,
+            a2);
+    ImmutableList<Content> expected =
+        eventsToContents(ImmutableList.of(u1, fc1, fr1, a1, u2, parallelFc, parallelFr, a2));
+
+    assertThat(runContentsProcessor(unbranched)).isEqualTo(expected);
+    assertThat(runContentsProcessorGrouped(unbranched)).isEqualTo(expected);
+  }
+
+  @Test
+  public void processRequest_branchedAndToolSubBranchHistory_filtersByBranchAndRecordedCallIds() {
+    Event u1 = createUserEvent("u1", "First question");
+    Event fc1 = createFunctionCallEvent("fc1", "lookup", "call1");
+    Event fr1 =
+        createFunctionResponseEvent(USER, "fr1", "lookup", "call1", ImmutableMap.of("v", 1));
+    Event a1 = createAgentEvent("a1", "First answer");
+
+    Event toolBranchUnderRoot =
+        createAgentEvent("sub_root", "internal tool step").toBuilder()
+            .branch("helper@call1")
+            .build();
+    assertThat(runContentsProcessor(ImmutableList.of(u1, fc1, toolBranchUnderRoot, fr1, a1)))
+        .isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, fr1, a1)));
+
+    Event onParentBranch = u1.toBuilder().branch("root").build();
+    Event onCurrentBranch = fc1.toBuilder().branch("root.agent").build();
+    Event toolSubBranch =
+        createAgentEvent("sub1", "internal tool step").toBuilder()
+            .branch("root.agent.helper@call1")
+            .build();
+    Event siblingBranch =
+        createAgentEvent("sib1", "sibling output").toBuilder().branch("root.other").build();
+    Event currentFr = fr1.toBuilder().branch("root.agent").build();
+    Event currentAnswer = a1.toBuilder().branch("root.agent").build();
+
+    List<Content> branchedResult =
+        runContentsProcessorOnBranch(
+            ImmutableList.of(
+                onParentBranch,
+                onCurrentBranch,
+                toolSubBranch,
+                siblingBranch,
+                currentFr,
+                currentAnswer),
+            AGENT,
+            "root.agent");
+    assertThat(branchedResult)
+        .isEqualTo(
+            eventsToContents(
+                ImmutableList.of(onParentBranch, onCurrentBranch, currentFr, currentAnswer)));
+  }
+
+  @Test
+  public void processRequest_toolSubBranchInLaterTurn_isDropped() {
+    Event u1 = createUserEvent("u1", "First question");
+    Event fc1 = createFunctionCallEvent("fc1", "lookup", "call1");
+    Event toolBranch1 =
+        createBranchedAgentEvent("helper", "sub1", "first internal tool step", "helper@call1");
+    Event fr1 =
+        createFunctionResponseEvent(USER, "fr1", "lookup", "call1", ImmutableMap.of("v", 1));
+    Event a1 = createAgentEvent("a1", "First answer");
+
+    Event u2 = createUserEvent("u2", "Second question");
+    Event fc2 = createFunctionCallEvent("fc2", "lookup", "call2");
+    Event toolBranch2 =
+        createBranchedAgentEvent("helper", "sub2", "second internal tool step", "helper@call2");
+    Event fr2 =
+        createFunctionResponseEvent(USER, "fr2", "lookup", "call2", ImmutableMap.of("v", 2));
+    Event a2 = createAgentEvent("a2", "Second answer");
+
+    assertThat(
+            runContentsProcessor(
+                ImmutableList.of(u1, fc1, toolBranch1, fr1, a1, u2, fc2, toolBranch2, fr2, a2)))
+        .isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, fr1, a1, u2, fc2, fr2, a2)));
+  }
+
+  @Test
+  public void processRequest_unmatchedNullIdAndMixedPrecedingResponses_fallBackFromFastPath() {
+    Event u1 = createUserEvent("u1", "Start");
+    Event fc1 = createFunctionCallEvent("fc1", "tool1", "call1");
+    Event unmatchedFr = createFunctionResponseEvent("fr_bad", "tool1", "unknown_call");
+    Event a1 = createAgentEvent("a1", "Done");
+    assertThat(runContentsProcessor(ImmutableList.of(u1, fc1, unmatchedFr, a1)))
+        .isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, a1)));
+
+    Event nullIdFr = createNullIdFunctionResponseEvent();
+    assertThat(runContentsProcessor(ImmutableList.of(u1, fc1, nullIdFr, a1)))
+        .isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, a1)));
+
+    Event mixed = createMixedResponseAndCallEvent();
+    Event fr2 = createFunctionResponseEvent("fr2", "tool2", "call2");
+    assertThat(runContentsProcessor(ImmutableList.of(u1, fc1, mixed, fr2, a1)))
+        .isEqualTo(eventsToContents(ImmutableList.of(u1, fc1, mixed, a1)));
+  }
+
+  @Test
+  public void rearrangeEventsForAsyncFunctionResponsesInHistory_fastPathMatchesFullPass() {
+    Event u1 = createUserEvent("u1", "Query 1");
+    Event u2 = createUserEvent("u2", "Query 2");
+    Event u3 = createUserEvent("u3", "Query 3");
+    Event u4 = createUserEvent("u4", "Query 4");
+    Event a1 = createAgentEvent("a1", "Done");
+    Event fc1 = createFunctionCallEvent("fc1", "tool1", "call1");
+    Event fr1 = createFunctionResponseEvent("fr1", "tool1", "call1");
+    Event fc2 = createFunctionCallEvent("fc2", "tool2", "call2");
+    Event fr2 = createFunctionResponseEvent("fr2", "tool2", "call2");
+    Event fc3 = createFunctionCallEvent("fc3", "tool3", "call3");
+    Event fr3 = createFunctionResponseEvent("fr3", "tool3", "call3");
+    Event parallelFc = createParallelFunctionCallEvent("pfc", "tool1", "call1", "tool2", "call2");
+    Event parallelFr =
+        createFunctionResponseEvent(
+            "pfr",
+            FunctionResponse.builder()
+                .id("call1")
+                .name("tool1")
+                .response(ImmutableMap.of("ok", true))
+                .build(),
+            FunctionResponse.builder()
+                .id("call2")
+                .name("tool2")
+                .response(ImmutableMap.of("ok", false))
+                .build());
+    Event fr1Pending =
+        createFunctionResponseEvent(
+            "fr1_pending", "tool1", "call1", ImmutableMap.of("status", "pending"));
+    Event fr1Done =
+        createFunctionResponseEvent(
+            "fr1_done", "tool1", "call1", ImmutableMap.of("status", "done"));
+    Event fc1Reused = createFunctionCallEvent("fc1_reused", "site_posture", "call_reused");
+    Event fr1Reused =
+        createFunctionResponseEvent(
+            "fr1_reused", "site_posture", "call_reused", ImmutableMap.of("result", "site"));
+    Event fr1ReusedProgress =
+        createFunctionResponseEvent(
+            "fr1_reused_progress",
+            "site_posture",
+            "call_reused",
+            ImmutableMap.of("result", "progress"));
+    Event fc2Reused = createFunctionCallEvent("fc2_reused", "fleet_summary", "call_reused");
+    Event fr2Reused =
+        createFunctionResponseEvent(
+            "fr2_reused", "fleet_summary", "call_reused", ImmutableMap.of("result", "fleet"));
+    Event frUnknown = createFunctionResponseEvent("fr_unknown", "tool1", "unknown_call");
+    Event frNullId = createNullIdFunctionResponseEvent();
+    Event mixed = createMixedResponseAndCallEvent();
+
+    assertFastPathMatchesFull(ImmutableList.of(), FastPath.BOTH);
+    assertFastPathMatchesFull(ImmutableList.of(u1, a1), FastPath.BOTH);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, fr1), FastPath.BOTH);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, fr1, u2, fc2, fr2), FastPath.BOTH);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, fr1, fc2, fr2), FastPath.UNGROUPED_ONLY);
+    assertFastPathMatchesFull(
+        ImmutableList.of(u1, fc1, fr1, fc2, fr2, u2, fc3, fr3), FastPath.UNGROUPED_ONLY);
+    assertFastPathMatchesFull(ImmutableList.of(u1, parallelFc, parallelFr, a1), FastPath.BOTH);
+    assertFastPathMatchesFull(ImmutableList.of(u1, parallelFc, fr1, fr2, u2), FastPath.NEITHER);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, u2, fr1), FastPath.NEITHER);
+    assertFastPathMatchesFull(ImmutableList.of(u1, parallelFc, u2, fr1, u3, fr2), FastPath.NEITHER);
+    assertFastPathMatchesFull(
+        ImmutableList.of(u1, fc1, u2, fr1Pending, u3, fr1Done, u4), FastPath.NEITHER);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, u2, fc2, fr2), FastPath.BOTH);
+    assertFastPathMatchesFull(
+        ImmutableList.of(fc1Reused, fr1Reused, fc2Reused, fr2Reused, u2), FastPath.UNGROUPED_ONLY);
+    assertFastPathMatchesFull(
+        ImmutableList.of(fc1Reused, fr1ReusedProgress, fr1Reused, fc2Reused, fr2Reused, u2),
+        FastPath.NEITHER);
+    assertFastPathMatchesFull(ImmutableList.of(fr1, fc1, u2), FastPath.NEITHER);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, frUnknown, a1), FastPath.NEITHER);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, frNullId, a1), FastPath.NEITHER);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, mixed, fr2, a1), FastPath.NEITHER);
+    assertFastPathMatchesFull(ImmutableList.of(u1, fc1, mixed, a1), FastPath.BOTH);
+  }
+
+  private enum FastPath {
+    BOTH,
+    UNGROUPED_ONLY,
+    NEITHER
+  }
+
+  private static void assertFastPathMatchesFull(ImmutableList<Event> events, FastPath fastPath) {
+    for (boolean groupFunctionResponses : new boolean[] {false, true}) {
+      boolean expectFast =
+          fastPath == FastPath.BOTH
+              || (!groupFunctionResponses && fastPath == FastPath.UNGROUPED_ONLY);
+      assertThat(Contents.isAlreadyArranged(events, groupFunctionResponses)).isEqualTo(expectFast);
+      List<Event> fast =
+          Contents.rearrangeEventsForAsyncFunctionResponsesInHistory(
+              events, groupFunctionResponses);
+      List<Event> full =
+          Contents.rearrangeEventsForAsyncFunctionResponsesInHistoryFull(
+              events, groupFunctionResponses);
+      assertThat(fast).isEqualTo(full);
+      if (expectFast) {
+        assertThat(fast).isSameInstanceAs(events);
+      }
+    }
+  }
+
+  private static Event createNullIdFunctionResponseEvent() {
+    return createFunctionResponseEvent(
+        "fr_null",
+        FunctionResponse.builder().name("tool1").response(ImmutableMap.of("result", "ok")).build());
+  }
+
+  private static Event createMixedResponseAndCallEvent() {
+    return Event.builder()
+        .id("mixed")
+        .author(AGENT)
+        .invocationId("invocationId")
+        .content(
+            Content.builder()
+                .role("model")
+                .parts(
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("call1")
+                                .name("tool1")
+                                .response(ImmutableMap.of("v", 1))
+                                .build())
+                        .build(),
+                    Part.builder()
+                        .functionCall(FunctionCall.builder().id("call2").name("tool2").build())
+                        .build())
+                .build())
+        .build();
   }
 
   private static Event createUserEvent(String id, String text) {

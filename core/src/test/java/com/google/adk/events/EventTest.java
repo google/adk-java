@@ -17,6 +17,7 @@
 package com.google.adk.events;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.adk.models.CacheMetadata;
 import com.google.adk.workflow.NodeInfo;
@@ -27,10 +28,12 @@ import com.google.genai.types.CodeExecutionResult;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
+import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.Transcription;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.junit.Test;
@@ -602,6 +605,101 @@ public final class EventTest {
             .errorMessage("Something went wrong")
             .build();
     assertThat(event.finalResponse()).isTrue();
+  }
+
+  @Test
+  public void functionCallsAndResponses_emptyAndNonFunctionEvents_returnEmptyImmutableLists() {
+    Event emptyContent = Event.builder().id("e1").author("agent").build();
+    Event noParts =
+        Event.builder()
+            .id("e2")
+            .author("agent")
+            .content(Content.builder().role("model").build())
+            .build();
+    Event emptyParts =
+        Event.builder()
+            .id("e3")
+            .author("agent")
+            .content(Content.builder().role("model").parts(ImmutableList.of()).build())
+            .build();
+    Event textOnly =
+        Event.builder()
+            .id("e4")
+            .author("agent")
+            .content(Content.fromParts(Part.fromText("hello")))
+            .build();
+    Event thoughtOnly =
+        Event.builder()
+            .id("e5")
+            .author("agent")
+            .content(Content.fromParts(Part.builder().text("thinking").thought(true).build()))
+            .build();
+
+    FunctionResponse dummyResponse = FunctionResponse.builder().name("tool").build();
+    for (Event event : ImmutableList.of(emptyContent, noParts, emptyParts, textOnly, thoughtOnly)) {
+      ImmutableList<FunctionCall> calls = event.functionCalls();
+      ImmutableList<FunctionResponse> responses = event.functionResponses();
+      assertThat(calls).isEmpty();
+      assertThat(responses).isEmpty();
+      assertImmutable(calls, FUNCTION_CALL);
+      assertImmutable(responses, dummyResponse);
+    }
+  }
+
+  @Test
+  public void functionCallsAndResponses_singleAndMixedWithThought_preserveOrderAndImmutability() {
+    FunctionCall fc1 = FunctionCall.builder().id("c1").name("tool1").build();
+    FunctionCall fc2 = FunctionCall.builder().id("c2").name("tool2").build();
+    FunctionResponse fr1 = FunctionResponse.builder().id("c1").name("tool1").build();
+    FunctionResponse fr2 = FunctionResponse.builder().id("c2").name("tool2").build();
+
+    Event singleCall =
+        Event.builder()
+            .id("e1")
+            .author("agent")
+            .content(Content.fromParts(Part.builder().functionCall(fc1).build()))
+            .build();
+    ImmutableList<FunctionCall> singleCallResult = singleCall.functionCalls();
+    assertThat(singleCallResult).containsExactly(fc1);
+    assertThat(singleCall.functionResponses()).isEmpty();
+    assertImmutable(singleCallResult, fc2);
+
+    Event singleResponse =
+        Event.builder()
+            .id("e2")
+            .author("user")
+            .content(Content.fromParts(Part.builder().functionResponse(fr1).build()))
+            .build();
+    ImmutableList<FunctionResponse> singleResponseResult = singleResponse.functionResponses();
+    assertThat(singleResponse.functionCalls()).isEmpty();
+    assertThat(singleResponseResult).containsExactly(fr1);
+    assertImmutable(singleResponseResult, fr2);
+
+    Event mixed =
+        Event.builder()
+            .id("e3")
+            .author("agent")
+            .content(
+                Content.fromParts(
+                    Part.builder().text("reasoning").thought(true).build(),
+                    Part.fromText("calling tools"),
+                    Part.builder().thought(true).functionCall(fc1).build(),
+                    Part.builder().functionResponse(fr1).build(),
+                    Part.fromText("more text"),
+                    Part.builder().functionCall(fc2).build(),
+                    Part.builder().functionResponse(fr2).build()))
+            .build();
+
+    ImmutableList<FunctionCall> calls = mixed.functionCalls();
+    ImmutableList<FunctionResponse> responses = mixed.functionResponses();
+    assertThat(calls).containsExactly(fc1, fc2).inOrder();
+    assertThat(responses).containsExactly(fr1, fr2).inOrder();
+    assertImmutable(calls, fc1);
+    assertImmutable(responses, fr1);
+  }
+
+  private static <T> void assertImmutable(List<T> list, T element) {
+    assertThrows(UnsupportedOperationException.class, () -> list.add(element));
   }
 
   private static String eventJsonWithNodeInfo(String nodeInfoJson) {
