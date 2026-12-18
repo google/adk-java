@@ -560,10 +560,22 @@ public class Gemini extends BaseLlm {
                   withTrackingHeaders(liveConnectConfig.httpOptions(), apiClient.vertexAI()))
               .build();
     }
-    return new GeminiLlmConnection(
-        effectiveModelName,
-        connectLiveTransport(effectiveModelName, liveConnectConfig),
-        apiClient.vertexAI());
+    LiveConnectConfig connectionConfig = liveConnectConfig;
+    CompletableFuture<GeminiLiveTransport> transport =
+        connectLiveTransport(effectiveModelName, connectionConfig);
+    if (connectionConfig.sessionResumption().isPresent()) {
+      transport =
+          transport.thenApply(
+              initial ->
+                  new ResumableGeminiLiveTransport(
+                      initial,
+                      connectionConfig.sessionResumption().orElseThrow(),
+                      resumption ->
+                          connectLiveTransport(
+                              effectiveModelName,
+                              connectionConfig.toBuilder().sessionResumption(resumption).build())));
+    }
+    return new GeminiLlmConnection(effectiveModelName, transport, apiClient.vertexAI());
   }
 
   /**

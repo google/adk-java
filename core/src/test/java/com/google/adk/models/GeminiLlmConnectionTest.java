@@ -46,12 +46,15 @@ import com.google.genai.types.LiveSendClientContentParameters;
 import com.google.genai.types.LiveSendRealtimeInputParameters;
 import com.google.genai.types.LiveSendToolResponseParameters;
 import com.google.genai.types.LiveServerContent;
+import com.google.genai.types.LiveServerGoAway;
 import com.google.genai.types.LiveServerMessage;
+import com.google.genai.types.LiveServerSessionResumptionUpdate;
 import com.google.genai.types.LiveServerSetupComplete;
 import com.google.genai.types.LiveServerToolCall;
 import com.google.genai.types.LiveServerToolCallCancellation;
 import com.google.genai.types.Part;
 import com.google.genai.types.SearchEntryPoint;
+import com.google.genai.types.SessionResumptionConfig;
 import com.google.genai.types.Transcription;
 import com.google.genai.types.UsageMetadata;
 import io.reactivex.rxjava3.observers.TestObserver;
@@ -65,6 +68,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -780,6 +784,187 @@ public final class GeminiLlmConnectionTest {
   }
 
   @Test
+  public void connect_onGoAway_resumesWithLatestHandleAndKeepsSending() throws Exception {
+    ManualTransport first = new ManualTransport();
+    ManualTransport resumed = new ManualTransport();
+    CompletableFuture<LiveConnectConfig> resumedConfig = new CompletableFuture<>();
+    CompletableFuture<GeminiLiveTransport> replacement = new CompletableFuture<>();
+    Gemini gemini = reconnectingGemini(first, replacement, resumedConfig);
+    BaseLlmConnection connection =
+        gemini.connect(requestWithResumption(SessionResumptionConfig.builder().build()));
+    TestSubscriber<LlmResponse> responses = connection.receive().test();
+
+    try {
+      first.emit(resumptionUpdate("older"));
+      first.emit(resumptionUpdate("latest"));
+      first.emit(
+          LiveServerMessage.builder()
+              .sessionResumptionUpdate(
+                  LiveServerSessionResumptionUpdate.builder().resumable(false).build())
+              .build());
+      first.emit(goAway());
+
+      LiveConnectConfig config = resumedConfig.get(5, TimeUnit.SECONDS);
+      assertThat(config.sessionResumption().orElseThrow().handle()).hasValue("latest");
+      assertThat(first.closeCount.get()).isEqualTo(1);
+
+      Content content = userContent(Part.fromText("after reconnect"));
+      TestObserver<Void> send = connection.sendContent(content).test();
+      send.assertNotComplete();
+      assertThat(first.clientContents).isEmpty();
+      replacement.complete(resumed);
+      send.awaitDone(5, TimeUnit.SECONDS).assertComplete().assertNoErrors();
+      assertThat(getOnlyElement(resumed.clientContents).turns())
+          .hasValue(ImmutableList.of(content));
+
+      resumed.emit(
+          serverContent(
+              LiveServerContent.builder()
+                  .modelTurn(modelContent(Part.fromText("still connected")))
+                  .turnComplete(true)));
+      responses
+          .awaitCount(2)
+          .assertNoErrors()
+          .assertValueAt(
+              0,
+              response ->
+                  response
+                      .content()
+                      .equals(Optional.of(modelContent(Part.fromText("still connected")))));
+    } finally {
+      connection.close();
+    }
+  }
+
+  @Test
+  public void connect_onRepeatedGoAway_reusesCheckpointAndBoundsReconnects() throws Exception {
+    List<ManualTransport> transports =
+        IntStream.rangeClosed(0, 5).mapToObj(unused -> new ManualTransport()).toList();
+    List<LiveConnectConfig> configs = new CopyOnWriteArrayList<>();
+    Gemini gemini =
+        new Gemini("gemini-live", "fake-api-key") {
+          @Override
+          protected CompletableFuture<GeminiLiveTransport> connectLiveTransport(
+              String name, LiveConnectConfig config) {
+            configs.add(config);
+            return CompletableFuture.completedFuture(transports.get(configs.size() - 1));
+          }
+        };
+    BaseLlmConnection connection =
+        gemini.connect(requestWithResumption(SessionResumptionConfig.builder().build()));
+    TestSubscriber<LlmResponse> responses = connection.receive().test();
+
+    try {
+      transports.get(0).emit(resumptionUpdate("saved"));
+      for (ManualTransport transport : transports) {
+        transport.emit(goAway());
+      }
+
+      assertThat(
+              configs.stream()
+                  .map(config -> config.sessionResumption().orElseThrow().handle())
+                  .toList())
+          .containsExactly(
+              Optional.empty(),
+              Optional.of("saved"),
+              Optional.of("saved"),
+              Optional.of("saved"),
+              Optional.of("saved"),
+              Optional.of("saved"))
+          .inOrder();
+      responses
+          .awaitDone(5, TimeUnit.SECONDS)
+          .assertError(error -> error.getMessage().contains("reconnect limit"));
+    } finally {
+      connection.close();
+    }
+  }
+
+  @Test
+  public void connect_onGoAwayWithoutAHandle_reportsFailureWithoutOpeningAnotherSession()
+      throws Exception {
+    ManualTransport first = new ManualTransport();
+    CompletableFuture<LiveConnectConfig> resumedConfig = new CompletableFuture<>();
+    Gemini gemini = reconnectingGemini(first, new CompletableFuture<>(), resumedConfig);
+    BaseLlmConnection connection =
+        gemini.connect(requestWithResumption(SessionResumptionConfig.builder().build()));
+    TestSubscriber<LlmResponse> responses = connection.receive().test();
+    try {
+      first.emit(goAway());
+      responses
+          .awaitDone(5, TimeUnit.SECONDS)
+          .assertError(error -> error.getMessage().contains("resumption handle"));
+      assertThat(resumedConfig.isDone()).isFalse();
+    } finally {
+      connection.close();
+    }
+  }
+
+  @Test
+  public void connect_closeDuringResumption_closesTheReplacementOnArrival() throws Exception {
+    ManualTransport first = new ManualTransport();
+    ManualTransport resumed = new ManualTransport();
+    CompletableFuture<LiveConnectConfig> resumedConfig = new CompletableFuture<>();
+    CompletableFuture<GeminiLiveTransport> replacement = new CompletableFuture<>();
+    BaseLlmConnection connection =
+        reconnectingGemini(first, replacement, resumedConfig)
+            .connect(
+                requestWithResumption(SessionResumptionConfig.builder().handle("saved").build()));
+    TestSubscriber<LlmResponse> responses = connection.receive().test();
+
+    try {
+      first.emit(goAway());
+      assertThat(resumedConfig.get(5, TimeUnit.SECONDS).sessionResumption().orElseThrow().handle())
+          .hasValue("saved");
+      connection.close();
+      replacement.complete(resumed);
+
+      resumed.transportClosed.get(5, TimeUnit.SECONDS);
+      assertThat(resumed.closeCount.get()).isEqualTo(1);
+      assertThat(resumed.receiver.isDone()).isFalse();
+      responses.awaitDone(5, TimeUnit.SECONDS).assertComplete().assertNoErrors();
+    } finally {
+      connection.close();
+    }
+  }
+
+  private static Gemini reconnectingGemini(
+      ManualTransport first,
+      CompletableFuture<GeminiLiveTransport> replacement,
+      CompletableFuture<LiveConnectConfig> resumedConfig) {
+    return new Gemini("gemini-live", "fake-api-key") {
+      private final AtomicInteger connectionCount = new AtomicInteger();
+
+      @Override
+      protected CompletableFuture<GeminiLiveTransport> connectLiveTransport(
+          String name, LiveConnectConfig config) {
+        if (connectionCount.getAndIncrement() == 0) {
+          return CompletableFuture.completedFuture(first);
+        }
+        resumedConfig.complete(config);
+        return replacement;
+      }
+    };
+  }
+
+  private static LlmRequest requestWithResumption(SessionResumptionConfig config) {
+    return LlmRequest.builder()
+        .liveConnectConfig(LiveConnectConfig.builder().sessionResumption(config).build())
+        .build();
+  }
+
+  private static LiveServerMessage resumptionUpdate(String handle) {
+    return LiveServerMessage.builder()
+        .sessionResumptionUpdate(
+            LiveServerSessionResumptionUpdate.builder().resumable(true).newHandle(handle).build())
+        .build();
+  }
+
+  private static LiveServerMessage goAway() {
+    return LiveServerMessage.builder().goAway(LiveServerGoAway.builder().build()).build();
+  }
+
+  @Test
   public void receive_completesWhenTransportSignalsStreamEnd() {
     // A transport that ends its own receive stream completes the connection's response stream, so a
     // live run with no client close still terminates.
@@ -1101,6 +1286,75 @@ public final class GeminiLlmConnectionTest {
     events.awaitDone(5, TimeUnit.SECONDS).assertComplete();
 
     assertThat(texts(history)).contains("I want a refund.");
+  }
+
+  @Test
+  public void runLive_withSuppliedHandle_resumesOnceAndSendsHistoryAfterTransfer()
+      throws Exception {
+    ManualTransport first = new ManualTransport();
+    ManualTransport target = new ManualTransport();
+    CompletableFuture<LiveConnectConfig> firstConfig = new CompletableFuture<>();
+    CompletableFuture<LiveConnectConfig> targetConfig = new CompletableFuture<>();
+    Gemini gemini =
+        new Gemini("gemini-live", "fake-api-key") {
+          @Override
+          protected CompletableFuture<GeminiLiveTransport> connectLiveTransport(
+              String name, LiveConnectConfig config) {
+            if (firstConfig.complete(config)) {
+              return CompletableFuture.completedFuture(first);
+            }
+            targetConfig.complete(config);
+            return CompletableFuture.completedFuture(target);
+          }
+        };
+    LlmAgent refund = LlmAgent.builder().name("refund").model(gemini).build();
+    InMemoryRunner runner =
+        new InMemoryRunner(LlmAgent.builder().name("root").model(gemini).subAgents(refund).build());
+    Session session = runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+    var unused =
+        runner
+            .sessionService()
+            .appendEvent(
+                session,
+                Event.builder()
+                    .id("existing")
+                    .author("user")
+                    .content(userContent(Part.fromText("previous conversation")))
+                    .build())
+            .blockingGet();
+    LiveRequestQueue queue = new LiveRequestQueue();
+    TestSubscriber<Event> events =
+        runner
+            .runLive(
+                session,
+                queue,
+                RunConfig.builder()
+                    .streamingMode(StreamingMode.BIDI)
+                    .sessionResumption(SessionResumptionConfig.builder().handle("saved").build())
+                    .build())
+            .test();
+    try {
+      queue.content(userContent(Part.fromText("continue")));
+      assertThat(firstConfig.get(5, TimeUnit.SECONDS).sessionResumption().orElseThrow().handle())
+          .hasValue("saved");
+      assertThat(texts(first.firstContentSent.get(5, TimeUnit.SECONDS)))
+          .containsExactly("continue");
+
+      first.emit(
+          toolCallMessage(
+              FunctionCall.builder()
+                  .id("transfer")
+                  .name("transfer_to_agent")
+                  .args(ImmutableMap.of("agent_name", "refund"))
+                  .build()));
+      assertThat(targetConfig.get(5, TimeUnit.SECONDS).sessionResumption().orElseThrow().handle())
+          .isEmpty();
+      assertThat(texts(target.firstContentSent.get(5, TimeUnit.SECONDS)))
+          .contains("previous conversation");
+    } finally {
+      queue.close();
+    }
+    events.awaitDone(5, TimeUnit.SECONDS).assertComplete().assertNoErrors();
   }
 
   @Test
@@ -1857,6 +2111,41 @@ public final class GeminiLlmConnectionTest {
     public CompletableFuture<Void> close() {
       closeCount.incrementAndGet();
       return CompletableFuture.completedFuture(null);
+    }
+  }
+
+  /** Exposes the registered receiver so tests can deliver server messages after subscribing. */
+  private static final class ManualTransport extends FakeTransport {
+    private final CompletableFuture<Consumer<LiveServerMessage>> receiver =
+        new CompletableFuture<>();
+    private final CompletableFuture<LiveSendClientContentParameters> firstContentSent =
+        new CompletableFuture<>();
+    private final CompletableFuture<Void> transportClosed = new CompletableFuture<>();
+
+    ManualTransport() {
+      super(/* endStreamOnReceive= */ false);
+    }
+
+    @Override
+    public CompletableFuture<Void> receive(
+        Consumer<LiveServerMessage> onMessage, Runnable onStreamEnd) {
+      receiver.complete(onMessage);
+      return CompletableFuture.completedFuture(null);
+    }
+
+    @Override
+    public CompletableFuture<Void> sendClientContent(LiveSendClientContentParameters params) {
+      firstContentSent.complete(params);
+      return super.sendClientContent(params);
+    }
+
+    @Override
+    public CompletableFuture<Void> close() {
+      return super.close().thenRun(() -> transportClosed.complete(null));
+    }
+
+    void emit(LiveServerMessage message) throws Exception {
+      receiver.get(5, TimeUnit.SECONDS).accept(message);
     }
   }
 

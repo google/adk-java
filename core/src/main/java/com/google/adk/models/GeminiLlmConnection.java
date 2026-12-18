@@ -73,8 +73,8 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   private final CompositeDisposable disposables = new CompositeDisposable();
   private final AtomicBoolean closed = new AtomicBoolean(false);
   // Both used only by handleServerMessage, which genai's WebSocket listener calls one at a time.
-  private final PendingText pendingText = new PendingText();
-  private final PendingTranscriptions pendingTranscriptions;
+  private PendingText pendingText = new PendingText();
+  private PendingTranscriptions pendingTranscriptions;
   // Gemini 3.x Live models expect audio and video in dedicated fields, as in ADK Python.
   private final boolean sendsAudioAndVideoSeparately;
   private final boolean vertexAi;
@@ -121,7 +121,10 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
       return;
     }
     transport
-        .receive(this::handleServerMessage, this::completeReceive)
+        .receive(
+            message ->
+                handleServerMessage(message, transport instanceof ResumableGeminiLiveTransport),
+            this::completeReceive)
         .exceptionally(
             error -> {
               handleReceiveError(error);
@@ -139,17 +142,22 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   }
 
   /** Processes messages received from the WebSocket server. */
-  private void handleServerMessage(LiveServerMessage message) {
+  private void handleServerMessage(LiveServerMessage message, boolean resumesOnGoAway) {
     if (closed.get()) {
       return;
     }
 
     Observable<LlmResponse> llmResponse =
-        convertToServerResponse(message, pendingText, pendingTranscriptions);
+        convertToServerResponse(message, pendingText, pendingTranscriptions, resumesOnGoAway);
     if (!disposables.add(
         llmResponse.subscribe(responseProcessor::onNext, responseProcessor::onError))) {
       logger.warn(
           "disposables container already disposed, the subscription will be disposed immediately");
+    }
+    if (resumesOnGoAway && message.goAway().isPresent()) {
+      // The new connection starts at a server checkpoint. Its text belongs to a new buffer.
+      pendingText = new PendingText();
+      pendingTranscriptions = new PendingTranscriptions(pendingTranscriptions.inputArrivesInFull);
     }
   }
 
@@ -164,10 +172,21 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
       LiveServerMessage message,
       PendingText pendingText,
       PendingTranscriptions pendingTranscriptions) {
+    return convertToServerResponse(message, pendingText, pendingTranscriptions, false);
+  }
+
+  private static Observable<LlmResponse> convertToServerResponse(
+      LiveServerMessage message,
+      PendingText pendingText,
+      PendingTranscriptions pendingTranscriptions,
+      boolean resumesOnGoAway) {
     return Observable.create(emitter -> {
       // AtomicBoolean is used to modify state from within lambdas, which
       // require captured variables to be effectively final.
-      final AtomicBoolean handled = new AtomicBoolean(false);
+      final AtomicBoolean handled =
+          new AtomicBoolean(
+              message.sessionResumptionUpdate().isPresent()
+                  || (resumesOnGoAway && message.goAway().isPresent()));
       message
           .serverContent()
           .ifPresent(serverContent -> {
@@ -467,19 +486,19 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
       return Completable.complete();
     }
     LiveSendRealtimeInputParameters built = parameters.build();
-    return Completable.fromFuture(
+    return Completable.fromCompletionStage(
         transportFuture.thenCompose(transport -> transport.sendRealtimeInput(built)));
   }
 
   /** Helper to send client content parameters. */
   private Completable sendClientContentInternal(LiveSendClientContentParameters parameters) {
-    return Completable.fromFuture(
+    return Completable.fromCompletionStage(
         transportFuture.thenCompose(transport -> transport.sendClientContent(parameters)));
   }
 
   /** Helper to send tool response parameters. */
   private Completable sendToolResponseInternal(LiveSendToolResponseParameters parameters) {
-    return Completable.fromFuture(
+    return Completable.fromCompletionStage(
         transportFuture.thenCompose(transport -> transport.sendToolResponse(parameters)));
   }
 

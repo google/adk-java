@@ -39,6 +39,7 @@ import com.google.genai.types.CustomizedAvatar;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.Modality;
 import com.google.genai.types.Schema;
+import com.google.genai.types.SessionResumptionConfig;
 import com.google.genai.types.SpeechConfig;
 import com.google.genai.types.VoiceConfig;
 import io.reactivex.rxjava3.core.Flowable;
@@ -228,6 +229,7 @@ public final class BasicTest {
     assertThat(updatedRequest.liveConnectConfig()).isNotNull();
     assertThat(updatedRequest.liveConnectConfig().responseModalities().get()).isEmpty();
     assertThat(updatedRequest.liveConnectConfig().speechConfig()).hasValue(TEST_SPEECH_CONFIG);
+    assertThat(updatedRequest.liveConnectConfig().sessionResumption()).isEmpty();
     assertThat(updatedRequest.liveConnectConfig().outputAudioTranscription()).isEmpty();
     assertThat(result.events()).isEmpty();
   }
@@ -313,5 +315,23 @@ public final class BasicTest {
     assertThat(updatedRequest.liveConnectConfig().inputAudioTranscription())
         .hasValue(TEST_AUDIO_TRANSCRIPTION_CONFIG);
     assertThat(result.events()).isEmpty();
+  }
+
+  @Test
+  public void processRequest_passesSessionResumptionToLiveConnectConfig() {
+    SessionResumptionConfig resumption = SessionResumptionConfig.builder().handle("saved").build();
+    RunConfig runConfig =
+        RunConfig.builder()
+            .streamingMode(RunConfig.StreamingMode.BIDI)
+            .sessionResumption(resumption)
+            .build();
+
+    RequestProcessingResult result =
+        basicProcessor
+            .processRequest(createInvocationContext(testAgent, runConfig), initialRequest)
+            .blockingGet();
+
+    assertThat(result.updatedRequest().liveConnectConfig().sessionResumption())
+        .hasValue(resumption);
   }
 }

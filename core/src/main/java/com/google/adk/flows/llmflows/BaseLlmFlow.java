@@ -56,6 +56,7 @@ import com.google.common.collect.Sets;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
+import com.google.genai.types.SessionResumptionConfig;
 import com.google.genai.types.Transcription;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
@@ -716,11 +717,12 @@ public abstract class BaseLlmFlow implements BaseFlow {
                   ? agent.resolvedModel().model().get()
                   : LlmRegistry.getLlm(agent.resolvedModel().modelName().get());
           // Skips callLlm, so checked here; unreplayable files are dropped, not turned to text.
-          LlmRequest liveRequest =
+          LlmRequest filteredLiveRequest =
               invocationContext.fileUriPolicy().checksAllContent()
                   ? FileUris.filter(
                       invocationContext, withoutUnreplayableFileData(llmRequestAfterPreprocess))
                   : llmRequestAfterPreprocess;
+          LlmRequest liveRequest = withInitialLiveHandle(invocationContext, filteredLiveRequest);
           BaseLlmConnection connection = llm.connect(liveRequest);
           Completable historySent =
               sendLiveHistory(
@@ -852,7 +854,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
       String eventIdForSendData,
       Context spanContext) {
     // Uses the span itself, not the current one, since the send may finish on another thread.
-    return llmRequest.contents().isEmpty()
+    // A resumed session already has the conversation history associated with its handle.
+    return llmRequest.contents().isEmpty() || liveSessionHandle(llmRequest).isPresent()
         ? Completable.complete()
         : Completable.defer(() -> {
               Tracing.traceSendData(
@@ -864,6 +867,29 @@ public abstract class BaseLlmFlow implements BaseFlow {
                     .setParent(spanContext)
                     .onError((span, error) ->
                         Tracing.recordFailure(span, error, Tracing.failureDescription(error))));
+  }
+
+  /** Clears a handle already used by this invocation before opening a fresh connection. */
+  private static LlmRequest withInitialLiveHandle(InvocationContext context, LlmRequest request) {
+    if (liveSessionHandle(request).isEmpty() || context.claimInitialLiveSessionHandle()) {
+      return request;
+    }
+    var config = request.liveConnectConfig();
+    return request.toBuilder()
+        .liveConnectConfig(
+            config.toBuilder()
+                .sessionResumption(
+                    config.sessionResumption().orElseThrow().toBuilder().clearHandle())
+                .build())
+        .build();
+  }
+
+  private static Optional<String> liveSessionHandle(LlmRequest request) {
+    return request
+        .liveConnectConfig()
+        .sessionResumption()
+        .flatMap(SessionResumptionConfig::handle)
+        .filter(handle -> !handle.isEmpty());
   }
 
   /**

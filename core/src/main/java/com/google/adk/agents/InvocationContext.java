@@ -58,6 +58,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jspecify.annotations.Nullable;
 
@@ -74,6 +75,7 @@ public class InvocationContext {
   private final Session session;
   @Nullable private final Content userContent;
   private final RunConfig runConfig;
+  private final AtomicBoolean initialLiveSessionHandleUsed;
   @Nullable private final EventsCompactionConfig eventsCompactionConfig;
   @Nullable private final ContextCacheConfig contextCacheConfig;
   private final FileUriPolicy fileUriPolicy;
@@ -119,6 +121,7 @@ public class InvocationContext {
     this.session = builder.session;
     this.userContent = builder.userContent;
     this.runConfig = builder.runConfig;
+    this.initialLiveSessionHandleUsed = builder.initialLiveSessionHandleUsed;
     this.endInvocation = builder.endInvocation;
     this.eventsCompactionConfig = builder.eventsCompactionConfig;
     this.contextCacheConfig = builder.contextCacheConfig;
@@ -387,6 +390,11 @@ public class InvocationContext {
   /** Returns the configuration for the current agent run. */
   public RunConfig runConfig() {
     return runConfig;
+  }
+
+  /** Reserves the caller's live session handle for the first connection of this invocation. */
+  public boolean claimInitialLiveSessionHandle() {
+    return initialLiveSessionHandleUsed.compareAndSet(false, true);
   }
 
   /**
@@ -850,6 +858,7 @@ public class InvocationContext {
       this.session = context.session;
       this.userContent = context.userContent;
       this.runConfig = context.runConfig;
+      this.initialLiveSessionHandleUsed = context.initialLiveSessionHandleUsed;
       this.endInvocation = context.endInvocation;
       this.eventsCompactionConfig = context.eventsCompactionConfig;
       this.contextCacheConfig = context.contextCacheConfig;
@@ -889,6 +898,7 @@ public class InvocationContext {
     private Session session;
     @Nullable private Content userContent = null;
     private RunConfig runConfig = RunConfig.builder().build();
+    private AtomicBoolean initialLiveSessionHandleUsed = new AtomicBoolean();
     private boolean endInvocation = false;
     @Nullable private EventsCompactionConfig eventsCompactionConfig;
     @Nullable private ContextCacheConfig contextCacheConfig;
