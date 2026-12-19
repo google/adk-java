@@ -23,6 +23,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.annotations.Experimental;
+import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.ToolContext;
 import com.google.common.base.Strings;
@@ -49,10 +50,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * within a scope, so a success with one tool resets that tool's counter without forgiving
  * another's.
  *
- * <p>A failure is an error a tool emits, such as {@code Single.error}, or an error the {@link
- * ResultErrorExtractor} finds in a result. {@code FunctionTool} returns an exception thrown by its
- * method as a {@code {"status": "error"}} result, so such failures reach this plugin only through a
- * result error extractor. Calls to a tool name the agent does not have never reach this plugin.
+ * <p>A failure is an error a tool emits, such as {@code Single.error}, an error the {@link
+ * ResultErrorExtractor} finds in a result, or a call to an unregistered tool name. {@code
+ * FunctionTool} returns an exception thrown by its method as a {@code {"status": "error"}} result,
+ * so such failures reach this plugin only through a result error extractor.
  *
  * <p>Port of adk-python's {@code ReflectAndRetryToolPlugin} ({@code
  * plugins/reflect_retry_tool_plugin.py}).
@@ -295,7 +296,12 @@ public final class ReflectAndRetryToolPlugin extends BasePlugin {
   @Override
   public Maybe<Map<String, Object>> onToolErrorCallback(
       BaseTool tool, Map<String, Object> toolArgs, ToolContext toolContext, Throwable error) {
-    return Maybe.defer(() -> handleToolError(tool, toolArgs, toolContext, error));
+    return Maybe.defer(() -> {
+      Maybe<Map<String, Object>> handled = handleToolError(tool, toolArgs, toolContext, error);
+      // The flow answers an unknown tool instead of rethrowing, so fail the run here as Python
+      // does.
+      return Functions.isMissingTool(tool) ? handled.switchIfEmpty(Maybe.error(error)) : handled;
+    });
   }
 
   /** The key failure counts are grouped under, per the configured {@link TrackingScope}. */

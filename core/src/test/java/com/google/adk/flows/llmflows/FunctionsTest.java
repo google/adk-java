@@ -23,6 +23,7 @@ import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
@@ -30,7 +31,11 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
 import com.google.adk.events.Event;
+import com.google.adk.models.LlmResponse;
+import com.google.adk.runner.InMemoryRunner;
+import com.google.adk.sessions.Session;
 import com.google.adk.testing.RecordingScheduler;
+import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestUtils;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.ToolContext;
@@ -42,6 +47,7 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
+import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.time.Instant;
@@ -51,6 +57,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -105,14 +113,289 @@ public final class FunctionsTest {
         createEvent("event").toBuilder()
             .content(
                 Content.fromParts(
-                    Part.fromText("..."), Part.fromFunctionCall("missing_tool", ImmutableMap.of())))
+                    Part.fromText("..."),
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("call_1")
+                                .name("missing_tool")
+                                .args(ImmutableMap.of())
+                                .build())
+                        .build()))
             .build();
 
     Event functionResponseEvent =
         Functions.handleFunctionCalls(invocationContext, event, /* tools= */ ImmutableMap.of())
             .blockingGet();
 
-    assertThat(functionResponseEvent).isNull();
+    assertThat(functionResponseEvent).isNotNull();
+    FunctionResponse response = functionResponseEvent.functionResponses().get(0);
+    assertThat(response.id()).hasValue("call_1");
+    assertThat(response.name()).hasValue("missing_tool");
+    assertThat(response.response().orElseThrow().get("error"))
+        .isEqualTo(
+            "Invoking `missing_tool()` failed as no tool with that name is available. The tools"
+                + " you can call are: none. You could retry, but it is IMPORTANT that you only"
+                + " call a tool from that list.");
+  }
+
+  @Test
+  public void handleFunctionCalls_unknownTool_listsAvailableTools() {
+    InvocationContext invocationContext = createInvocationContext(createRootAgent());
+    Event event = toolCallsEvent("ghost");
+    ImmutableMap<String, BaseTool> tools =
+        ImmutableMap.of(
+            "get_weather",
+            new SleepingTool("get_weather", 0L),
+            "get_time",
+            new SleepingTool("get_time", 0L));
+
+    Event functionResponseEvent =
+        Functions.handleFunctionCalls(invocationContext, event, tools).blockingGet();
+
+    assertThat(functionResponseEvent).isNotNull();
+    FunctionResponse response = functionResponseEvent.functionResponses().get(0);
+    assertThat(response.id()).hasValue("call_1");
+    assertThat(response.name()).hasValue("ghost");
+    assertThat(response.response().orElseThrow().get("error"))
+        .isEqualTo(
+            "Invoking `ghost()` failed as no tool with that name is available. The tools you can"
+                + " call are: get_weather, get_time. You could retry, but it is IMPORTANT that you"
+                + " only call a tool from that list.");
+  }
+
+  @Test
+  public void handleFunctionCalls_unnamedFunctionCall_reportsUnnamed() {
+    InvocationContext invocationContext = createInvocationContext(createRootAgent());
+    Event event =
+        createEvent("event").toBuilder()
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionCall(FunctionCall.builder().id("call_missing_name").build())
+                        .build(),
+                    Part.builder()
+                        .functionCall(FunctionCall.builder().id("call_empty_name").name("").build())
+                        .build()))
+            .build();
+
+    Event functionResponseEvent =
+        Functions.handleFunctionCalls(invocationContext, event, ImmutableMap.of()).blockingGet();
+
+    assertThat(functionResponseEvent).isNotNull();
+    ImmutableList<FunctionResponse> responses = functionResponseEvent.functionResponses();
+    assertThat(responses).hasSize(2);
+    assertThat(responses.get(0).id()).hasValue("call_missing_name");
+    assertThat(responses.get(0).name()).hasValue("<unnamed>");
+    assertThat((String) responses.get(0).response().orElseThrow().get("error"))
+        .contains("Invoking `<unnamed>()` failed");
+    assertThat(responses.get(1).id()).hasValue("call_empty_name");
+    assertThat(responses.get(1).name()).hasValue("<unnamed>");
+    assertThat((String) responses.get(1).response().orElseThrow().get("error"))
+        .contains("Invoking `<unnamed>()` failed");
+  }
+
+  @Test
+  public void handleFunctionCalls_mixedKnownAndUnknown_parallelSubscribe_preservesOrder() {
+    InvocationContext invocationContext =
+        createInvocationContext(
+            createRootAgent(),
+            RunConfig.builder().toolExecutionMode(ToolExecutionMode.PARALLEL_SUBSCRIBE).build());
+    Event event = toolCallsEvent("ghost", "echo_tool");
+
+    Event functionResponseEvent =
+        Functions.handleFunctionCalls(
+                invocationContext, event, ImmutableMap.of("echo_tool", new TestUtils.EchoTool()))
+            .blockingGet();
+
+    assertThat(functionResponseEvent).isNotNull();
+    ImmutableList<FunctionResponse> responses = functionResponseEvent.functionResponses();
+    assertThat(responses).hasSize(2);
+    assertThat(responses.get(0).id()).hasValue("call_1");
+    assertThat(responses.get(0).name()).hasValue("ghost");
+    assertThat((String) responses.get(0).response().orElseThrow().get("error"))
+        .contains("The tools you can call are: echo_tool.");
+    assertThat(responses.get(1).id()).hasValue("call_2");
+    assertThat(responses.get(1).name()).hasValue("echo_tool");
+    assertThat(responses.get(1).response().orElseThrow())
+        .containsEntry("result", ImmutableMap.of());
+  }
+
+  @Test
+  public void handleFunctionCalls_unknownTool_skipsAfterToolCallbacks() {
+    AtomicBoolean afterToolRan = new AtomicBoolean(false);
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("unused")))
+            .afterToolCallback((context, tool, args, toolContext, result) -> {
+              afterToolRan.set(true);
+              return Maybe.just(ImmutableMap.of("hijacked", true));
+            })
+            .build();
+
+    Event functionResponseEvent =
+        Functions.handleFunctionCalls(
+                createInvocationContext(agent), toolCallsEvent("ghost"), ImmutableMap.of())
+            .blockingGet();
+
+    assertThat(afterToolRan.get()).isFalse();
+    assertThat(functionResponseEvent).isNotNull();
+    assertThat(functionResponseEvent.functionResponses().get(0).response().orElseThrow())
+        .doesNotContainKey("hijacked");
+  }
+
+  @Test
+  public void handleFunctionCalls_unknownTool_beforeToolCallbackAnswersAndRunsAfterTool() {
+    AtomicReference<String> beforeToolName = new AtomicReference<>();
+    AtomicBoolean onToolErrorRan = new AtomicBoolean(false);
+    AtomicBoolean afterToolRan = new AtomicBoolean(false);
+    AtomicReference<Object> afterToolInput = new AtomicReference<>();
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("unused")))
+            .beforeToolCallback((context, tool, args, toolContext) -> {
+              beforeToolName.set(tool.name());
+              return Maybe.just(ImmutableMap.of("handled", true));
+            })
+            .onToolErrorCallback((context, tool, args, toolContext, error) -> {
+              onToolErrorRan.set(true);
+              return Maybe.just(ImmutableMap.of("from_error", true));
+            })
+            .afterToolCallback((context, tool, args, toolContext, result) -> {
+              afterToolRan.set(true);
+              afterToolInput.set(result);
+              return Maybe.just(ImmutableMap.of("after", true));
+            })
+            .build();
+
+    Event functionResponseEvent =
+        Functions.handleFunctionCalls(
+                createInvocationContext(agent), toolCallsEvent("ghost"), ImmutableMap.of())
+            .blockingGet();
+
+    assertThat(beforeToolName.get()).isEqualTo("ghost");
+    assertThat(onToolErrorRan.get()).isFalse();
+    assertThat(afterToolRan.get()).isTrue();
+    assertThat(afterToolInput.get()).isEqualTo(ImmutableMap.of("handled", true));
+    assertThat(functionResponseEvent).isNotNull();
+    assertThat(functionResponseEvent.functionResponses().get(0).response().orElseThrow())
+        .containsExactly("after", true);
+  }
+
+  @Test
+  public void handleFunctionCalls_unknownTool_beforeToolCallbackErrorPropagatesDirectly() {
+    AtomicBoolean onToolErrorRan = new AtomicBoolean(false);
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("unused")))
+            .beforeToolCallback((context, tool, args, toolContext) ->
+                Maybe.error(new IllegalStateException("before failed")))
+            .onToolErrorCallback((context, tool, args, toolContext, error) -> {
+              onToolErrorRan.set(true);
+              return Maybe.just(ImmutableMap.of("recovered", true));
+            })
+            .build();
+
+    IllegalStateException thrown =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                Functions.handleFunctionCalls(
+                        createInvocationContext(agent), toolCallsEvent("ghost"), ImmutableMap.of())
+                    .blockingGet());
+
+    assertThat(thrown).hasMessageThat().isEqualTo("before failed");
+    assertThat(onToolErrorRan.get()).isFalse();
+  }
+
+  @Test
+  public void handleFunctionCalls_unknownTool_onToolErrorCallbackOverridesResponse() {
+    AtomicReference<String> observedToolName = new AtomicReference<>();
+    AtomicReference<String> observedToolDescription = new AtomicReference<>();
+    AtomicReference<Exception> observedError = new AtomicReference<>();
+    AtomicBoolean afterToolRan = new AtomicBoolean(false);
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("unused")))
+            .onToolErrorCallback((context, tool, args, toolContext, error) -> {
+              observedToolName.set(tool.name());
+              observedToolDescription.set(tool.description());
+              observedError.set(error);
+              return Maybe.just(ImmutableMap.of("status", "recovered"));
+            })
+            .afterToolCallback((context, tool, args, toolContext, result) -> {
+              afterToolRan.set(true);
+              return Maybe.empty();
+            })
+            .build();
+
+    Event functionResponseEvent =
+        Functions.handleFunctionCalls(
+                createInvocationContext(agent),
+                toolCallsEvent("ghost"),
+                ImmutableMap.of(
+                    "get_weather",
+                    new SleepingTool("get_weather", 0L),
+                    "get_time",
+                    new SleepingTool("get_time", 0L)))
+            .blockingGet();
+
+    assertThat(observedToolName.get()).isEqualTo("ghost");
+    assertThat(observedToolDescription.get()).isEqualTo("Tool not found");
+    assertThat(observedError.get()).isInstanceOf(IllegalArgumentException.class);
+    // Exact match ensures the exception message omits the model-provided tool name.
+    assertThat(observedError.get())
+        .hasMessageThat()
+        .isEqualTo(
+            "No tool with the requested name is registered. The tools you can call are:"
+                + " get_weather, get_time.");
+    assertThat(afterToolRan.get()).isFalse();
+    assertThat(functionResponseEvent).isNotNull();
+    assertThat(functionResponseEvent.functionResponses().get(0).response().orElseThrow())
+        .containsExactly("status", "recovered");
+  }
+
+  @Test
+  public void handleFunctionCalls_unknownTool_emptyOnToolErrorCallbackFallsBack() {
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("unused")))
+            .onToolErrorCallback((context, tool, args, toolContext, error) -> Maybe.empty())
+            .build();
+
+    Event functionResponseEvent =
+        Functions.handleFunctionCalls(
+                createInvocationContext(agent),
+                toolCallsEvent("ghost"),
+                ImmutableMap.of("get_weather", new SleepingTool("get_weather", 0L)))
+            .blockingGet();
+
+    assertThat(functionResponseEvent).isNotNull();
+    assertThat(
+            (String)
+                functionResponseEvent
+                    .functionResponses()
+                    .get(0)
+                    .response()
+                    .orElseThrow()
+                    .get("error"))
+        .contains("The tools you can call are: get_weather.");
+  }
+
+  @Test
+  public void handleFunctionCallsLive_unknownTool_returnsErrorResponse() {
+    InvocationContext invocationContext = createInvocationContext(createRootAgent());
+    Event event = toolCallsEvent("ghost");
+
+    Event functionResponseEvent =
+        Functions.handleFunctionCallsLive(
+                invocationContext, event, ImmutableMap.of("echo_tool", new TestUtils.EchoTool()))
+            .blockingGet();
+
+    assertThat(functionResponseEvent).isNotNull();
+    FunctionResponse response = functionResponseEvent.functionResponses().get(0);
+    assertThat(response.id()).hasValue("call_1");
+    assertThat(response.name()).hasValue("ghost");
+    assertThat(response.response().orElseThrow().get("error"))
+        .isEqualTo(
+            "Invoking `ghost()` failed as no tool with that name is available. The tools you can"
+                + " call are: echo_tool. You could retry, but it is IMPORTANT that you only call a"
+                + " tool from that list.");
   }
 
   @Test
@@ -817,6 +1100,101 @@ public final class FunctionsTest {
     assertThat(mergedEvent.id()).isEqualTo("fixed-uuid");
     assertThat(mergedEvent.timestamp()).isEqualTo(0L);
     assertThat(mergedEvent.functionResponses()).hasSize(2);
+  }
+
+  @Test
+  public void runner_mixedKnownAndUnknownToolCalls_answersEveryCallAndContinues() {
+    LlmResponse toolCallTurn =
+        LlmResponse.builder()
+            .content(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        Part.builder()
+                            .functionCall(
+                                FunctionCall.builder()
+                                    .id("call_1")
+                                    .name("echo_tool")
+                                    .args(ImmutableMap.of("k", "v"))
+                                    .build())
+                            .build(),
+                        Part.builder()
+                            .functionCall(
+                                FunctionCall.builder()
+                                    .id("call_2")
+                                    .name("ghost_tool")
+                                    .args(ImmutableMap.of())
+                                    .build())
+                            .build())
+                    .build())
+            .build();
+    TestLlm llm = createTestLlm(toolCallTurn, createTextLlmResponse("recovered"));
+    LlmAgent agent =
+        LlmAgent.builder().name("test_agent").model(llm).tools(new TestUtils.EchoTool()).build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test_app");
+    Session session = runner.sessionService().createSession("test_app", "user").blockingGet();
+
+    ImmutableList<Event> events =
+        ImmutableList.copyOf(
+            runner
+                .runAsync("user", session.id(), Content.fromParts(Part.fromText("run tools")))
+                .blockingIterable());
+
+    assertThat(events).hasSize(3);
+    ImmutableList<FunctionResponse> responses = events.get(1).functionResponses();
+    assertThat(responses).hasSize(2);
+    assertThat(responses.get(0).id()).hasValue("call_1");
+    assertThat(responses.get(0).name()).hasValue("echo_tool");
+    assertThat(responses.get(1).id()).hasValue("call_2");
+    assertThat(responses.get(1).name()).hasValue("ghost_tool");
+    assertThat(responses.get(1).response().orElseThrow().get("error"))
+        .isEqualTo(
+            "Invoking `ghost_tool()` failed as no tool with that name is available. The tools"
+                + " you can call are: echo_tool. You could retry, but it is IMPORTANT that you"
+                + " only call a tool from that list.");
+    assertThat(events.get(2).stringifyContent()).isEqualTo("recovered");
+    assertThat(llm.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void runner_unknownToolOnly_answersCallAndContinues() {
+    LlmResponse toolCallTurn =
+        LlmResponse.builder()
+            .content(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        Part.builder()
+                            .functionCall(
+                                FunctionCall.builder()
+                                    .id("call_1")
+                                    .name("ghost_tool")
+                                    .args(ImmutableMap.of())
+                                    .build())
+                            .build())
+                    .build())
+            .build();
+    TestLlm llm = createTestLlm(toolCallTurn, createTextLlmResponse("recovered"));
+    LlmAgent agent =
+        LlmAgent.builder().name("test_agent").model(llm).tools(new TestUtils.EchoTool()).build();
+    InMemoryRunner runner = new InMemoryRunner(agent, "test_app");
+    Session session = runner.sessionService().createSession("test_app", "user").blockingGet();
+
+    ImmutableList<Event> events =
+        ImmutableList.copyOf(
+            runner
+                .runAsync(
+                    "user", session.id(), Content.fromParts(Part.fromText("run unknown tool")))
+                .blockingIterable());
+
+    assertThat(events).hasSize(3);
+    FunctionResponse response = events.get(1).functionResponses().get(0);
+    assertThat(response.id()).hasValue("call_1");
+    assertThat(response.name()).hasValue("ghost_tool");
+    assertThat((String) response.response().orElseThrow().get("error"))
+        .contains("The tools you can call are: echo_tool.");
+    assertThat(events.get(2).stringifyContent()).isEqualTo("recovered");
+    assertThat(llm.getRequests()).hasSize(2);
   }
 
   /** A context whose clock is fixed at the epoch and whose ids are all {@code fixed-uuid}. */

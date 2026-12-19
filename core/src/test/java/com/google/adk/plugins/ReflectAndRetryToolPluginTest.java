@@ -753,13 +753,54 @@ public class ReflectAndRetryToolPluginTest {
   }
 
   @Test
-  public void unknownToolName_neverReachesThePlugin() {
+  public void unregisteredToolName_guidanceListsRegisteredTools() {
     TestLlm llm = createTestLlm(call(UNKNOWN_TOOL, ImmutableMap.of()), createTextLlmResponse("x"));
 
     run(llm, tool, ReflectAndRetryToolPlugin.builder().build()).assertComplete();
 
-    assertThat(llm.getRequests().stream().anyMatch(ReflectAndRetryToolPluginTest::hasGuidance))
-        .isFalse();
+    Map<String, Object> response = functionResponseIn(llm.getRequests().get(1));
+    assertThat(response).containsEntry(RESPONSE_TYPE_KEY, RESPONSE_TYPE);
+    assertThat(response).containsEntry("retry_count", 1);
+    assertThat((String) response.get("reflection_guidance"))
+        .contains(
+            "No tool with the requested name is registered. The tools you can call are: "
+                + TOOL_NAME
+                + ".");
+  }
+
+  @Test
+  public void unregisteredToolNamePastTheLimit_failsTheRun() {
+    TestLlm llm =
+        createTestLlm(
+            call(UNKNOWN_TOOL, ImmutableMap.of()),
+            call(UNKNOWN_TOOL, ImmutableMap.of()),
+            createTextLlmResponse("unreachable"));
+
+    run(llm, tool, ReflectAndRetryToolPlugin.builder().maxRetries(1).build())
+        .assertError(e ->
+            e instanceof IllegalArgumentException
+                && ("No tool with the requested name is registered. The tools you can call are:"
+                        + " "
+                        + TOOL_NAME
+                        + ".")
+                    .equals(e.getMessage()));
+    assertThat(llm.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void unregisteredToolNameMaxRetriesZero_failsImmediately() {
+    TestLlm llm =
+        createTestLlm(call(UNKNOWN_TOOL, ImmutableMap.of()), createTextLlmResponse("unreachable"));
+
+    run(llm, tool, ReflectAndRetryToolPlugin.builder().maxRetries(0).build())
+        .assertError(e ->
+            e instanceof IllegalArgumentException
+                && ("No tool with the requested name is registered. The tools you can call are:"
+                        + " "
+                        + TOOL_NAME
+                        + ".")
+                    .equals(e.getMessage()));
+    assertThat(llm.getRequests()).hasSize(1);
   }
 
   /**

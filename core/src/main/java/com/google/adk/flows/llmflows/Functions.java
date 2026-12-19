@@ -87,6 +87,10 @@ public final class Functions {
 
   private static final Logger logger = LoggerFactory.getLogger(Functions.class);
 
+  static final String UNNAMED_TOOL = "<unnamed>";
+  private static final String TOOL_NOT_FOUND_ERROR =
+      "No tool with the requested name is registered";
+
   /** Generates a unique ID for a function call. */
   public static String generateClientFunctionCallId() {
     return FunctionCallIds.generateClientFunctionCallId();
@@ -169,15 +173,6 @@ public final class Functions {
       Map<String, ToolConfirmation> toolConfirmations) {
     ImmutableList<FunctionCall> functionCalls = functionCallEvent.functionCalls();
 
-    List<FunctionCall> validFunctionCalls = new ArrayList<>();
-    for (FunctionCall functionCall : functionCalls) {
-      if (!tools.containsKey(functionCall.name().get())) {
-        logger.warn("Tool not found: {}", functionCall.name().get());
-      } else {
-        validFunctionCalls.add(functionCall);
-      }
-    }
-
     Context parentContext = Context.current();
     Function<FunctionCall, Maybe<Event>> functionCallMapper =
         getFunctionCallMapper(invocationContext, tools, toolConfirmations, false, parentContext);
@@ -186,13 +181,13 @@ public final class Functions {
     // call order, as in Python. Other failures keep nothing, as before.
     Map<Integer, Event> finished = new ConcurrentSkipListMap<>();
     Map<FunctionCall, Integer> callIndex = new IdentityHashMap<>();
-    for (int i = 0; i < validFunctionCalls.size(); i++) {
-      callIndex.put(validFunctionCalls.get(i), i);
+    for (int i = 0; i < functionCalls.size(); i++) {
+      callIndex.put(functionCalls.get(i), i);
     }
     Observable<Event> functionResponseEventsObservable =
         buildToolExecutionObservable(
             invocationContext,
-            validFunctionCalls,
+            functionCalls,
             tools,
             call ->
                 functionCallMapper
@@ -251,22 +246,12 @@ public final class Functions {
       Map<String, ToolConfirmation> toolConfirmations) {
     ImmutableList<FunctionCall> functionCalls = functionCallEvent.functionCalls();
 
-    List<FunctionCall> validFunctionCalls = new ArrayList<>();
-    for (FunctionCall functionCall : functionCalls) {
-      if (!tools.containsKey(functionCall.name().get())) {
-        logger.warn("Tool not found: {}", functionCall.name().get());
-      } else {
-        validFunctionCalls.add(functionCall);
-      }
-    }
-
     Context parentContext = Context.current();
     Function<FunctionCall, Maybe<Event>> functionCallMapper =
         getFunctionCallMapper(invocationContext, tools, toolConfirmations, true, parentContext);
 
     Observable<Event> responseEventsObservable =
-        buildToolExecutionObservable(
-            invocationContext, validFunctionCalls, tools, functionCallMapper);
+        buildToolExecutionObservable(invocationContext, functionCalls, tools, functionCallMapper);
 
     return responseEventsObservable
         .toList()
@@ -300,13 +285,13 @@ public final class Functions {
    */
   private static Observable<Event> buildToolExecutionObservable(
       InvocationContext invocationContext,
-      List<FunctionCall> validFunctionCalls,
+      List<FunctionCall> functionCalls,
       Map<String, BaseTool> tools,
       Function<FunctionCall, Maybe<Event>> functionCallMapper) {
     ToolExecutionMode mode = invocationContext.runConfig().toolExecutionMode();
-    boolean sequential = mode == ToolExecutionMode.SEQUENTIAL || validFunctionCalls.size() <= 1;
+    boolean sequential = mode == ToolExecutionMode.SEQUENTIAL || functionCalls.size() <= 1;
     if (sequential) {
-      return Observable.fromIterable(validFunctionCalls).concatMapMaybe(functionCallMapper);
+      return Observable.fromIterable(functionCalls).concatMapMaybe(functionCallMapper);
     }
     if (mode == ToolExecutionMode.PARALLEL_SUBSCRIBE) {
       Scheduler scheduler = resolveWorkerScheduler(invocationContext);
@@ -315,11 +300,11 @@ public final class Functions {
         // up, so each one waits for the previous one to finish, keeping the model's order.
         AtomicReference<Completable> previousComputerAction =
             new AtomicReference<>(Completable.complete());
-        return Observable.fromIterable(validFunctionCalls)
+        return Observable.fromIterable(functionCalls)
             .concatMapEager(call -> {
               Observable<Event> onWorker =
                   functionCallMapper.apply(call).toObservable().subscribeOn(scheduler);
-              if (!(tools.get(call.name().get()) instanceof ComputerUseTool)) {
+              if (!(call.name().map(tools::get).orElse(null) instanceof ComputerUseTool)) {
                 return onWorker;
               }
               CompletableSubject done = CompletableSubject.create();
@@ -332,7 +317,7 @@ public final class Functions {
     }
     // PARALLEL (and NONE, which defaults to PARALLEL): eager subscribe on the caller thread,
     // without offloading to a worker. Async tools run concurrently; blocking tools still block.
-    return Observable.fromIterable(validFunctionCalls)
+    return Observable.fromIterable(functionCalls)
         .concatMapEager(call -> functionCallMapper.apply(call).toObservable());
   }
 
@@ -355,28 +340,32 @@ public final class Functions {
       boolean isLive,
       Context parentContext) {
     return functionCall ->
-        Maybe.defer(
-                () -> {
-                  BaseTool tool = tools.get(functionCall.name().get());
-                  ToolContext toolContext =
-                      ToolContext.builder(invocationContext)
-                          .functionCallId(functionCall.id().orElse(""))
-                          .toolConfirmation(
-                              functionCall.id().map(toolConfirmations::get).orElse(null))
-                          .build();
+        Maybe.defer(() -> {
+              String rawName = functionCall.name().orElse("");
+              BaseTool resolvedTool = tools.get(rawName);
+              BaseTool tool =
+                  resolvedTool != null
+                      ? resolvedTool
+                      : new MissingTool(rawName.isEmpty() ? UNNAMED_TOOL : rawName);
+              ToolContext toolContext =
+                  ToolContext.builder(invocationContext)
+                      .functionCallId(functionCall.id().orElse(""))
+                      .toolConfirmation(functionCall.id().map(toolConfirmations::get).orElse(null))
+                      .build();
 
-                  Map<String, Object> functionArgs =
-                      functionCall.args().map(HashMap::new).orElse(new HashMap<>());
+              Map<String, Object> functionArgs =
+                  functionCall.args().map(HashMap::new).orElse(new HashMap<>());
 
-                  return postProcessFunctionResult(
-                      invocationContext,
-                      tool,
-                      functionCall,
-                      functionArgs,
-                      toolContext,
-                      isLive,
-                      parentContext);
-                })
+              return postProcessFunctionResult(
+                  invocationContext,
+                  tool,
+                  tools,
+                  functionCall,
+                  functionArgs,
+                  toolContext,
+                  isLive,
+                  parentContext);
+            })
             .compose(Tracing.withContext(parentContext));
   }
 
@@ -391,7 +380,8 @@ public final class Functions {
       FunctionCall functionCall,
       Map<String, Object> args) {
     // Case 1: Handle a call to stopStreaming
-    if (functionCall.name().get().equals("stopStreaming") && args.containsKey("functionName")) {
+    if (functionCall.name().filter("stopStreaming"::equals).isPresent()
+        && args.containsKey("functionName")) {
       String functionNameToStop = (String) args.get("functionName");
       ActiveStreamingTool activeTool =
           invocationContext.activeStreamingTools().get(functionNameToStop);
@@ -550,6 +540,7 @@ public final class Functions {
   private static Maybe<Event> postProcessFunctionResult(
       InvocationContext invocationContext,
       BaseTool tool,
+      Map<String, BaseTool> tools,
       FunctionCall functionCall,
       Map<String, Object> functionArgs,
       ToolContext toolContext,
@@ -561,29 +552,60 @@ public final class Functions {
                 tool, invocationContext.agent(), functionArgs, parentContext),
         toolExecution -> {
           Context toolOtelContext = toolExecution.context().otelContext();
-          Maybe<Map<String, Object>> maybeFunctionResult =
-              Maybe.defer(() ->
-                      maybeInvokeBeforeToolCall(invocationContext, tool, functionArgs, toolContext))
-                  .compose(Tracing.withContext(toolOtelContext))
-                  .switchIfEmpty(
-                      Maybe.defer(() ->
-                              isLive
-                                  ? processFunctionLive(
-                                      invocationContext,
-                                      tool,
-                                      toolContext,
-                                      functionCall,
-                                      functionArgs)
-                                  : callTool(tool, functionArgs, toolContext))
-                          .compose(Tracing.withContext(toolOtelContext)));
-          return processFunctionResult(
-                  maybeFunctionResult,
-                  invocationContext,
-                  tool,
-                  functionArgs,
-                  toolContext,
-                  isLive,
-                  toolOtelContext)
+          Maybe<Event> responseEvent;
+          if (tool instanceof MissingTool) {
+            // Let before-tool callbacks answer first; otherwise skip after-tool callbacks.
+            responseEvent =
+                Maybe.defer(() ->
+                        maybeInvokeBeforeToolCall(
+                            invocationContext, tool, functionArgs, toolContext))
+                    .compose(Tracing.withContext(toolOtelContext))
+                    .flatMap(beforeResult ->
+                        applyAfterToolAndBuildEvent(
+                            beforeResult,
+                            invocationContext,
+                            tool,
+                            functionArgs,
+                            toolContext,
+                            toolOtelContext))
+                    .switchIfEmpty(
+                        Maybe.defer(() ->
+                                respondToolNotFound(
+                                    invocationContext,
+                                    tool,
+                                    tools,
+                                    functionArgs,
+                                    toolContext,
+                                    toolOtelContext))
+                            .compose(Tracing.withContext(toolOtelContext)));
+          } else {
+            Maybe<Map<String, Object>> maybeFunctionResult =
+                Maybe.defer(() ->
+                        maybeInvokeBeforeToolCall(
+                            invocationContext, tool, functionArgs, toolContext))
+                    .compose(Tracing.withContext(toolOtelContext))
+                    .switchIfEmpty(
+                        Maybe.defer(() ->
+                                isLive
+                                    ? processFunctionLive(
+                                        invocationContext,
+                                        tool,
+                                        toolContext,
+                                        functionCall,
+                                        functionArgs)
+                                    : callTool(tool, functionArgs, toolContext))
+                            .compose(Tracing.withContext(toolOtelContext)));
+            responseEvent =
+                processFunctionResult(
+                    maybeFunctionResult,
+                    invocationContext,
+                    tool,
+                    functionArgs,
+                    toolContext,
+                    isLive,
+                    toolOtelContext);
+          }
+          return responseEvent
               .compose(Tracing.withContext(toolOtelContext))
               .doOnSuccess(event -> toolExecution.context().setFunctionResponseEvent(event))
               // A child node waiting on the user pauses the tool call rather than failing it.
@@ -594,6 +616,65 @@ public final class Functions {
               });
         },
         ToolExecution::close);
+  }
+
+  private static Maybe<Event> respondToolNotFound(
+      InvocationContext invocationContext,
+      BaseTool tool,
+      Map<String, BaseTool> tools,
+      Map<String, Object> functionArgs,
+      ToolContext toolContext,
+      Context toolOtelContext) {
+    String availableToolNames = tools.isEmpty() ? "none" : String.join(", ", tools.keySet());
+    IllegalArgumentException lookupError =
+        new IllegalArgumentException(
+            TOOL_NOT_FOUND_ERROR + ". The tools you can call are: " + availableToolNames + ".");
+    return Maybe.defer(() ->
+            handleOnToolErrorCallback(
+                invocationContext, tool, functionArgs, toolContext, lookupError))
+        .compose(Tracing.withContext(toolOtelContext))
+        .switchIfEmpty(
+            Maybe.fromCallable(() -> {
+              // The name itself is model-provided, so log only the shape of the miss.
+              logger.warn(
+                  "Model called a tool name that is not registered; {} tool(s) available.",
+                  tools.size());
+              return buildToolNotFoundResponse(tool.name(), availableToolNames);
+            }))
+        .map(response -> buildResponseEvent(tool, response, toolContext, invocationContext));
+  }
+
+  private static ImmutableMap<String, Object> buildToolNotFoundResponse(
+      String toolName, String availableToolNames) {
+    return ImmutableMap.of(
+        "error",
+        String.format(
+            "Invoking `%s()` failed as no tool with that name is available. The tools you can call"
+                + " are: %s. You could retry, but it is IMPORTANT that you only call a tool from"
+                + " that list.",
+            toolName, availableToolNames));
+  }
+
+  /**
+   * Returns whether {@code tool} is the placeholder created for an unregistered tool name.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public static boolean isMissingTool(BaseTool tool) {
+    return tool instanceof MissingTool;
+  }
+
+  /** Stands in for an unregistered tool name so callbacks receive a {@link BaseTool}. */
+  private static final class MissingTool extends BaseTool {
+    MissingTool(String name) {
+      super(name, "Tool not found");
+    }
+
+    @Override
+    public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
+      return Single.error(new IllegalStateException(TOOL_NOT_FOUND_ERROR));
+    }
   }
 
   private static Maybe<Event> processFunctionResult(
@@ -628,34 +709,48 @@ public final class Functions {
           }
           return mappedResult.switchIfEmpty(Single.error(t));
         })
-        .flatMapMaybe(optionalInitialResult -> {
-          Map<String, Object> initialFunctionResult = optionalInitialResult.orElse(null);
-          // A task delegation answers when its task ends, so no callback may answer it now.
-          if (LlmAgent.delegatesTask(tool)
-              && (initialFunctionResult == null || initialFunctionResult.isEmpty())) {
+        .flatMapMaybe(optionalInitialResult ->
+            applyAfterToolAndBuildEvent(
+                optionalInitialResult.orElse(null),
+                invocationContext,
+                tool,
+                functionArgs,
+                toolContext,
+                toolOtelContext));
+  }
+
+  private static Maybe<Event> applyAfterToolAndBuildEvent(
+      @Nullable Map<String, Object> initialFunctionResult,
+      InvocationContext invocationContext,
+      BaseTool tool,
+      Map<String, Object> functionArgs,
+      ToolContext toolContext,
+      Context toolOtelContext) {
+    // A task delegation answers when its task ends, so no callback may answer it now.
+    if (LlmAgent.delegatesTask(tool)
+        && (initialFunctionResult == null || initialFunctionResult.isEmpty())) {
+      return Maybe.empty();
+    }
+
+    return Maybe.defer(() ->
+            maybeInvokeAfterToolCall(
+                invocationContext, tool, functionArgs, toolContext, initialFunctionResult))
+        .compose(Tracing.withContext(toolOtelContext))
+        .map(Optional::of)
+        .defaultIfEmpty(Optional.ofNullable(initialFunctionResult))
+        .flatMapMaybe(finalOptionalResult -> {
+          Map<String, Object> finalFunctionResult = finalOptionalResult.orElse(null);
+          boolean hasNoResult = finalFunctionResult == null || finalFunctionResult.isEmpty();
+          // A long-running tool with no result yet defers its response, so skip the
+          // function-response event to avoid re-invoking the model with a
+          // placeholder. The empty-map case is included because FunctionTool
+          // coerces an absent return into an empty map.
+          if (tool.longRunning() && hasNoResult) {
             return Maybe.empty();
           }
-
-          return Maybe.defer(() ->
-                  maybeInvokeAfterToolCall(
-                      invocationContext, tool, functionArgs, toolContext, initialFunctionResult))
-              .compose(Tracing.withContext(toolOtelContext))
-              .map(Optional::of)
-              .defaultIfEmpty(Optional.ofNullable(initialFunctionResult))
-              .flatMapMaybe(finalOptionalResult -> {
-                Map<String, Object> finalFunctionResult = finalOptionalResult.orElse(null);
-                boolean hasNoResult = finalFunctionResult == null || finalFunctionResult.isEmpty();
-                // A long-running tool with no result yet defers its response, so skip the
-                // function-response event to avoid re-invoking the model with a
-                // placeholder. The empty-map case is included because FunctionTool
-                // coerces an absent return into an empty map.
-                if (tool.longRunning() && hasNoResult) {
-                  return Maybe.empty();
-                }
-                Event event =
-                    buildResponseEvent(tool, finalFunctionResult, toolContext, invocationContext);
-                return Maybe.just(event);
-              });
+          Event event =
+              buildResponseEvent(tool, finalFunctionResult, toolContext, invocationContext);
+          return Maybe.just(event);
         });
   }
 

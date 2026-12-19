@@ -360,23 +360,29 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
       toolsMapSingle = Single.just(ImmutableMap.of());
     }
 
-    var functionCallEvent =
-        Event.builder()
-            .content(
-                Content.builder()
-                    .parts(
-                        functionCalls.stream()
-                            .map(fc -> Part.builder().functionCall(fc).build())
-                            .collect(toImmutableList()))
-                    .build())
-            .build();
-
     Context parentContext = Context.current();
     return toolsMapSingle
-        .flatMapMaybe(
-            toolsMap ->
-                Functions.handleFunctionCalls(
-                    invocationContext, functionCallEvent, toolsMap, toolConfirmations))
+        .flatMapMaybe(toolsMap -> {
+          ImmutableList<FunctionCall> availableCalls =
+              functionCalls.stream()
+                  .filter(fc -> fc.name().map(toolsMap::containsKey).orElse(false))
+                  .collect(toImmutableList());
+          if (availableCalls.isEmpty()) {
+            return Maybe.empty();
+          }
+          Event functionCallEvent =
+              Event.builder()
+                  .content(
+                      Content.builder()
+                          .parts(
+                              availableCalls.stream()
+                                  .map(fc -> Part.builder().functionCall(fc).build())
+                                  .collect(toImmutableList()))
+                          .build())
+                  .build();
+          return Functions.handleFunctionCalls(
+              invocationContext, functionCallEvent, toolsMap, toolConfirmations);
+        })
         .compose(Tracing.withContext(parentContext));
   }
 
