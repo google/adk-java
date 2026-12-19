@@ -255,6 +255,42 @@ public final class InMemorySessionServiceTest {
   }
 
   @Test
+  public void appendEvent_partialEvent_doesNotMutateStateOrTimestamp() {
+    Instant initialTime = Instant.ofEpochMilli(1000L);
+    InMemorySessionService sessionService =
+        new InMemorySessionService(
+            DuplicateSessionIdBehavior.REJECT, () -> initialTime, () -> "session1");
+    Session session =
+        sessionService.createSession("app", "user", new HashMap<>(), "session1").blockingGet();
+
+    ConcurrentMap<String, Object> stateDelta = new ConcurrentHashMap<>();
+    stateDelta.put("sessionKey", "sessionValue");
+    stateDelta.put(State.APP_PREFIX + "appKey", "appValue");
+    stateDelta.put(State.USER_PREFIX + "userKey", "userValue");
+    Event partialEvent =
+        Event.builder()
+            .partial(true)
+            .timestamp(9999L)
+            .actions(EventActions.builder().stateDelta(stateDelta).build())
+            .build();
+
+    Event appended = sessionService.appendEvent(session, partialEvent).blockingGet();
+
+    assertThat(appended).isEqualTo(partialEvent);
+    assertThat(session.events()).isEmpty();
+    assertThat(session.state()).isEmpty();
+    assertThat(session.lastUpdateTime()).isEqualTo(initialTime);
+
+    Session retrieved =
+        sessionService.getSession("app", "user", "session1", Optional.empty()).blockingGet();
+    assertThat(retrieved.events()).isEmpty();
+    assertThat(retrieved.state()).doesNotContainKey("sessionKey");
+    assertThat(retrieved.state()).doesNotContainKey(State.APP_PREFIX + "appKey");
+    assertThat(retrieved.state()).doesNotContainKey(State.USER_PREFIX + "userKey");
+    assertThat(retrieved.lastUpdateTime()).isEqualTo(initialTime);
+  }
+
+  @Test
   public void sequentialAgents_shareTempState() {
     InMemorySessionService sessionService = new InMemorySessionService();
     Session session =
