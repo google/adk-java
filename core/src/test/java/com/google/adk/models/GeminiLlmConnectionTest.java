@@ -19,6 +19,7 @@ package com.google.adk.models;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 
 import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.LlmAgent;
@@ -46,7 +47,9 @@ import com.google.genai.types.LiveSendClientContentParameters;
 import com.google.genai.types.LiveSendRealtimeInputParameters;
 import com.google.genai.types.LiveSendToolResponseParameters;
 import com.google.genai.types.LiveServerContent;
+import com.google.genai.types.LiveServerGoAway;
 import com.google.genai.types.LiveServerMessage;
+import com.google.genai.types.LiveServerSessionResumptionUpdate;
 import com.google.genai.types.LiveServerSetupComplete;
 import com.google.genai.types.LiveServerToolCall;
 import com.google.genai.types.LiveServerToolCallCancellation;
@@ -54,8 +57,13 @@ import com.google.genai.types.Part;
 import com.google.genai.types.SearchEntryPoint;
 import com.google.genai.types.Transcription;
 import com.google.genai.types.UsageMetadata;
+import com.google.genai.types.VadSignalType;
+import com.google.genai.types.VoiceActivity;
+import com.google.genai.types.VoiceActivityDetectionSignal;
+import com.google.genai.types.VoiceActivityType;
 import io.reactivex.rxjava3.observers.TestObserver;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -406,6 +414,42 @@ public final class GeminiLlmConnectionTest {
 
     testObserver.assertNoValues();
     testObserver.assertComplete();
+  }
+
+  @Test
+  public void convertToServerResponse_withGoAwayResumptionOrVoiceActivity_returnsNoValues() {
+    ImmutableMap<String, LiveServerMessage> messages =
+        ImmutableMap.of(
+            "goAway",
+            goAway(),
+            "goAway without timeLeft",
+            LiveServerMessage.builder().goAway(LiveServerGoAway.builder().build()).build(),
+            "sessionResumptionUpdate",
+            LiveServerMessage.builder()
+                .sessionResumptionUpdate(
+                    LiveServerSessionResumptionUpdate.builder()
+                        .newHandle("handle")
+                        .resumable(true)
+                        .build())
+                .build(),
+            "voiceActivity",
+            voiceActivity(VoiceActivityType.Known.ACTIVITY_START),
+            "voiceActivity without type",
+            LiveServerMessage.builder().voiceActivity(VoiceActivity.builder().build()).build(),
+            "voiceActivityDetectionSignal",
+            LiveServerMessage.builder()
+                .voiceActivityDetectionSignal(
+                    VoiceActivityDetectionSignal.builder()
+                        .vadSignalType(VadSignalType.Known.VAD_SIGNAL_TYPE_SOS)
+                        .build())
+                .build(),
+            "voiceActivityDetectionSignal without type",
+            LiveServerMessage.builder()
+                .voiceActivityDetectionSignal(VoiceActivityDetectionSignal.builder().build())
+                .build());
+
+    messages.forEach(
+        (type, message) -> assertWithMessage(type).that(convertAllResponses(message)).isEmpty());
   }
 
   @Test
@@ -1063,6 +1107,26 @@ public final class GeminiLlmConnectionTest {
   }
 
   @Test
+  public void runLive_goAwayAndVoiceActivity_areNotReportedAsErrors() throws Exception {
+    LiveRun run =
+        runLive(
+            "gemini-3.8-live",
+            voiceActivity(VoiceActivityType.Known.ACTIVITY_START),
+            serverContent(LiveServerContent.builder().inputTranscription(chunk("Hello"))),
+            voiceActivity(VoiceActivityType.Known.ACTIVITY_END),
+            serverContent(
+                LiveServerContent.builder().outputTranscription(chunk("Hi.")).turnComplete(true)),
+            goAway());
+
+    assertThat(errorCodes(run.emitted())).isEmpty();
+    assertThat(errorCodes(run.saved())).isEmpty();
+    // The turn around them is still saved.
+    assertThat(describeTranscriptions(run.saved()))
+        .containsExactly("finished input:Hello", "finished output:Hi.")
+        .inOrder();
+  }
+
+  @Test
   public void runLive_transferBeforeSpeechIsMarkedFinished_targetAgentHistoryHasTheSpeech()
       throws Exception {
     CompletableFuture<GeminiLiveTransport> rootConnecting = new CompletableFuture<>();
@@ -1667,8 +1731,13 @@ public final class GeminiLlmConnectionTest {
    */
   private static ImmutableList<String> savedTranscriptions(
       String modelName, LiveServerMessage... messages) throws Exception {
+    return describeTranscriptions(liveEvents(modelName, messages));
+  }
+
+  /** Describes the transcriptions {@code events} carry, in order. */
+  private static ImmutableList<String> describeTranscriptions(List<Event> events) {
     return describe(
-        liveEvents(modelName, messages).stream()
+        events.stream()
             .filter(event ->
                 event.inputTranscription().isPresent() || event.outputTranscription().isPresent())
             .map(GeminiLlmConnectionTest::transcriptionsOf)
@@ -1681,6 +1750,17 @@ public final class GeminiLlmConnectionTest {
    */
   private static ImmutableList<Event> liveEvents(String modelName, LiveServerMessage... messages)
       throws Exception {
+    return runLive(modelName, messages).saved();
+  }
+
+  /** The events a live run emitted to its caller, and the events its session saved. */
+  private record LiveRun(ImmutableList<Event> emitted, ImmutableList<Event> saved) {}
+
+  /**
+   * Runs an agent live through {@link InMemoryRunner} on a Gemini named {@code modelName} whose
+   * transport delivers {@code messages}.
+   */
+  private static LiveRun runLive(String modelName, LiveServerMessage... messages) throws Exception {
     CompletableFuture<GeminiLiveTransport> connecting = new CompletableFuture<>();
     Gemini gemini =
         new Gemini(modelName, "fake-api-key") {
@@ -1711,7 +1791,14 @@ public final class GeminiLlmConnectionTest {
             .sessionService()
             .getSession(runner.appName(), "user", session.id(), Optional.empty())
             .blockingGet();
-    return ImmutableList.copyOf(saved.immutableEvents());
+    return new LiveRun(ImmutableList.copyOf(events.values()), saved.immutableEvents());
+  }
+
+  private static ImmutableList<String> errorCodes(List<Event> events) {
+    return events.stream()
+        .flatMap(event -> event.errorCode().stream())
+        .map(Object::toString)
+        .collect(toImmutableList());
   }
 
   private static LlmResponse transcriptionsOf(Event event) {
@@ -1729,6 +1816,18 @@ public final class GeminiLlmConnectionTest {
   private static GroundingChunk chunk(int number) {
     return GroundingChunk.builder()
         .web(GroundingChunkWeb.builder().uri("https://example.com/" + number))
+        .build();
+  }
+
+  private static LiveServerMessage goAway() {
+    return LiveServerMessage.builder()
+        .goAway(LiveServerGoAway.builder().timeLeft(Duration.ofSeconds(30)).build())
+        .build();
+  }
+
+  private static LiveServerMessage voiceActivity(VoiceActivityType.Known type) {
+    return LiveServerMessage.builder()
+        .voiceActivity(VoiceActivity.builder().voiceActivityType(type).build())
         .build();
   }
 

@@ -71,7 +71,6 @@ import com.google.genai.types.LiveSendClientContentParameters;
 import com.google.genai.types.LiveSendRealtimeInputParameters;
 import com.google.genai.types.LiveSendToolResponseParameters;
 import com.google.genai.types.LiveServerContent;
-import com.google.genai.types.LiveServerGoAway;
 import com.google.genai.types.LiveServerMessage;
 import com.google.genai.types.LiveServerToolCall;
 import com.google.genai.types.Part;
@@ -934,7 +933,7 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
   }
 
   @Test
-  public void runLive_goAwayMidTurn_keepsLlmRequestSpanOpen() throws Exception {
+  public void runLive_unknownServerMessageMidTurn_keepsLlmRequestSpanOpen() throws Exception {
     try (LiveTestHarness live = newLiveTestHarness()) {
       FakeLiveModel model = new FakeLiveModel();
       LlmAgent agent =
@@ -955,15 +954,15 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
       String agentSpanId = (String) onlyRow(live.rows, "AGENT_STARTING").get("span_id");
       String llmSpanId = (String) onlyRow(live.rows, "LLM_REQUEST").get("span_id");
 
-      // Unhandled server messages like goAway emit a synthetic error that must not pop the span.
-      transport.push(goAway());
+      // An unknown server message emits a synthetic error that must not pop the span.
+      transport.push(LiveServerMessage.builder().build());
       await(
-          "goAway synthetic error event",
+          "synthetic error event",
           () -> testSubscriber.values().stream().anyMatch(e -> e.errorCode().isPresent()));
       assertEquals(llmSpanId, live.currentRootSpanId(invocationId).orElse(null));
 
       transport.push(spoken("Still responding"));
-      await("post-goAway speech", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
+      await("post-error speech", () -> rowsOfType(live.rows, "LLM_RESPONSE").size() == 1);
       transport.push(turnComplete());
       await(
           "turn_complete",
@@ -1211,10 +1210,6 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
     return LiveServerMessage.builder()
         .serverContent(LiveServerContent.builder().interrupted(true).build())
         .build();
-  }
-
-  private static LiveServerMessage goAway() {
-    return LiveServerMessage.builder().goAway(LiveServerGoAway.builder().build()).build();
   }
 
   private static LiveServerMessage toolCall(String id, String name) {

@@ -205,6 +205,37 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
             logger.debug("Received setup complete.");
             handled.set(true);
           });
+      message
+          .goAway()
+          .ifPresent(goAway -> {
+            // The server closes the connection after this; ADK Java does not reconnect yet.
+            logger.info(
+                "Received go away; the server closes the connection in {}.",
+                goAway.timeLeft().map(Object::toString).orElse("an unspecified time"));
+            handled.set(true);
+          });
+      // ADK Java does not resume sessions or surface voice activity yet; these are not errors.
+      message
+          .sessionResumptionUpdate()
+          .ifPresent(update -> {
+            logger.debug("Received session resumption update.");
+            handled.set(true);
+          });
+      message
+          .voiceActivity()
+          .ifPresent(voiceActivity -> {
+            logger.debug(
+                "Received voice activity: {}", voiceActivity.voiceActivityType().orElse(null));
+            handled.set(true);
+          });
+      message
+          .voiceActivityDetectionSignal()
+          .ifPresent(signal -> {
+            logger.debug(
+                "Received voice activity detection signal: {}",
+                signal.vadSignalType().orElse(null));
+            handled.set(true);
+          });
 
       if (!handled.get()) {
         logger.warn("Received unknown or empty server message.");
