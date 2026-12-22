@@ -317,6 +317,29 @@ public final class StepResumeTest {
     assertThat(decision.action).isEqualTo(StepResume.Action.PAUSE);
   }
 
+  @Test
+  public void decide_reusedLongRunningCallIdInLaterStep_pausesUntilNewCallAnswered() {
+    Event firstPause =
+        event(AGENT, callPart("x", "c1")).toBuilder()
+            .longRunningToolIds(ImmutableSet.of("c1"))
+            .build();
+    Event secondPause =
+        event(AGENT, callPart("x", "c1"), callPart("y", "c2")).toBuilder()
+            .longRunningToolIds(ImmutableSet.of("c1", "c2"))
+            .build();
+
+    StepResume.Decision decision =
+        decideOver(
+            ImmutableList.of(
+                event(USER, Part.fromText("go")),
+                firstPause,
+                event(USER, responsePart("x", "c1")),
+                secondPause,
+                event(USER, responsePart("y", "c2"))));
+
+    assertThat(decision.action).isEqualTo(StepResume.Action.PAUSE);
+  }
+
   private static LlmAgent coordinatorWithSingleTurnWorker() {
     return LlmAgent.builder()
         .name("coordinator")

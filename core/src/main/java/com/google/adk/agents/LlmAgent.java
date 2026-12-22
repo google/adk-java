@@ -842,7 +842,9 @@ public class LlmAgent extends BaseAgent {
               })
               .concatWith(
                   Flowable.defer(() -> {
-                    if (resumePaused.get() || !invocationContext.isResumable()) {
+                    if (resumePaused.get()
+                        || !invocationContext.isResumable()
+                        || invocationContext.hasUnansweredLongRunningCallOnBranch()) {
                       return Flowable.<Event>empty();
                     }
                     return endOfAgentAndRecord(invocationContext);
@@ -866,7 +868,7 @@ public class LlmAgent extends BaseAgent {
                 // sub-agent it handed off to.
                 // An open delegation leaves the agent unfinished too, so a resume re-enters it.
                 if (paused.get()
-                    || invocationContext.lastEventsPauseInvocation()
+                    || invocationContext.hasUnansweredLongRunningCallOnBranch()
                     || Functions.leftADelegationUnanswered(invocationContext, delegationTools())
                     || waitsOnOwnCall(invocationContext)) {
                   return Flowable.empty();

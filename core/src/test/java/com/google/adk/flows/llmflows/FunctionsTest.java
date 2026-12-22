@@ -34,6 +34,7 @@ import com.google.adk.testing.RecordingScheduler;
 import com.google.adk.testing.TestUtils;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.ToolContext;
+import com.google.adk.workflow.NodeInfo;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -51,6 +52,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -817,6 +819,624 @@ public final class FunctionsTest {
     assertThat(mergedEvent.id()).isEqualTo("fixed-uuid");
     assertThat(mergedEvent.timestamp()).isEqualTo(0L);
     assertThat(mergedEvent.functionResponses()).hasSize(2);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_prefersUnansweredLongRunningCallOverNewerRegularCall() {
+    Event waitingLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-a")
+            .invocationId("inv")
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event siblingCall =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-b")
+            .invocationId("inv")
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .build();
+    Event siblingResponse =
+        functionResponseEvent("resp-b", "inv", "agent_b", "parallel.agent_b", "call_1", "echoTool");
+    Event userAnswer =
+        functionResponseEvent("resp-u", "inv", "user", null, "call_1", "pendingTool");
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(waitingLro, siblingCall, siblingResponse, userAnswer));
+
+    assertThat(matched).hasValue(waitingLro);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_prefersUnansweredLongRunningCallOverAnsweredLro() {
+    Event firstLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-a")
+            .invocationId("inv")
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event secondLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-b")
+            .invocationId("inv")
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event answerToSecond =
+        functionResponseEvent("resp-1", "inv", "user", "parallel.agent_b", "call_1", "pendingTool");
+    Event answerToFirst =
+        functionResponseEvent("resp-2", "inv", "user", null, "call_1", "pendingTool");
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(firstLro, secondLro, answerToSecond, answerToFirst));
+
+    assertThat(matched).hasValue(firstLro);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_fallsBackToNewestCallWhenNoneIsUnansweredLro() {
+    Event olderCall =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-a")
+            .invocationId("inv")
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .build();
+    Event newerCall =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-b")
+            .invocationId("inv")
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .build();
+    Event userResponse = functionResponseEvent("resp-u", "inv", "user", null, "call_1", "echoTool");
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(olderCall, newerCall, userResponse));
+
+    assertThat(matched).hasValue(newerCall);
+  }
+
+  @Test
+  public void
+      findMatchingFunctionCallEvent_twoRootInvocationsSharingLroCallId_staysInNewerInvocation() {
+    Event firstLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-1")
+            .invocationId("inv-1")
+            .author("agent")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event secondLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-2")
+            .invocationId("inv-2")
+            .author("agent")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event answerToSecond =
+        functionResponseEvent("resp-1", "inv-2", "user", null, "call_1", "pendingTool");
+
+    // Without an explicit invocationId, a follow-up/duplicate stays scoped to the newer invocation
+    // instead of resurrecting an older abandoned LRO.
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(firstLro, secondLro, answerToSecond), ImmutableSet.of("call_1"));
+
+    assertThat(matched).hasValue(secondLro);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_newerInvocationRegularCallBeatsAbandonedOlderLro() {
+    Event abandonedOldLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-old")
+            .invocationId("inv-1")
+            .author("agent")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event newerRegularCall =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-new")
+            .invocationId("inv-2")
+            .author("agent")
+            .build();
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(abandonedOldLro, newerRegularCall), ImmutableSet.of("call_1"));
+
+    assertThat(matched).hasValue(newerRegularCall);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_honorsResponseBranchOverUnrelatedUnansweredLro() {
+    Event branchBLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-b")
+            .invocationId("inv")
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event branchACall =
+        toolCallsEvent("echoTool", "otherTool").toBuilder()
+            .id("call-a")
+            .invocationId("inv")
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .build();
+    Event multiResponseOnA =
+        Event.builder()
+            .id("resp-a")
+            .invocationId("inv")
+            .author("user")
+            .branch("parallel.agent_a")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("call_2")
+                                .name("otherTool")
+                                .response(ImmutableMap.of("ok", true))
+                                .build())
+                        .build(),
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("call_1")
+                                .name("echoTool")
+                                .response(ImmutableMap.of("ok", true))
+                                .build())
+                        .build()))
+            .build();
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(branchBLro, branchACall, multiResponseOnA));
+
+    assertThat(matched).hasValue(branchACall);
+  }
+
+  @Test
+  public void
+      findMatchingFunctionCallEvent_nonResumableReusedCallIdAfterAnswer_doesNotReviveOldLro() {
+    Event oldLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-old")
+            .invocationId("inv-1")
+            .author("agent_a")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event answerInNewInv =
+        functionResponseEvent("resp-1", "inv-2", "user", null, "call_1", "pendingTool");
+    Event newLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-new")
+            .invocationId("inv-2")
+            .author("agent_b")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event secondAnswer =
+        functionResponseEvent("resp-2", "inv-3", "user", null, "call_1", "pendingTool");
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(oldLro, answerInNewInv, newLro, secondAnswer));
+
+    assertThat(matched).hasValue(newLro);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_unbranchedResponseAnswersRootBeforeSubBranch() {
+    Event rootLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-root")
+            .invocationId("inv-1")
+            .author("root")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event subBranchLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-sub")
+            .invocationId("inv-1")
+            .author("sub")
+            .branch("sub")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event rootAnswer =
+        functionResponseEvent("resp-root", "inv-1", "user", null, "call_1", "pendingTool");
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(rootLro, subBranchLro, rootAnswer), ImmutableSet.of("call_1"));
+
+    assertThat(matched).hasValue(subBranchLro);
+  }
+
+  @Test
+  public void
+      findMatchingFunctionCallEvent_crossInvocationExactBranchBeatsDifferentBranchSameInvocation() {
+    Event oldBranchALro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-a")
+            .invocationId("inv-1")
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event newBranchBRegular =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-b")
+            .invocationId("inv-2")
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .build();
+    Event newBranchBResponse =
+        functionResponseEvent(
+            "resp-b", "inv-2", "agent_b", "parallel.agent_b", "call_1", "echoTool");
+    Event responseOnBranchAInInv2 =
+        functionResponseEvent(
+            "resp-a", "inv-2", "user", "parallel.agent_a", "call_1", "pendingTool");
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(
+                oldBranchALro, newBranchBRegular, newBranchBResponse, responseOnBranchAInInv2));
+
+    assertThat(matched).hasValue(oldBranchALro);
+  }
+
+  @Test
+  public void
+      findMatchingFunctionCallEvent_duplicateUserResponseInNewerInvocation_doesNotReviveOrClearOlderLro() {
+    Event olderLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-1")
+            .invocationId("inv-1")
+            .author("agent")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event olderSiblingRegular =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-1-reg")
+            .invocationId("inv-1")
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .build();
+    Event newerLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-2")
+            .invocationId("inv-2")
+            .author("agent")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event firstInv2Answer =
+        functionResponseEvent("resp-1", "inv-2", "user", null, "call_1", "pendingTool");
+    Event duplicateInv2Answer =
+        functionResponseEvent("resp-2", "inv-2", "user", null, "call_1", "pendingTool");
+    Event explicitInv1Answer =
+        functionResponseEvent("resp-3", "inv-1", "user", null, "call_1", "pendingTool");
+
+    // Unscoped lookup stays on inv-2 (never revives inv-1).
+    Optional<Event> unscoped =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(
+                olderLro, olderSiblingRegular, newerLro, firstInv2Answer, duplicateInv2Answer),
+            ImmutableSet.of("call_1"));
+    // Explicit inv-1 answer still sees olderLro as unanswered (preferred over olderSiblingRegular).
+    Optional<Event> scopedToInv1 =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(
+                olderLro,
+                olderSiblingRegular,
+                newerLro,
+                firstInv2Answer,
+                duplicateInv2Answer,
+                explicitInv1Answer));
+
+    assertThat(unscoped).hasValue(newerLro);
+    assertThat(scopedToInv1).hasValue(olderLro);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_honorsWorkflowNodePathScope() {
+    Event nodeALro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-a")
+            .invocationId("inv-1")
+            .author("node_a")
+            .nodeInfo(NodeInfo.builder().path("wf@1/a@1").build())
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event nodeBLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-b")
+            .invocationId("inv-1")
+            .author("node_b")
+            .nodeInfo(NodeInfo.builder().path("wf@1/b@1").build())
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event responseOnNodeA =
+        functionResponseEvent("resp-a", "inv-1", "user", null, "call_1", "pendingTool").toBuilder()
+            .nodeInfo(NodeInfo.builder().path("wf@1/a@1").build())
+            .build();
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(nodeALro, nodeBLro, responseOnNodeA));
+
+    assertThat(matched).hasValue(nodeALro);
+  }
+
+  @Test
+  public void
+      findMatchingFunctionCallEvent_twoTurnsWithRootAndNodePathLros_answersBothDistinctly() {
+    Event rootLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-root")
+            .invocationId("inv-1")
+            .author("root")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event nodeLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-node")
+            .invocationId("inv-1")
+            .author("node_a")
+            .nodeInfo(NodeInfo.builder().path("wf@1/node_a@1").build())
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+
+    Event firstMatched =
+        Functions.findMatchingFunctionCallEvent(
+                ImmutableList.of(rootLro, nodeLro), ImmutableSet.of("call_1"))
+            .orElseThrow();
+    Event firstAnswer =
+        functionResponseEvent(
+            "resp-1", "inv-1", "user", firstMatched.branch().orElse(null), "call_1", "pendingTool");
+    Event secondMatched =
+        Functions.findMatchingFunctionCallEvent(
+                ImmutableList.of(rootLro, nodeLro, firstAnswer), ImmutableSet.of("call_1"))
+            .orElseThrow();
+
+    assertThat(firstMatched).isEqualTo(nodeLro);
+    assertThat(secondMatched).isEqualTo(rootLro);
+  }
+
+  @Test
+  public void
+      findMatchingFunctionCallEvent_newerSubBranchCallBeatsOlderRootCallWhenNeitherIsUnansweredLro() {
+    Event olderRootCall =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-root")
+            .invocationId("inv-1")
+            .author("root")
+            .build();
+    Event newerSubCall =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-sub")
+            .invocationId("inv-2")
+            .author("sub")
+            .branch("parallel.sub")
+            .build();
+    Event unbranchedUserResponse =
+        functionResponseEvent("resp-1", "inv-2", "user", null, "call_1", "echoTool");
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(olderRootCall, newerSubCall, unbranchedUserResponse));
+
+    assertThat(matched).hasValue(newerSubCall);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_newerSubBranchLroBeatsOlderAbandonedRootLro() {
+    Event abandonedRootLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-root")
+            .invocationId("inv-1")
+            .author("root")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event activeSubLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-sub")
+            .invocationId("inv-2")
+            .author("sub")
+            .branch("parallel.sub")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(abandonedRootLro, activeSubLro), ImmutableSet.of("call_1"));
+
+    assertThat(matched).hasValue(activeSubLro);
+  }
+
+  @Test
+  public void
+      findMatchingFunctionCallEvent_crossInvocationBranchAnswerNotBlockedByOtherBranchInNewInv() {
+    Event oldBranchALro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-old-a")
+            .invocationId("inv-1")
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event oldBranchARegular =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-old-a-reg")
+            .invocationId("inv-1")
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .build();
+    Event newBranchBRegular =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-new-b")
+            .invocationId("inv-2")
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .build();
+    Event answerToOldBranchAInInv2 =
+        functionResponseEvent(
+            "resp-old-a", "inv-2", "user", "parallel.agent_a", "call_1", "pendingTool");
+    Event followUpOnInv1BranchA =
+        functionResponseEvent(
+            "resp-inv1-a", "inv-1", "user", "parallel.agent_a", "call_1", "echoTool");
+
+    // answerToOldBranchAInInv2 must mark oldBranchALro answered despite inv-2's call on branch B,
+    // so a follow-up scoped to inv-1/branch A resolves to oldBranchARegular instead of
+    // oldBranchALro.
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(
+                oldBranchALro,
+                oldBranchARegular,
+                newBranchBRegular,
+                answerToOldBranchAInInv2,
+                followUpOnInv1BranchA));
+
+    assertThat(matched).hasValue(oldBranchARegular);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_lroAndUnansweredRegularCall_answersBothDistinctly() {
+    Event lroCall =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-lro")
+            .invocationId("inv-1")
+            .author("agent")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event regularCall =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-reg")
+            .invocationId("inv-1")
+            .author("agent")
+            .build();
+
+    Event firstMatched =
+        Functions.findMatchingFunctionCallEvent(
+                ImmutableList.of(lroCall, regularCall), ImmutableSet.of("call_1"))
+            .orElseThrow();
+    Event firstAnswer =
+        functionResponseEvent("resp-1", "inv-1", "user", null, "call_1", "pendingTool");
+    Event secondMatched =
+        Functions.findMatchingFunctionCallEvent(
+                ImmutableList.of(lroCall, regularCall, firstAnswer), ImmutableSet.of("call_1"))
+            .orElseThrow();
+
+    assertThat(firstMatched).isEqualTo(lroCall);
+    assertThat(secondMatched).isEqualTo(regularCall);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_multiIdLookupDoesNotLeakEarlierInvocationAcrossIds() {
+    Event olderLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-old-c1")
+            .invocationId("inv-1")
+            .author("agent")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event olderFallback =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-old-c1-reg")
+            .invocationId("inv-1")
+            .author("agent")
+            .build();
+    Event newerOtherIdCall =
+        Event.builder()
+            .id("call-new-c2")
+            .invocationId("inv-2")
+            .author("agent")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("call_2")
+                                .name("echoTool")
+                                .args(ImmutableMap.of())
+                                .build())
+                        .build()))
+            .build();
+    Event answerToOlderLroInInv2 =
+        functionResponseEvent("resp-c1", "inv-2", "user", null, "call_1", "pendingTool");
+    Event multiResponseInInv1 =
+        Event.builder()
+            .id("resp-inv1-multi")
+            .invocationId("inv-1")
+            .author("user")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("call_1")
+                                .name("echoTool")
+                                .response(ImmutableMap.of("ok", true))
+                                .build())
+                        .build(),
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("call_2")
+                                .name("echoTool")
+                                .response(ImmutableMap.of("ok", true))
+                                .build())
+                        .build()))
+            .build();
+
+    // answerToOlderLroInInv2 must mark olderLro answered despite inv-2's unrelated call_2,
+    // so a multi-id lookup scoped to inv-1 matches olderFallback rather than olderLro.
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(
+                olderLro,
+                olderFallback,
+                newerOtherIdCall,
+                answerToOlderLroInInv2,
+                multiResponseInInv1));
+
+    assertThat(matched).hasValue(olderFallback);
+  }
+
+  private static Event functionResponseEvent(
+      String id,
+      String invocationId,
+      String author,
+      @Nullable String branch,
+      String callId,
+      String toolName) {
+    return Event.builder()
+        .id(id)
+        .invocationId(invocationId)
+        .author(author)
+        .branch(branch)
+        .content(
+            Content.fromParts(
+                Part.builder()
+                    .functionResponse(
+                        FunctionResponse.builder()
+                            .id(callId)
+                            .name(toolName)
+                            .response(ImmutableMap.of("ok", true))
+                            .build())
+                    .build()))
+        .build();
   }
 
   /** A context whose clock is fixed at the epoch and whose ids are all {@code fixed-uuid}. */
