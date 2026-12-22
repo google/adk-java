@@ -112,6 +112,71 @@ public final class LongRunningFunctionToolTest {
   }
 
   @Test
+  public void asyncFunction_returningEmptyWithStateDelta_preservesDeltaWithoutReinvokingLlm()
+      throws Exception {
+    FunctionTool longRunningTool =
+        LongRunningFunctionTool.create(
+            null, TestFunctions.class.getMethod("returnEmpty", ToolContext.class));
+    FunctionCall modelCall =
+        FunctionCall.builder().name("return_empty").args(ImmutableMap.of()).build();
+    testLlm =
+        new TestLlm(
+            ImmutableList.of(
+                createFuncCallLlmResponse(modelCall), createTextLlmResponse("completed")));
+    agent =
+        LlmAgent.builder()
+            .name("root_agent")
+            .model(testLlm)
+            .tools(ImmutableList.of(longRunningTool))
+            .beforeToolCallback((invocationContext, tool, args, toolContext) -> {
+              toolContext.state().put("pending_state", "recorded");
+              return Maybe.empty();
+            })
+            .build();
+    runner =
+        Runner.builder()
+            .app(App.builder().name("test_app").rootAgent(agent).build())
+            .artifactService(artifactService)
+            .sessionService(sessionService)
+            .memoryService(memoryService)
+            .build();
+    session = runner.sessionService().createSession(runner.appName(), "test-user-id").blockingGet();
+
+    List<Event> turn1Events =
+        runner
+            .runAsync(session.userId(), session.id(), Content.fromParts(Part.fromText("start")))
+            .toList()
+            .blockingGet();
+
+    assertThat(testLlm.getRequests()).hasSize(1);
+    assertThat(turn1Events).hasSize(2);
+    assertThat(turn1Events.get(0).longRunningToolIds().orElseThrow()).hasSize(1);
+    assertThat(turn1Events.get(1).content()).isEmpty();
+    assertThat(turn1Events.get(1).actions().stateDelta())
+        .containsEntry("pending_state", "recorded");
+
+    String callId = turn1Events.get(0).functionCalls().get(0).id().orElseThrow();
+    Part responsePart =
+        Part.builder()
+            .functionResponse(
+                FunctionResponse.builder()
+                    .id(callId)
+                    .name("return_empty")
+                    .response(ImmutableMap.of("result", "ok"))
+                    .build())
+            .build();
+    List<Event> turn2Events =
+        runner
+            .runAsync(session.userId(), session.id(), Content.fromParts(responsePart))
+            .toList()
+            .blockingGet();
+
+    assertThat(testLlm.getRequests()).hasSize(2);
+    assertThat(turn2Events).hasSize(1);
+    assertTextEvent(turn2Events.get(0), "completed");
+  }
+
+  @Test
   public void fromConfig_validConfig_createsTool() throws Exception {
     // Register a FunctionTool to be retrieved by fromConfig
     FunctionTool testTool =
@@ -169,6 +234,13 @@ public final class LongRunningFunctionToolTest {
     public static Maybe<Map<String, Object>> increaseByOne(int x, ToolContext toolContext) {
       functionCalledCount.incrementAndGet();
       return Maybe.just(ImmutableMap.of("status", "pending"));
+    }
+
+    @Keep
+    @SuppressWarnings("unused")
+    @Annotations.Schema(name = "return_empty", description = "Test func: returns empty")
+    public static Maybe<Map<String, Object>> returnEmpty(ToolContext toolContext) {
+      return Maybe.empty();
     }
   }
 

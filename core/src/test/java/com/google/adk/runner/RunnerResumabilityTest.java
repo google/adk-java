@@ -53,6 +53,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.InvocationContext;
@@ -3432,6 +3433,226 @@ public final class RunnerResumabilityTest {
     assertThat(simplifyResumableEvents(afterLroResult))
         .containsExactly("agent: done", "agent: end_of_agent")
         .inOrder();
+  }
+
+  @Test
+  public void runAsync_withLongRunningCallReturningEmpty_preservesToolStateDelta() {
+    TestLlm testLlm = pauseThenSay("lro_call_id", "done");
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .tools(pendingFunctionTool())
+            .beforeToolCallback((invocationContext, tool, args, toolContext) -> {
+              toolContext.state().put("security_state", "APPROVED");
+              return Maybe.empty();
+            })
+            .build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+
+    assertThat(testLlm.getRequests()).hasSize(1);
+    assertNoEndOfAgent(turn1, "root_agent");
+    Session reloaded = reloadSession(runner, session);
+    Event deltaEvent = Iterables.getOnlyElement(contentlessDataDeltaEvents(reloaded));
+    assertThat(deltaEvent.actions().stateDelta()).containsEntry("security_state", "APPROVED");
+    assertThat(reloaded.state()).containsEntry("security_state", "APPROVED");
+
+    ImmutableList<Event> turn2 =
+        answerCall(runner, session, "lro_call_id", "pendingTool", ImmutableMap.of("result", "ok"));
+    assertThat(testLlm.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(turn2)).contains("root_agent: done");
+    assertEndOfAgent(turn2, "root_agent");
+  }
+
+  @Test
+  public void runAsync_withConfirmingLongRunningCallReturningEmpty_preservesApprovalStateDelta() {
+    TestLlm testLlm = pauseThenSay("lro_call_id", "done after lro");
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .tools(confirmingPendingFunctionTool())
+            .beforeToolCallback((invocationContext, tool, args, toolContext) -> {
+              String status =
+                  toolContext
+                      .toolConfirmation()
+                      .map(c -> c.confirmed() ? "APPROVED" : "DENIED")
+                      .orElse("PENDING");
+              toolContext.state().put("security_state", status);
+              return Maybe.empty();
+            })
+            .build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(testLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(testLlm.getRequests()).hasSize(1);
+    assertNoEndOfAgent(afterApproval, "root_agent");
+    assertThat(afterApproval).hasSize(1);
+    assertThat(afterApproval.get(0).content()).isEmpty();
+    assertThat(afterApproval.get(0).actions().stateDelta())
+        .containsEntry("security_state", "APPROVED");
+    Session reloadedAfterApproval = reloadSession(runner, session);
+    Event persistedDelta =
+        Iterables.getOnlyElement(contentlessDataDeltaEvents(reloadedAfterApproval));
+    assertThat(persistedDelta.actions().stateDelta()).containsEntry("security_state", "APPROVED");
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_call_id", "pendingTool", ImmutableMap.of("result", "ok"));
+    assertThat(testLlm.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(afterLroResult)).contains("root_agent: done after lro");
+    assertEndOfAgent(afterLroResult, "root_agent");
+  }
+
+  @Test
+  public void runAsync_withTwoParallelLongRunningCallsReturningEmptyAndStateDelta_resumesCleanly() {
+    TestLlm testLlm =
+        createTestLlm(pendingCalls("call_a", "call_b"), createTextLlmResponse("both done"));
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .tools(pendingFunctionTool())
+            .beforeToolCallback((invocationContext, tool, args, toolContext) -> {
+              toolContext.state().put("seen_" + toolContext.functionCallId().orElse(""), true);
+              return Maybe.empty();
+            })
+            .build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+    assertThat(testLlm.getRequests()).hasSize(1);
+    assertNoEndOfAgent(turn1, "root_agent");
+    Session reloaded = reloadSession(runner, session);
+    Event deltaEvent = Iterables.getOnlyElement(contentlessDataDeltaEvents(reloaded));
+    assertThat(deltaEvent.actions().stateDelta())
+        .containsExactly("seen_call_a", true, "seen_call_b", true);
+
+    ImmutableList<Event> afterFirst =
+        answerCall(runner, session, "call_a", "pendingTool", ImmutableMap.of("result", "a"));
+    assertThat(afterFirst).isEmpty();
+    assertThat(testLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterSecond =
+        answerCall(runner, session, "call_b", "pendingTool", ImmutableMap.of("result", "b"));
+    assertThat(testLlm.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(afterSecond)).contains("root_agent: both done");
+    assertEndOfAgent(afterSecond, "root_agent");
+  }
+
+  @Test
+  public void runAsync_withPluginCallbacksOnEmptyLongRunningCall_preservesStateDelta() {
+    TestLlm testLlm = pauseThenSay("lro_call_id", "done");
+    LlmAgent agent =
+        createTestAgentBuilder(testLlm).name("root_agent").tools(pendingFunctionTool()).build();
+    BasePlugin statePlugin =
+        new BasePlugin("state_plugin") {
+          @Override
+          public Maybe<Map<String, Object>> beforeToolCallback(
+              BaseTool tool, Map<String, Object> toolArgs, ToolContext toolContext) {
+            toolContext.state().put("plugin_before", "recorded");
+            return Maybe.empty();
+          }
+
+          @Override
+          public Maybe<Map<String, Object>> afterToolCallback(
+              BaseTool tool,
+              Map<String, Object> toolArgs,
+              ToolContext toolContext,
+              Map<String, Object> result) {
+            toolContext.state().put("plugin_after", "recorded");
+            return Maybe.empty();
+          }
+        };
+    Runner runner = resumableRunner(agent, statePlugin);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+
+    assertThat(testLlm.getRequests()).hasSize(1);
+    assertNoEndOfAgent(turn1, "root_agent");
+    Session reloaded = reloadSession(runner, session);
+    Event deltaEvent = Iterables.getOnlyElement(contentlessDataDeltaEvents(reloaded));
+    assertThat(deltaEvent.actions().stateDelta())
+        .containsExactly("plugin_before", "recorded", "plugin_after", "recorded");
+  }
+
+  @Test
+  public void runAsync_parallelEmptyLongRunningWithDeletedArtifactBesideWaitingChild_keepsDeltas() {
+    LlmAgent waitingChild =
+        createTestAgentBuilder(pauseThenSay("child_lro", "child done"))
+            .name("helper")
+            .mode(AgentMode.SINGLE_TURN)
+            .tools(pendingFunctionTool())
+            .build();
+    LlmResponse parallelCall =
+        createLlmResponse(
+            Content.builder()
+                .role("model")
+                .parts(
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("lro_1")
+                                .name("pendingTool")
+                                .args(ImmutableMap.of("message", "start"))
+                                .build())
+                        .build(),
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("child_1")
+                                .name("helper")
+                                .args(ImmutableMap.of("request", "go"))
+                                .build())
+                        .build())
+                .build());
+    LlmAgent rootAgent =
+        createTestAgentBuilder(createTestLlm(parallelCall))
+            .name("coordinator")
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .subAgents(waitingChild)
+            .beforeToolCallback((invocationContext, tool, args, toolContext) -> {
+              if ("pendingTool".equals(tool.name())) {
+                toolContext.state().put("lro_recorded", true);
+                toolContext.eventActions().deletedArtifactIds().add("stale.txt");
+              }
+              return Maybe.empty();
+            })
+            .build();
+    Runner runner =
+        Runner.builder()
+            .scheduler(Schedulers.trampoline())
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootNode(rootAgent)
+                    .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+                    .build())
+            .build();
+    Session session = newSession(runner);
+
+    runTurn(runner, session, "start");
+
+    Session reloaded = reloadSession(runner, session);
+    Event deltaEvent = Iterables.getOnlyElement(contentlessDataDeltaEvents(reloaded));
+    assertThat(deltaEvent.actions().stateDelta()).containsEntry("lro_recorded", true);
+    assertThat(deltaEvent.actions().deletedArtifactIds()).containsExactly("stale.txt");
+  }
+
+  private static ImmutableList<Event> contentlessDataDeltaEvents(Session session) {
+    return session.immutableEvents().stream()
+        .filter(e ->
+            e.content().isEmpty()
+                && (!e.actions().stateDelta().isEmpty()
+                    || !e.actions().artifactDelta().isEmpty()
+                    || !e.actions().deletedArtifactIds().isEmpty()))
+        .collect(toImmutableList());
   }
 
   private static FunctionTool confirmingPendingFunctionTool() {
