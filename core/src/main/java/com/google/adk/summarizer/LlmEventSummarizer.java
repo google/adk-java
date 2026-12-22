@@ -32,6 +32,7 @@ import com.google.adk.platform.UuidProvider;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
@@ -95,21 +96,9 @@ public final class LlmEventSummarizer implements BaseEventSummarizer {
   }
 
   /**
-   * Creates a summarizer that keeps at most {@code maxToolContentChars} code points of each tool
-   * call's arguments and each tool response in the prompt; a negative value keeps them whole.
-   * Constructors without {@code maxToolContentChars} keep 2,000. Passing {@code null} as {@code
-   * promptTemplate} selects the default template.
-   *
-   * @throws IllegalArgumentException if {@code maxToolContentChars} is 0
-   */
-  public LlmEventSummarizer(
-      BaseLlm baseLlm, @Nullable String promptTemplate, int maxToolContentChars) {
-    this(baseLlm, promptTemplate, InstantSource.system(), UuidProvider.SYSTEM, maxToolContentChars);
-  }
-
-  /**
    * Creates a summarizer whose compaction events draw their id, invocation id, and timestamp from
    * the given sources. Passing {@code null} as {@code promptTemplate} selects the default template.
+   * To also set the tool content limit, use {@link #builder(BaseLlm)}.
    */
   public LlmEventSummarizer(
       BaseLlm baseLlm,
@@ -125,14 +114,83 @@ public final class LlmEventSummarizer implements BaseEventSummarizer {
       InstantSource instantSource,
       UuidProvider uuidProvider,
       int maxToolContentChars) {
-    checkArgument(
-        maxToolContentChars != 0,
-        "maxToolContentChars must be positive, or negative to keep tool content whole");
     this.baseLlm = baseLlm;
     this.promptTemplate = promptTemplate != null ? promptTemplate : DEFAULT_PROMPT_TEMPLATE;
     this.instantSource = Objects.requireNonNull(instantSource, "instantSource cannot be null");
     this.uuidProvider = Objects.requireNonNull(uuidProvider, "uuidProvider cannot be null");
     this.maxToolContentChars = maxToolContentChars;
+  }
+
+  /**
+   * Returns a builder for a summarizer that calls {@code baseLlm}. Settings left unset keep the
+   * defaults the constructors use.
+   */
+  public static Builder builder(BaseLlm baseLlm) {
+    return new Builder(baseLlm);
+  }
+
+  /** Builder for {@link LlmEventSummarizer}. */
+  public static final class Builder {
+    private final BaseLlm baseLlm;
+    private @Nullable String promptTemplate;
+    private InstantSource instantSource = InstantSource.system();
+    private UuidProvider uuidProvider = UuidProvider.SYSTEM;
+    private int maxToolContentChars = DEFAULT_MAX_TOOL_CONTENT_CHARS;
+
+    private Builder(BaseLlm baseLlm) {
+      this.baseLlm = Objects.requireNonNull(baseLlm, "baseLlm cannot be null");
+    }
+
+    /**
+     * Sets the prompt template, whose {@code {conversation_history}} placeholder is replaced with
+     * the events to summarize; a template without it sends the model none of them. {@code null},
+     * the initial value, selects the built-in template.
+     */
+    @CanIgnoreReturnValue
+    public Builder promptTemplate(@Nullable String promptTemplate) {
+      this.promptTemplate = promptTemplate;
+      return this;
+    }
+
+    /**
+     * Sets the source of compaction event timestamps; defaults to {@link InstantSource#system()}.
+     */
+    @CanIgnoreReturnValue
+    public Builder instantSource(InstantSource instantSource) {
+      this.instantSource = Objects.requireNonNull(instantSource, "instantSource cannot be null");
+      return this;
+    }
+
+    /**
+     * Sets the source of compaction event ids and invocation ids; defaults to {@link
+     * UuidProvider#SYSTEM}.
+     */
+    @CanIgnoreReturnValue
+    public Builder uuidProvider(UuidProvider uuidProvider) {
+      this.uuidProvider = Objects.requireNonNull(uuidProvider, "uuidProvider cannot be null");
+      return this;
+    }
+
+    /**
+     * Sets how many code points of each tool call's arguments and each tool response the prompt
+     * keeps; a negative value keeps them whole. Defaults to 2,000.
+     *
+     * @throws IllegalArgumentException if {@code maxToolContentChars} is 0
+     */
+    @CanIgnoreReturnValue
+    public Builder maxToolContentChars(int maxToolContentChars) {
+      checkArgument(
+          maxToolContentChars != 0,
+          "maxToolContentChars must be positive, or negative to keep tool content whole");
+      this.maxToolContentChars = maxToolContentChars;
+      return this;
+    }
+
+    /** Builds the summarizer. */
+    public LlmEventSummarizer build() {
+      return new LlmEventSummarizer(
+          baseLlm, promptTemplate, instantSource, uuidProvider, maxToolContentChars);
+    }
   }
 
   @Override
