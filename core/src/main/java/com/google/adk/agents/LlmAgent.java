@@ -995,14 +995,12 @@ public class LlmAgent extends BaseAgent {
           context, context.invocationContext().toBuilder().agentMode(this, AgentMode.CHAT).build());
     }
     InvocationContext invocationContext = context.invocationContext();
-    InvocationContext singleTurnContext =
-        invocationContext.toBuilder().agentMode(this, AgentMode.SINGLE_TURN).build();
-    // A target runs inside this node, as in Python. Any agent's first final reply is the output.
-    Flowable<Event> run = runAsNode(context, singleTurnContext);
     // Eager disposal removes the input before the run ends, so a successor never sees it.
     return Flowable.using(
         () -> injectNodeInput(context, nodeInput),
         unused -> {
+          // A target runs inside this node, as in Python.
+          Flowable<Event> run = runAsNode(context, singleTurnContext(context, nodeInput));
           // The first final turn with an output is the node's output; later content is not.
           AtomicBoolean outputMarked = new AtomicBoolean();
           return run.map(event -> {
@@ -1805,6 +1803,24 @@ public class LlmAgent extends BaseAgent {
               .build());
     }
     return Optional.of(marked.build());
+  }
+
+  /**
+   * Returns the context this agent runs in as a single-turn node. As in Python, its user content is
+   * the node input, and a scoped node without an input has none.
+   *
+   * @throws IllegalArgumentException if the node input is a map or list holding a value that JSON
+   *     cannot represent
+   */
+  private InvocationContext singleTurnContext(Context context, @Nullable Object nodeInput) {
+    InvocationContext.Builder builder =
+        context.invocationContext().toBuilder().agentMode(this, AgentMode.SINGLE_TURN);
+    if (nodeInput != null) {
+      builder.userContent(nodeInputToUserContent(nodeInput));
+    } else if (context.requireNodeState().isolationScope().isPresent()) {
+      builder.userContent(null);
+    }
+    return builder.build();
   }
 
   /**
