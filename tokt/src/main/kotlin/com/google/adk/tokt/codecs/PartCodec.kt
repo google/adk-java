@@ -23,6 +23,9 @@ import com.google.adk.kt.types.ExecutableCode as KtExecutableCode
 import com.google.adk.kt.types.FileData as KtFileData
 import com.google.adk.kt.types.FunctionCall as KtFunctionCall
 import com.google.adk.kt.types.FunctionResponse as KtFunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob as KtFunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData as KtFunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart as KtFunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling as KtFunctionResponseScheduling
 import com.google.adk.kt.types.Language as KtLanguage
 import com.google.adk.kt.types.Outcome as KtOutcome
@@ -41,6 +44,9 @@ import com.google.genai.types.ExecutableCode as GenaiExecutableCode
 import com.google.genai.types.FileData as GenaiFileData
 import com.google.genai.types.FunctionCall as GenaiFunctionCall
 import com.google.genai.types.FunctionResponse as GenaiFunctionResponse
+import com.google.genai.types.FunctionResponseBlob as GenaiFunctionResponseBlob
+import com.google.genai.types.FunctionResponseFileData as GenaiFunctionResponseFileData
+import com.google.genai.types.FunctionResponsePart as GenaiFunctionResponsePart
 import com.google.genai.types.Language as GenaiLanguage
 import com.google.genai.types.NullValue as GenaiNullValue
 import com.google.genai.types.Outcome as GenaiOutcome
@@ -59,10 +65,10 @@ import kotlin.time.toKotlinDuration
 /**
  * Converts a [Part][KtPart] between the genai type ADK Java exposes and the ADK Kotlin type.
  * Carries text, inline binary data ([KtBlob]), file references ([KtFileData]), function
- * call/response parts, server-side tool call/response parts ([KtToolCall] / [KtToolResponse]),
- * code-execution parts ([KtExecutableCode] / [KtCodeExecutionResult]), the model "thought"
- * marker/signature, video metadata, media resolution ([KtPartMediaResolution]), and part metadata.
- * Shared by [ContentCodec] and the artifact service.
+ * call/response parts (with the media a function response returns), server-side tool call/response
+ * parts ([KtToolCall] / [KtToolResponse]), code-execution parts ([KtExecutableCode] /
+ * [KtCodeExecutionResult]), the model "thought" marker/signature, video metadata, media resolution
+ * ([KtPartMediaResolution]), and part metadata. Shared by [ContentCodec] and the artifact service.
  *
  * Returns null for an empty part and for one carrying only fields the Kotlin [KtPart] has no
  * counterpart for (such as `audioTranscription`, `mediaProcessing` or `speechMetadata`), which
@@ -304,7 +310,8 @@ internal object PartCodec {
     return builder.build()
   }
 
-  // genai FunctionResponse.willContinue/parts have no Kotlin counterpart and are dropped.
+  // genai FunctionResponse.willContinue and the per-part media metadata (such as videoMetadata or
+  // mediaResolution) have no Kotlin counterpart and are dropped, as ADK Kotlin's converter does.
   private fun functionResponseFromJava(response: GenaiFunctionResponse): KtFunctionResponse =
     KtFunctionResponse(
       name = response.name().getOrNull() ?: "",
@@ -316,12 +323,57 @@ internal object PartCodec {
           enumByNameOrNull<KtFunctionResponseScheduling>(it.knownEnum()?.name)
             ?: KtFunctionResponseScheduling.SCHEDULING_UNSPECIFIED
         },
+      parts = response.parts().getOrNull().orEmpty().map { functionResponsePartFromJava(it) },
     )
 
   private fun functionResponseToJava(response: KtFunctionResponse): GenaiFunctionResponse {
     val builder = GenaiFunctionResponse.builder().name(response.name).response(response.response)
     response.id?.let { builder.id(it) }
     response.scheduling?.let { builder.scheduling(it.name) }
+    if (response.parts.isNotEmpty()) {
+      builder.parts(response.parts.map { functionResponsePartToJava(it) })
+    }
+    return builder.build()
+  }
+
+  private fun functionResponsePartFromJava(
+    part: GenaiFunctionResponsePart
+  ): KtFunctionResponsePart =
+    KtFunctionResponsePart(
+      inlineData =
+        part.inlineData().getOrNull()?.let {
+          KtFunctionResponseBlob(
+            mimeType = it.mimeType().getOrNull(),
+            displayName = it.displayName().getOrNull(),
+            data = it.data().getOrNull(),
+          )
+        },
+      fileData =
+        part.fileData().getOrNull()?.let {
+          KtFunctionResponseFileData(
+            mimeType = it.mimeType().getOrNull(),
+            displayName = it.displayName().getOrNull(),
+            fileUri = it.fileUri().getOrNull(),
+          )
+        },
+    )
+
+  private fun functionResponsePartToJava(part: KtFunctionResponsePart): GenaiFunctionResponsePart {
+    val builder = GenaiFunctionResponsePart.builder()
+    part.inlineData?.let { blob ->
+      val inline = GenaiFunctionResponseBlob.builder()
+      blob.data?.let { inline.data(it) }
+      blob.mimeType?.let { inline.mimeType(it) }
+      blob.displayName?.let { inline.displayName(it) }
+      builder.inlineData(inline.build())
+    }
+    part.fileData?.let { file ->
+      val fileData = GenaiFunctionResponseFileData.builder()
+      file.fileUri?.let { fileData.fileUri(it) }
+      file.mimeType?.let { fileData.mimeType(it) }
+      file.displayName?.let { fileData.displayName(it) }
+      builder.fileData(fileData.build())
+    }
     return builder.build()
   }
 
