@@ -2064,6 +2064,73 @@ public class BigQueryAgentAnalyticsPluginTest {
     assertEquals(40 * 1024, textSummary.length());
   }
 
+  @Test
+  public void logEvent_parseFailure_writesJsonSentinelAndCountsContentParseFailed()
+      throws Exception {
+    GcsOffloader throwingOffloader = mock(GcsOffloader.class);
+    when(throwingOffloader.uploadContent(any(byte[].class), anyString(), anyString()))
+        .thenThrow(new IllegalStateException("boom"));
+
+    List<String> serializedContentValues = new ArrayList<>();
+    BigQueryLoggerConfig gcsConfig = config.toBuilder().gcsBucketName("test-bucket").build();
+    PluginState gcsState =
+        new PluginState(gcsConfig) {
+          @Override
+          protected BigQueryWriteClient createWriteClient(BigQueryLoggerConfig config) {
+            return mockWriteClient;
+          }
+
+          @Override
+          protected StreamWriter createWriter() {
+            return mockWriter;
+          }
+
+          @Override
+          protected GcsOffloader getGcsOffloader(BigQueryLoggerConfig config) {
+            return throwingOffloader;
+          }
+        };
+    BigQueryAgentAnalyticsPlugin gcsPlugin =
+        new BigQueryAgentAnalyticsPlugin(gcsConfig, mockBigQuery, gcsState);
+    pluginsToClose.add(gcsPlugin);
+
+    when(mockWriter.append(any(ArrowRecordBatch.class)))
+        .thenAnswer(invocation -> {
+          ArrowRecordBatch recordedBatch = invocation.getArgument(0);
+          Schema schema = BigQuerySchema.getArrowSchema();
+          try (VectorSchemaRoot root =
+              VectorSchemaRoot.create(
+                  schema, gcsState.getBatchProcessor("invocation_id").allocator)) {
+            new VectorLoader(root).load(recordedBatch);
+            for (int i = 0; i < root.getRowCount(); i++) {
+              serializedContentValues.add(root.getVector("content").getObject(i).toString());
+            }
+          }
+          return ApiFutures.immediateFuture(AppendRowsResponse.getDefaultInstance());
+        });
+
+    Content content = Content.fromParts(Part.fromBytes("test-data".getBytes(UTF_8), "image/png"));
+    gcsPlugin.onUserMessageCallback(mockInvocationContext, content).blockingSubscribe();
+    CompletableFuture.allOf(
+            gcsState
+                .getPendingTasksForInvocation("invocation_id")
+                .toArray(new CompletableFuture<?>[0]))
+        .join();
+
+    Map<String, Object> row = gcsState.getBatchProcessor("invocation_id").queue.peek();
+    assertNotNull(row);
+    assertEquals("\"[CONTENT_PARSE_FAILED]\"", row.get("content"));
+    assertEquals(ImmutableList.of(), row.get("content_parts"));
+    assertEquals(true, row.get("is_truncated"));
+    assertEquals(1L, (long) gcsPlugin.getDropStats().get("content_parse_failed"));
+
+    gcsState.getBatchProcessor("invocation_id").flush();
+    assertEquals(ImmutableList.of("\"[CONTENT_PARSE_FAILED]\""), serializedContentValues);
+    JsonNode parsedContent = JsonFormatter.mapper.readTree(serializedContentValues.get(0));
+    assertTrue(parsedContent.isTextual());
+    assertEquals("[CONTENT_PARSE_FAILED]", parsedContent.asText());
+  }
+
   private static class FakeAgent extends BaseAgent {
     FakeAgent(String name) {
       super(name, "description", null, null, null);

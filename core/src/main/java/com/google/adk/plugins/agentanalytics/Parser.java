@@ -17,6 +17,7 @@
 package com.google.adk.plugins.agentanalytics;
 
 import static com.google.adk.plugins.agentanalytics.JsonFormatter.mapper;
+import static com.google.adk.plugins.agentanalytics.JsonFormatter.replaceUnpairedSurrogates;
 import static com.google.adk.plugins.agentanalytics.JsonFormatter.smartTruncate;
 import static com.google.adk.plugins.agentanalytics.JsonFormatter.truncate;
 import static com.google.adk.plugins.agentanalytics.JsonFormatter.truncateAndAddSuffix;
@@ -180,6 +181,15 @@ final class Parser {
    * @return a CompletableFuture of ParsedContent object
    */
   CompletableFuture<ParsedContent> parse(Object content, String traceId, String spanId) {
+    try {
+      return parseInternal(content, traceId, spanId);
+    } catch (RuntimeException e) {
+      return CompletableFuture.failedFuture(e);
+    }
+  }
+
+  private CompletableFuture<ParsedContent> parseInternal(
+      Object content, String traceId, String spanId) {
     if (content instanceof LlmRequest llmRequest) {
       ObjectNode jsonPayload = mapper.createObjectNode();
       ArrayNode messages = mapper.createArrayNode();
@@ -299,30 +309,29 @@ final class Parser {
     }
 
     return CompletableFuture.allOf(partFutures.toArray(new CompletableFuture<?>[0]))
-        .thenApply(
-            v -> {
-              ArrayNode contentParts = mapper.createArrayNode();
-              List<String> summaries = new ArrayList<>();
-              boolean isTruncated = false;
+        .thenApply(v -> {
+          ArrayNode contentParts = mapper.createArrayNode();
+          List<String> summaries = new ArrayList<>();
+          boolean isTruncated = false;
 
-              for (CompletableFuture<TruncationResult> future : partFutures) {
-                TruncationResult res = future.join();
-                contentParts.add(res.node());
-                isTruncated = isTruncated || res.isTruncated();
-                JsonNode textNode = res.node().get("text");
-                if (textNode != null && !textNode.isNull()) {
-                  summaries.add(textNode.asText());
-                }
-              }
+          for (CompletableFuture<TruncationResult> future : partFutures) {
+            TruncationResult res = future.join();
+            contentParts.add(res.node());
+            isTruncated = isTruncated || res.isTruncated();
+            JsonNode textNode = res.node().get("text");
+            if (textNode != null && !textNode.isNull()) {
+              summaries.add(textNode.asText());
+            }
+          }
 
-              String summary = String.join(" | ", summaries);
-              if (Utf8.encodedLength(summary) > maxLength) {
-                summary = truncate(summary, maxLength);
-                isTruncated = true;
-              }
+          String summary = replaceUnpairedSurrogates(String.join(" | ", summaries));
+          if (Utf8.encodedLength(summary) > maxLength) {
+            summary = truncate(summary, maxLength);
+            isTruncated = true;
+          }
 
-              return ParsedContentObject.create(contentParts, summary, isTruncated);
-            });
+          return ParsedContentObject.create(contentParts, summary, isTruncated);
+        });
   }
 
   private CompletableFuture<TruncationResult> processPart(
@@ -392,7 +401,7 @@ final class Parser {
     }
     // CASE C: Text
     if (part.text().isPresent()) {
-      String text = part.text().get();
+      String text = replaceUnpairedSurrogates(part.text().get());
       int textLen = Utf8.encodedLength(text);
       int offloadThreshold = Math.min(INLINE_TEXT_LIMIT, maxLength);
 
@@ -437,11 +446,12 @@ final class Parser {
     }
     if (part.functionCall().isPresent()) {
       FunctionCall fc = part.functionCall().get();
+      String functionName = replaceUnpairedSurrogates(fc.name().orElse("unknown"));
       ObjectNode partAttributes = mapper.createObjectNode();
-      partAttributes.put("function_name", fc.name().orElse("unknown"));
+      partAttributes.put("function_name", functionName);
       partBuilder
           .setMimeType("application/json")
-          .setText("Function: " + fc.name().orElse("unknown"))
+          .setText("Function: " + functionName)
           .setPartAttributes(partAttributes.toString());
       return CompletableFuture.completedFuture(
           TruncationResult.create(mapper.valueToTree(partBuilder.build()), false));
