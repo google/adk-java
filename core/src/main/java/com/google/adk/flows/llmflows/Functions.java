@@ -542,10 +542,11 @@ public final class Functions {
     List<PendingCall> calls = new ArrayList<>();
     for (Event event : events) {
       if (!calls.isEmpty()) {
+        Set<String> pendingConfirmations = event.actions().requestedToolConfirmations().keySet();
         for (FunctionResponse response : event.functionResponses()) {
           response
               .id()
-              .filter(callIds::contains)
+              .filter(id -> callIds.contains(id) && !pendingConfirmations.contains(id))
               .ifPresent(id -> markAnsweredCall(calls, event, id));
         }
       }

@@ -1825,6 +1825,88 @@ public final class InvocationContextTest {
     assertThat(context.hasUnansweredLongRunningCallIn(root)).isFalse();
   }
 
+  private static Event withConfirmationRequest(Event responseEvent, String callId) {
+    return responseEvent.toBuilder()
+        .author("root")
+        .actions(
+            EventActions.builder()
+                .requestedToolConfirmations(
+                    ImmutableMap.of(callId, ToolConfirmation.builder().hint("allow?").build()))
+                .build())
+        .build();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallOnBranch_confirmationPlaceholder_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(longRunningCallEvent("c1", "approve_c1"));
+    eventSession.addEvent(withConfirmationRequest(functionResponseEvent("c1", "approve_c1"), "c1"));
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
+  }
+
+  @Test
+  public void
+      hasUnansweredLongRunningCallOnBranch_confirmationPlaceholderThenRealResponse_returnsFalse() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(longRunningCallEvent("c1", "approve_c1"));
+    eventSession.addEvent(withConfirmationRequest(functionResponseEvent("c1", "approve_c1"), "c1"));
+    eventSession.addEvent(functionResponseEvent("c1", "approve_c1"));
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isFalse();
+  }
+
+  @Test
+  public void
+      hasUnansweredLongRunningCallOnBranch_mergedPlaceholderAndRealSibling_clearsOnlyRealSibling() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(mixedLongRunningAndRegularCallEvent());
+    Event mergedResponses =
+        Event.builder()
+            .id("r-merged")
+            .invocationId("inv")
+            .author("root")
+            .content(
+                Content.fromParts(
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("lro_1")
+                                .name("pending")
+                                .response(ImmutableMap.of("error", "requires confirmation"))
+                                .build())
+                        .build(),
+                    Part.builder()
+                        .functionResponse(
+                            FunctionResponse.builder()
+                                .id("reg_1")
+                                .name("echo")
+                                .response(ImmutableMap.of("message", "ok"))
+                                .build())
+                        .build()))
+            .build();
+    eventSession.addEvent(withConfirmationRequest(mergedResponses, "lro_1"));
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isTrue();
+
+    eventSession.addEvent(functionResponseEvent("lro_1", "pending"));
+    assertThat(context.hasUnansweredLongRunningCallOnBranch()).isFalse();
+  }
+
+  @Test
+  public void hasUnansweredLongRunningCallIn_confirmationPlaceholder_returnsTrue() {
+    Session eventSession = Session.builder("s").build();
+    eventSession.addEvent(longRunningCallEvent("c1", "approve_c1"));
+    eventSession.addEvent(withConfirmationRequest(functionResponseEvent("c1", "approve_c1"), "c1"));
+    BaseAgent root = LlmAgent.builder().name("root").build();
+    InvocationContext context = resumableContext(eventSession, "inv");
+
+    assertThat(context.hasUnansweredLongRunningCallIn(root)).isTrue();
+  }
+
   @Test
   public void events_filtersByInvocationAndBranch() {
     Session eventSession = Session.builder("s").build();

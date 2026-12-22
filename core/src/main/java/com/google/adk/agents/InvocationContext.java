@@ -712,11 +712,9 @@ public class InvocationContext {
   }
 
   private enum CallScanScope {
-    /**
-     * Resumable branch/subtree check: includes sub-branches, inline calls, and confirmation acks.
-     */
+    /** Resumable branch/subtree check: includes sub-branches and inline calls. */
     RESUMABLE_TREE,
-    /** Single-agent check on this branch: only long-running IDs, ignoring confirmation prompts. */
+    /** Single-agent check on this branch: only long-running IDs. */
     OWN_BRANCH
   }
 
@@ -725,7 +723,7 @@ public class InvocationContext {
   /**
    * Whether any in-scope pausing call event in {@code events} still has an unanswered call. Tracks
    * out-of-scope pausing calls too so an unbranched response to one does not clear an in-scope call
-   * sharing its id.
+   * sharing its id. Confirmation-request placeholder responses do not answer their calls.
    */
   private boolean hasUnansweredLongRunningCall(
       ImmutableList<Event> events, Predicate<String> authorFilter, CallScanScope scanScope) {
@@ -736,11 +734,11 @@ public class InvocationContext {
     List<AwaitedCall> unanswered = new ArrayList<>();
     for (Event event : events) {
       if (!unanswered.isEmpty()) {
+        Set<String> pendingConfirmations = event.actions().requestedToolConfirmations().keySet();
         for (FunctionResponse response : event.functionResponses()) {
           response
               .id()
-              .filter(id ->
-                  resumableTree || !event.actions().requestedToolConfirmations().containsKey(id))
+              .filter(id -> !pendingConfirmations.contains(id))
               .ifPresent(id -> removeAnsweredCall(unanswered, event, id));
         }
       }

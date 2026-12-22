@@ -30,6 +30,8 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
+import com.google.adk.events.ToolConfirmation;
 import com.google.adk.testing.RecordingScheduler;
 import com.google.adk.testing.TestUtils;
 import com.google.adk.tools.BaseTool;
@@ -1412,6 +1414,48 @@ public final class FunctionsTest {
                 multiResponseInInv1));
 
     assertThat(matched).hasValue(olderFallback);
+  }
+
+  @Test
+  public void findMatchingFunctionCallEvent_ignoresConfirmationRequestResponseForLongRunningCall() {
+    Event confirmingLro =
+        toolCallsEvent("pendingTool").toBuilder()
+            .id("call-a")
+            .invocationId("inv-1")
+            .author("agent_a")
+            .branch("parallel.agent_a")
+            .longRunningToolIds(ImmutableSet.of("call_1"))
+            .build();
+    Event confirmationPlaceholder =
+        functionResponseEvent(
+                "resp-confirm", "inv-1", "agent_a", "parallel.agent_a", "call_1", "pendingTool")
+            .toBuilder()
+            .actions(
+                EventActions.builder()
+                    .requestedToolConfirmations(
+                        ImmutableMap.of(
+                            "call_1",
+                            ToolConfirmation.builder().hint("confirm?").confirmed(false).build()))
+                    .build())
+            .build();
+    Event siblingRegularCall =
+        toolCallsEvent("echoTool").toBuilder()
+            .id("call-b")
+            .invocationId("inv-1")
+            .author("agent_b")
+            .branch("parallel.agent_b")
+            .build();
+    Event siblingResponse =
+        functionResponseEvent(
+            "resp-b", "inv-1", "agent_b", "parallel.agent_b", "call_1", "echoTool");
+
+    Optional<Event> matched =
+        Functions.findMatchingFunctionCallEvent(
+            ImmutableList.of(
+                confirmingLro, confirmationPlaceholder, siblingRegularCall, siblingResponse),
+            ImmutableSet.of("call_1"));
+
+    assertThat(matched).hasValue(confirmingLro);
   }
 
   private static Event functionResponseEvent(

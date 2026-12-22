@@ -1771,7 +1771,6 @@ public final class TaskDelegationTest {
                     .role("model")
                     .parts(callPart("e1", "pendingTool", "approve?"))
                     .build()),
-            createTextLlmResponse("waiting for approval"),
             createTextLlmResponse("all done"));
     LlmAgent agent =
         LlmAgent.builder()
@@ -1797,13 +1796,16 @@ public final class TaskDelegationTest {
                 confirmation.id().orElseThrow(),
                 ImmutableMap.of("confirmed", true),
                 Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME));
+    assertThat(model.getRequests()).hasSize(1);
     ImmutableList<Event> answered =
         session.turn(answer("e1", ImmutableMap.of("status", "approved"), "pendingTool"));
 
-    // A confirmation request doesn't answer e1, so e1 waits for the user, whose answer arrives.
+    // A confirmation request doesn't answer e1, so e1 pauses for the user without calling the model
+    // until the user's answer arrives.
     assertThat(
             confirmed.stream().anyMatch(e -> e.author().equals("wf") && e.actions().endOfAgent()))
         .isFalse();
+    assertThat(model.getRequests()).hasSize(2);
     assertThat(texts(answered)).contains("all done");
   }
 

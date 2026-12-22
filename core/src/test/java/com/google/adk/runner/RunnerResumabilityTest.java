@@ -43,6 +43,7 @@ import static com.google.adk.testing.TestUtils.simplifyEvents;
 import static com.google.adk.testing.TestUtils.simplifyResumableEvents;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -68,6 +69,11 @@ import com.google.adk.events.EventActions;
 import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.BasePlugin;
+import com.google.adk.sessions.BaseSessionService;
+import com.google.adk.sessions.GetSessionConfig;
+import com.google.adk.sessions.InMemorySessionService;
+import com.google.adk.sessions.ListEventsResponse;
+import com.google.adk.sessions.ListSessionsResponse;
 import com.google.adk.sessions.Session;
 import com.google.adk.summarizer.EventsCompactionConfig;
 import com.google.adk.telemetry.Tracing;
@@ -77,6 +83,7 @@ import com.google.adk.testing.TestLlm;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
 import com.google.adk.tools.FunctionTool;
+import com.google.adk.tools.ToolContext;
 import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.JoinNode;
 import com.google.adk.workflow.Start;
@@ -94,6 +101,7 @@ import io.opentelemetry.sdk.testing.junit4.OpenTelemetryRule;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
+import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -102,6 +110,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jspecify.annotations.Nullable;
 import org.junit.After;
@@ -261,27 +270,20 @@ public final class RunnerResumabilityTest {
         .inOrder();
   }
 
-  // A confirmed long-running call that returns nothing lets SequentialAgent(A, B) go on to B.
+  // A confirmed long-running call that returns nothing keeps SequentialAgent(A, B) paused until
+  // the long-running result arrives, then finishes A and runs B.
   @Test
-  public void runAsync_withConfirmedPendingCall_inSequentialAgent_runsTheNextSubAgent() {
+  public void
+      runAsync_withConfirmedPendingCall_inSequentialAgent_waitsForResultBeforeNextSubAgent() {
+    TestLlm llmA =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "lro_call_id", "pendingTool", ImmutableMap.of("message", "hello")),
+            createTextLlmResponse("agent A done"));
+    TestLlm llmB = createTestLlm(createTextLlmResponse("agent B done"));
     LlmAgent agentA =
-        createTestAgentBuilder(
-                createTestLlm(
-                    createFunctionCallLlmResponse(
-                        "lro_call_id", "pendingTool", ImmutableMap.of("message", "hello")),
-                    createTextLlmResponse("agent A waits")))
-            .name("a_agent")
-            .tools(
-                FunctionTool.create(
-                    Tools.class,
-                    "pendingTool",
-                    /* requireConfirmation= */ true,
-                    /* isLongRunning= */ true))
-            .build();
-    LlmAgent agentB =
-        createTestAgentBuilder(createTestLlm(createTextLlmResponse("agent B done")))
-            .name("b_agent")
-            .build();
+        createTestAgentBuilder(llmA).name("a_agent").tools(confirmingPendingFunctionTool()).build();
+    LlmAgent agentB = createTestAgentBuilder(llmB).name("b_agent").build();
     SequentialAgent workflowAgent =
         SequentialAgent.builder()
             .name("workflow_agent")
@@ -290,11 +292,25 @@ public final class RunnerResumabilityTest {
     Runner runner = resumableRunner(workflowAgent);
     Session session = newSession(runner);
     FunctionCall confirmation = runTurnAskingConfirmation(runner, session, "from user");
+    assertThat(llmB.getRequests()).isEmpty();
 
     ImmutableList<Event> afterConfirmation = approveConfirmation(runner, session, confirmation);
 
-    // For the sequence, the response asking for confirmation answers the call, so B runs now.
-    assertThat(simplifyEvents(afterConfirmation)).contains("b_agent: agent B done");
+    assertThat(afterConfirmation).isEmpty();
+    assertThat(llmA.getRequests()).hasSize(1);
+    assertThat(llmB.getRequests()).isEmpty();
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_call_id", "pendingTool", ImmutableMap.of("status", "ok"));
+    assertThat(simplifyResumableEvents(afterLroResult))
+        .containsExactly(
+            "a_agent: agent A done",
+            "a_agent: end_of_agent",
+            "workflow_agent: agent_state={current_sub_agent=b_agent}",
+            "b_agent: agent B done",
+            "b_agent: end_of_agent",
+            "workflow_agent: end_of_agent")
+        .inOrder();
   }
 
   // A LoopAgent(w1, w2) paused on w1 resumes w1, then advances the loop to w2 and closes it.
@@ -2855,6 +2871,572 @@ public final class RunnerResumabilityTest {
 
     assertThat(simplifyEvents(finalTurn)).contains("agent_b: agent_b done");
     assertThat(simplifyEvents(finalTurn)).doesNotContain("agent_a: unexpected agent_a");
+  }
+
+  @Test
+  public void runAsync_withConfirmingLongRunningCall_pausesAfterApprovalUntilResultArrives() {
+    TestLlm llm = pauseThenSay("lro_1", "done");
+    LlmAgent agent =
+        createTestAgentBuilder(llm).name("agent").tools(confirmingPendingFunctionTool()).build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(afterApproval).isEmpty();
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "completed"));
+    assertThat(llm.getRequests()).hasSize(2);
+    ImmutableList<Map<String, Object>> sentResponses =
+        llm.getRequests().get(1).contents().stream()
+            .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+            .flatMap(part -> part.functionResponse().stream())
+            .map(response -> response.response().orElse(ImmutableMap.of()))
+            .collect(toImmutableList());
+    assertThat(sentResponses).containsExactly(ImmutableMap.of("status", "completed"));
+    assertThat(simplifyResumableEvents(afterLroResult))
+        .containsExactly("agent: done", "agent: end_of_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_withPluginConfirmationOnLongRunningCall_pausesAfterApprovalUntilResult() {
+    TestLlm llm = pauseThenSay("lro_1", "plugin done");
+    LlmAgent agent = createTestAgentBuilder(llm).name("agent").tools(pendingFunctionTool()).build();
+    BasePlugin confirmationPlugin =
+        new BasePlugin("confirm_lro") {
+          @Override
+          public Maybe<Map<String, Object>> beforeToolCallback(
+              BaseTool tool, Map<String, Object> toolArgs, ToolContext toolContext) {
+            if (toolContext.toolConfirmation().isEmpty()) {
+              toolContext.requestConfirmation("Approve pendingTool?");
+              return Maybe.just(ImmutableMap.of("error", "This tool call requires confirmation."));
+            }
+            if (!toolContext.toolConfirmation().get().confirmed()) {
+              return Maybe.just(ImmutableMap.of("error", "This tool call is rejected."));
+            }
+            return Maybe.empty();
+          }
+        };
+    Runner runner = resumableRunner(agent, confirmationPlugin);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(afterApproval).isEmpty();
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "ok"));
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(simplifyResumableEvents(afterLroResult))
+        .containsExactly("agent: plugin done", "agent: end_of_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_withConfirmingLongRunningCallRejected_callsLlmImmediately() {
+    TestLlm llm = pauseThenSay("lro_1", "cancelled");
+    LlmAgent agent =
+        createTestAgentBuilder(llm).name("agent").tools(confirmingPendingFunctionTool()).build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterRejection =
+        answerCall(
+            runner,
+            session,
+            confirmationCall.id().orElseThrow(),
+            confirmationCall.name().orElseThrow(),
+            ImmutableMap.of("confirmed", false));
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(simplifyResumableEvents(afterRejection))
+        .containsExactly(
+            "agent: FunctionResponse(name=pendingTool, response={error=This tool call is"
+                + " rejected.})",
+            "agent: cancelled",
+            "agent: end_of_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_withConfirmingLongRunningCallReturningValueOnApproval_continuesToLlm() {
+    TestLlm llm =
+        createTestLlm(
+            createFunctionCallLlmResponse("lro_1", "echoTool", ImmutableMap.of("message", "sync")),
+            createTextLlmResponse("echoed"));
+    FunctionTool confirmingLongRunningEcho =
+        FunctionTool.create(
+            Tools.class, "echoTool", /* requireConfirmation= */ true, /* isLongRunning= */ true);
+    LlmAgent agent =
+        createTestAgentBuilder(llm).name("agent").tools(confirmingLongRunningEcho).build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(simplifyResumableEvents(afterApproval))
+        .containsExactly(
+            "agent: FunctionResponse(name=echoTool, response={message=sync})",
+            "agent: echoed",
+            "agent: end_of_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void
+      runAsync_withConfirmingLongRunningCallReturningValueAndDelayedSessionAppend_continuesToLlm() {
+    TestLlm llm =
+        createTestLlm(
+            createFunctionCallLlmResponse("lro_1", "echoTool", ImmutableMap.of("message", "sync")),
+            createTextLlmResponse("echoed"));
+    FunctionTool confirmingLongRunningEcho =
+        FunctionTool.create(
+            Tools.class, "echoTool", /* requireConfirmation= */ true, /* isLongRunning= */ true);
+    LlmAgent agent =
+        createTestAgentBuilder(llm).name("agent").tools(confirmingLongRunningEcho).build();
+    BaseSessionService delayedSessions =
+        new BaseSessionService() {
+          private final InMemorySessionService delegate = new InMemorySessionService();
+
+          @Override
+          public Single<Session> createSession(
+              String appName,
+              String userId,
+              @Nullable ConcurrentMap<String, Object> state,
+              @Nullable String sessionId) {
+            return delegate.createSession(appName, userId, state, sessionId);
+          }
+
+          @Override
+          public Maybe<Session> getSession(
+              String appName, String userId, String sessionId, Optional<GetSessionConfig> config) {
+            return delegate.getSession(appName, userId, sessionId, config);
+          }
+
+          @Override
+          public Single<ListSessionsResponse> listSessions(String appName, String userId) {
+            return delegate.listSessions(appName, userId);
+          }
+
+          @Override
+          public Completable deleteSession(String appName, String userId, String sessionId) {
+            return delegate.deleteSession(appName, userId, sessionId);
+          }
+
+          @Override
+          public Single<ListEventsResponse> listEvents(
+              String appName, String userId, String sessionId) {
+            return delegate.listEvents(appName, userId, sessionId);
+          }
+
+          @Override
+          public Single<Event> appendEvent(Session session, Event event) {
+            return Single.timer(20, MILLISECONDS)
+                .flatMap(unused -> delegate.appendEvent(session, event));
+          }
+        };
+    Runner runner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootAgent(agent)
+                    .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+                    .build())
+            .sessionService(delayedSessions)
+            .build();
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(simplifyResumableEvents(afterApproval))
+        .containsExactly(
+            "agent: FunctionResponse(name=echoTool, response={message=sync})",
+            "agent: echoed",
+            "agent: end_of_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_withMixedConfirmingLongRunningAndRegularCall_pausesUntilLroResult() {
+    LlmResponse mixedTurn =
+        createLlmResponse(
+            Content.builder()
+                .role("model")
+                .parts(
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("lro_1")
+                                .name("pendingTool")
+                                .args(ImmutableMap.of("message", "wait")))
+                        .build(),
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("reg_1")
+                                .name("echoTool")
+                                .args(ImmutableMap.of("message", "now")))
+                        .build())
+                .build());
+    TestLlm llm = createTestLlm(mixedTurn, createTextLlmResponse("both done"));
+    LlmAgent agent =
+        createTestAgentBuilder(llm)
+            .name("agent")
+            .tools(confirmingPendingFunctionTool(), FunctionTool.create(Tools.class, "echoTool"))
+            .build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(afterApproval).isEmpty();
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "ready"));
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(simplifyResumableEvents(afterLroResult))
+        .containsExactly("agent: both done", "agent: end_of_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void
+      runAsync_withConfirmingLongRunningAndConfirmingRegularApprovedTogether_invokesLroOnceAndPauses() {
+    LlmResponse mixedTurn =
+        createLlmResponse(
+            Content.builder()
+                .role("model")
+                .parts(
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("lro_1")
+                                .name("countingPendingTool")
+                                .args(ImmutableMap.of("message", "wait")))
+                        .build(),
+                    Part.builder()
+                        .functionCall(
+                            FunctionCall.builder()
+                                .id("reg_1")
+                                .name("echoTool")
+                                .args(ImmutableMap.of("message", "now")))
+                        .build())
+                .build());
+    CountingPendingTool counter = new CountingPendingTool();
+    FunctionTool confirmingCountingLro =
+        FunctionTool.create(
+            counter,
+            "countingPendingTool",
+            /* requireConfirmation= */ true,
+            /* isLongRunning= */ true);
+    TestLlm llm = createTestLlm(mixedTurn, createTextLlmResponse("both approved done"));
+    LlmAgent agent =
+        createTestAgentBuilder(llm)
+            .name("agent")
+            .tools(confirmingCountingLro, confirmingEchoFunctionTool())
+            .build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+    ImmutableList<FunctionCall> confirmationCalls =
+        turn1.stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(toImmutableList());
+    assertThat(confirmationCalls).hasSize(2);
+    assertThat(counter.calls.get()).isEqualTo(0);
+
+    Content approveBoth =
+        Content.builder()
+            .role("user")
+            .parts(
+                confirmationCalls.stream()
+                    .map(call ->
+                        Part.builder()
+                            .functionResponse(
+                                FunctionResponse.builder()
+                                    .id(call.id().orElseThrow())
+                                    .name(call.name().orElseThrow())
+                                    .response(ImmutableMap.of("confirmed", true)))
+                            .build())
+                    .collect(toImmutableList()))
+            .build();
+    ImmutableList<Event> afterApproval =
+        ImmutableList.copyOf(
+            runner.runAsync("user", session.id(), approveBoth).toList().blockingGet());
+    assertThat(counter.calls.get()).isEqualTo(1);
+    assertThat(llm.getRequests()).hasSize(1);
+    assertThat(simplifyResumableEvents(afterApproval))
+        .containsExactly("agent: FunctionResponse(name=echoTool, response={message=now})");
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(
+            runner, session, "lro_1", "countingPendingTool", ImmutableMap.of("status", "ready"));
+    assertThat(counter.calls.get()).isEqualTo(1);
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(simplifyResumableEvents(afterLroResult))
+        .containsExactly("agent: both approved done", "agent: end_of_agent")
+        .inOrder();
+  }
+
+  public static final class CountingPendingTool {
+    final AtomicInteger calls = new AtomicInteger();
+
+    public @Nullable ImmutableMap<String, Object> countingPendingTool(String message) {
+      calls.incrementAndGet();
+      return null;
+    }
+  }
+
+  @Test
+  public void runAsync_withTwoParallelConfirmingLongRunningCalls_pausesUntilBothResultsArrive() {
+    TestLlm llm =
+        createTestLlm(pendingCalls("lro_1", "lro_2"), createTextLlmResponse("both confirmed done"));
+    LlmAgent agent =
+        createTestAgentBuilder(llm).name("agent").tools(confirmingPendingFunctionTool()).build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+    ImmutableList<FunctionCall> confirmationCalls =
+        turn1.stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .collect(toImmutableList());
+    assertThat(confirmationCalls).hasSize(2);
+    assertThat(llm.getRequests()).hasSize(1);
+
+    assertThat(approveConfirmation(runner, session, confirmationCalls.get(0))).isEmpty();
+    assertThat(approveConfirmation(runner, session, confirmationCalls.get(1))).isEmpty();
+    assertThat(llm.getRequests()).hasSize(1);
+
+    assertThat(
+            answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("result", "one")))
+        .isEmpty();
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterSecondResult =
+        answerCall(runner, session, "lro_2", "pendingTool", ImmutableMap.of("result", "two"));
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(simplifyResumableEvents(afterSecondResult))
+        .containsExactly("agent: both confirmed done", "agent: end_of_agent")
+        .inOrder();
+  }
+
+  @Test
+  public void runAsync_withConfirmingLongRunningCallInLoopAgent_waitsBeforeNextIteration() {
+    TestLlm llm =
+        createTestLlm(
+            pendingCalls("lro_1"),
+            createTextLlmResponse("iter 1 done"),
+            createTextLlmResponse("iter 2 done"));
+    LlmAgent body =
+        createTestAgentBuilder(llm).name("body").tools(confirmingPendingFunctionTool()).build();
+    LoopAgent loop = LoopAgent.builder().name("loop").maxIterations(2).subAgents(body).build();
+    Runner runner = resumableRunner(loop);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(afterApproval).isEmpty();
+    assertThat(llm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "done"));
+    assertThat(llm.getRequests()).hasSize(3);
+    assertThat(simplifyEvents(afterLroResult))
+        .containsAtLeast("body: iter 1 done", "body: iter 2 done")
+        .inOrder();
+    assertEndOfAgent(afterLroResult, "loop");
+  }
+
+  @Test
+  public void runAsync_withConfirmingLongRunningCallInParallelAgent_waitsBeforeCompleting() {
+    TestLlm llmA = pauseThenSay("lro_1", "a done");
+    LlmAgent agentA =
+        createTestAgentBuilder(llmA).name("agent_a").tools(confirmingPendingFunctionTool()).build();
+    LlmAgent agentB = textAgent("agent_b", "b done");
+    ParallelAgent parallel =
+        ParallelAgent.builder()
+            .name("parallel")
+            .scheduler(Schedulers.trampoline())
+            .subAgents(agentA, agentB)
+            .build();
+    Runner runner = resumableRunner(parallel);
+    Session session = newSession(runner);
+
+    ImmutableList<Event> turn1 = runTurn(runner, session, "start");
+    FunctionCall confirmationCall =
+        turn1.stream()
+            .flatMap(event -> Functions.getAskUserConfirmationFunctionCalls(event).stream())
+            .findFirst()
+            .orElseThrow();
+    assertEndOfAgent(turn1, "agent_b");
+    assertNoEndOfAgent(turn1, "agent_a");
+    assertNoEndOfAgent(turn1, "parallel");
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(afterApproval).isEmpty();
+    assertThat(llmA.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "done"));
+    assertThat(llmA.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(afterLroResult)).contains("agent_a: a done");
+    assertEndOfAgent(afterLroResult, "agent_a");
+    assertEndOfAgent(afterLroResult, "parallel");
+  }
+
+  @Test
+  public void runAsync_withConfirmingLongRunningCallInTransferredSubAgent_pausesUntilResult() {
+    TestLlm subLlm = pauseThenSay("lro_1", "sub done");
+    LlmAgent subAgent =
+        createTestAgentBuilder(subLlm)
+            .name("sub_agent")
+            .tools(confirmingPendingFunctionTool())
+            .build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(createTestLlm(transferTo("sub_agent")))
+            .name("root_agent")
+            .subAgents(subAgent)
+            .build();
+    Runner runner = resumableRunner(rootAgent);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(subLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(afterApproval).isEmpty();
+    assertThat(subLlm.getRequests()).hasSize(1);
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "done"));
+    assertThat(subLlm.getRequests()).hasSize(2);
+    assertThat(simplifyEvents(afterLroResult)).contains("sub_agent: sub done");
+    assertEndOfAgent(afterLroResult, "sub_agent");
+    assertEndOfAgent(afterLroResult, "root_agent");
+  }
+
+  @Test
+  public void runAsync_withConfirmingLongRunningCallInWorkflow_pausesUntilResultArrives() {
+    TestLlm llmFirst = pauseThenSay("lro_1", "node1 done");
+    TestLlm llmSecond = createTestLlm(createTextLlmResponse("node2 done"));
+    LlmAgent node1 =
+        createTestAgentBuilder(llmFirst)
+            .name("node1")
+            .tools(confirmingPendingFunctionTool())
+            .build();
+    LlmAgent node2 = createTestAgentBuilder(llmSecond).name("node2").build();
+    Workflow workflow =
+        Workflow.builder()
+            .name("wf")
+            .edges(new Edge(Start.INSTANCE, node1), new Edge(node1, node2))
+            .build();
+    Runner runner =
+        Runner.builder()
+            .scheduler(Schedulers.trampoline())
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootNode(workflow)
+                    .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+                    .build())
+            .build();
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    assertThat(llmFirst.getRequests()).hasSize(1);
+    assertThat(llmSecond.getRequests()).isEmpty();
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertNoEndOfAgent(afterApproval, "node1");
+    assertNoEndOfAgent(afterApproval, "wf");
+    assertThat(llmFirst.getRequests()).hasSize(1);
+    assertThat(llmSecond.getRequests()).isEmpty();
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "done"));
+    assertThat(llmFirst.getRequests()).hasSize(2);
+    assertThat(llmSecond.getRequests()).hasSize(1);
+    assertThat(simplifyEvents(afterLroResult))
+        .containsAtLeast("node1: node1 done", "node2: node2 done")
+        .inOrder();
+  }
+
+  @Test
+  public void
+      runAsync_withConfirmingLongRunningCall_messageLessResumeBeforeResultStillPausesAndReinvokesTool() {
+    CountingPendingTool counter = new CountingPendingTool();
+    FunctionTool tool =
+        FunctionTool.create(
+            counter,
+            "countingPendingTool",
+            /* requireConfirmation= */ true,
+            /* isLongRunning= */ true);
+    TestLlm llm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "lro_1", "countingPendingTool", ImmutableMap.of("message", "hello")),
+            createTextLlmResponse("done"));
+    LlmAgent agent = createTestAgentBuilder(llm).name("agent").tools(tool).build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
+    String invocationId = reloadSession(runner, session).events().get(0).invocationId();
+    assertThat(counter.calls.get()).isEqualTo(0);
+
+    ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertThat(afterApproval).isEmpty();
+    assertThat(llm.getRequests()).hasSize(1);
+    assertThat(counter.calls.get()).isEqualTo(1);
+
+    // Resuming without a message before the long-running result arrives still pauses without
+    // calling the model, but re-dispatches the approved tool because approval emitted no response.
+    ImmutableList<Event> afterEmptyResume =
+        resume(runner, session, invocationId, /* newMessage= */ null, /* stateDelta= */ null);
+    assertThat(afterEmptyResume).isEmpty();
+    assertThat(llm.getRequests()).hasSize(1);
+    assertThat(counter.calls.get()).isEqualTo(2);
+
+    ImmutableList<Event> afterLroResult =
+        answerCall(
+            runner,
+            session,
+            "lro_1",
+            "countingPendingTool",
+            ImmutableMap.of("status", "completed"));
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(simplifyResumableEvents(afterLroResult))
+        .containsExactly("agent: done", "agent: end_of_agent")
+        .inOrder();
+  }
+
+  private static FunctionTool confirmingPendingFunctionTool() {
+    return FunctionTool.create(
+        Tools.class, "pendingTool", /* requireConfirmation= */ true, /* isLongRunning= */ true);
   }
 
   private static LlmResponse pendingCalls(String... ids) {
