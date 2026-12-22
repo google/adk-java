@@ -63,7 +63,6 @@ import com.google.adk.telemetry.Tracing;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.utils.CollectionUtils;
-import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.NodeRunner;
@@ -97,7 +96,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -618,8 +616,7 @@ public class Runner {
     List<Completable> completables = new ArrayList<>();
     completables.add(agent.close());
     if (node != null) {
-      Set<BaseAgent> nodeAgents = new LinkedHashSet<>();
-      collectAgents(node, nodeAgents);
+      ImmutableSet<BaseAgent> nodeAgents = NodeRunner.agentsIn(node);
       // Closing an agent closes its sub-agents, so skip agents whose ancestor is closed here.
       nodeAgents.stream()
           .filter(nodeAgent -> !hasAncestorIn(nodeAgent, nodeAgents))
@@ -627,18 +624,6 @@ public class Runner {
     }
     completables.add(this.pluginManager.close());
     return Completable.mergeDelayError(completables);
-  }
-
-  /** Adds the agents that {@code node} runs, through its own graph and nested workflows. */
-  private static void collectAgents(Node node, Set<BaseAgent> agents) {
-    if (node instanceof BaseAgent agent) {
-      agents.add(agent);
-    } else if (node instanceof Workflow workflow) {
-      for (Edge edge : workflow.edges()) {
-        collectAgents(edge.from(), agents);
-        collectAgents(edge.to(), agents);
-      }
-    }
   }
 
   /** Returns whether {@code agents} contains an ancestor of {@code agent}. */

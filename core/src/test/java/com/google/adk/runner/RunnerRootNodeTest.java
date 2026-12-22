@@ -22,6 +22,7 @@ import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
 import static com.google.adk.testing.TestUtils.createTestLlm;
 import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.adk.testing.WorkflowTestNodes.dispatcher;
+import static com.google.adk.workflow.ParallelWorkers.parallelNode;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSetMultimap.toImmutableSetMultimap;
 import static com.google.common.collect.Iterables.getLast;
@@ -40,6 +41,7 @@ import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.NodeViewAgent;
 import com.google.adk.agents.ParallelAgent;
+import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.SequentialAgent;
 import com.google.adk.apps.App;
@@ -56,6 +58,8 @@ import com.google.adk.testing.TestBaseAgent;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils;
+import com.google.adk.tools.BaseTool;
+import com.google.adk.tools.BaseToolset;
 import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeInfo;
@@ -474,6 +478,37 @@ public final class RunnerRootNodeTest {
     runner(workflow).close().blockingAwait();
 
     assertThat(closed).containsExactly("coordinator", "helper");
+  }
+
+  @Test
+  public void close_workflowRootWithParallelNode_closesTheToolsetsOfTheAgentItRuns() {
+    RecordingToolset toolset = new RecordingToolset();
+    LlmAgent worker =
+        createTestAgentBuilder(createTestLlm(createTextLlmResponse("done")))
+            .name("worker")
+            .tools(toolset)
+            .build();
+    Workflow workflow =
+        Workflow.builder()
+            .name("flow")
+            .edges(new Edge(Start.INSTANCE, parallelNode(worker)))
+            .build();
+
+    runner(workflow).close().blockingAwait();
+
+    assertThat(toolset.closeCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void close_parallelNodeRootAroundAWorkflow_closesTheAgentsInItsGraph() {
+    List<String> closed = new ArrayList<>();
+    BaseAgent innerAgent = closeRecordingAgent("inner_agent", closed);
+    Workflow inner =
+        Workflow.builder().name("inner").edges(new Edge(Start.INSTANCE, innerAgent)).build();
+
+    runner(parallelNode(inner)).close().blockingAwait();
+
+    assertThat(closed).containsExactly("inner_agent");
   }
 
   @Test
@@ -1130,6 +1165,20 @@ public final class RunnerRootNodeTest {
         .sessionService()
         .getSession(APP_NAME, USER_ID, session.id(), Optional.empty())
         .blockingGet();
+  }
+
+  private static final class RecordingToolset implements BaseToolset {
+    final AtomicInteger closeCount = new AtomicInteger();
+
+    @Override
+    public Flowable<BaseTool> getTools(ReadonlyContext readonlyContext) {
+      return Flowable.empty();
+    }
+
+    @Override
+    public void close() {
+      closeCount.incrementAndGet();
+    }
   }
 
   private static BaseAgent closeRecordingAgent(String name, List<String> closed) {
