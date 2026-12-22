@@ -21,14 +21,21 @@ import static com.google.adk.testing.TestUtils.createEvent;
 import static com.google.adk.testing.TestUtils.createInvocationContext;
 import static com.google.adk.testing.TestUtils.createResumableInvocationContext;
 import static com.google.adk.testing.TestUtils.createSubAgent;
+import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
+import static com.google.adk.testing.TestUtils.createTestLlm;
+import static com.google.adk.testing.TestUtils.createTextLlmResponse;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.Callbacks.BeforeAgentCallback;
+import com.google.adk.apps.App;
 import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
+import com.google.adk.runner.Runner;
+import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestBaseAgent;
+import com.google.adk.testing.TestLlm;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -39,6 +46,7 @@ import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -354,6 +362,46 @@ public final class LoopAgentTest {
     assertThat(
             events.stream()
                 .anyMatch(event -> event.author().equals("loop") && event.actions().endOfAgent()))
+        .isTrue();
+  }
+
+  @Test
+  public void runAsync_resumable_sameNameNestedSequentialSubAgent_loopsWithoutStackOverflow() {
+    TestLlm testLlm =
+        createTestLlm(createTextLlmResponse("round 1"), createTextLlmResponse("round 2"));
+    LlmAgent innerWorker = createTestAgentBuilder(testLlm).name("worker").build();
+    SequentialAgent wrapper =
+        SequentialAgent.builder().name("worker").subAgents(innerWorker).build();
+    LoopAgent loopAgent =
+        LoopAgent.builder().name("loop").subAgents(wrapper).maxIterations(2).build();
+    Runner runner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test_app")
+                    .rootAgent(loopAgent)
+                    .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+                    .build())
+            .build();
+    Session session = runner.sessionService().createSession("test_app", "user").blockingGet();
+
+    List<Event> events =
+        runner
+            .runAsync("user", session.id(), Content.fromParts(Part.fromText("go")))
+            .toList()
+            .blockingGet();
+
+    ImmutableList<String> workerTexts =
+        events.stream()
+            .filter(
+                event -> Objects.equals(event.author(), "worker") && event.content().isPresent())
+            .map(Event::stringifyContent)
+            .collect(toImmutableList());
+    assertThat(workerTexts).containsExactly("round 1", "round 2").inOrder();
+    assertThat(
+            events.stream()
+                .anyMatch(event ->
+                    Objects.equals(event.author(), "loop") && event.actions().endOfAgent()))
         .isTrue();
   }
 

@@ -572,13 +572,13 @@ public class InvocationContext {
 
   /** Recursively resets the checkpoint state of all sub-agents of the given agent. */
   void resetSubAgentStates(String agentName) {
-    Optional<BaseAgent> target = agent.findAgent(agentName);
-    if (target.isEmpty()) {
-      return;
-    }
-    for (BaseAgent subAgent : target.get().subAgents()) {
+    agent.findAgent(agentName).ifPresent(this::resetSubAgentStates);
+  }
+
+  private void resetSubAgentStates(BaseAgent target) {
+    for (BaseAgent subAgent : target.subAgents()) {
       setAgentState(subAgent.name(), /* agentState= */ null, /* endOfAgent= */ false);
-      resetSubAgentStates(subAgent.name());
+      resetSubAgentStates(subAgent);
     }
   }
 

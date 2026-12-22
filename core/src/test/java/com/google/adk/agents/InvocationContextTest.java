@@ -1235,6 +1235,35 @@ public final class InvocationContextTest {
   }
 
   @Test
+  public void resetSubAgentStates_sameNameNestedSubAgent_clearsWithoutInfiniteRecursion() {
+    BaseAgent grandChild = SequentialAgent.builder().name("gc").build();
+    BaseAgent inner =
+        SequentialAgent.builder().name("c").subAgents(ImmutableList.of(grandChild)).build();
+    BaseAgent wrapper =
+        SequentialAgent.builder().name("c").subAgents(ImmutableList.of(inner)).build();
+    BaseAgent parent =
+        SequentialAgent.builder().name("p").subAgents(ImmutableList.of(wrapper)).build();
+    InvocationContext context =
+        InvocationContext.builder()
+            .sessionService(mockSessionService)
+            .artifactService(mockArtifactService)
+            .agent(parent)
+            .session(session)
+            .invocationId("inv")
+            .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+            .build();
+    context.setAgentState("c", ImmutableMap.of("k", "v"), /* endOfAgent= */ false);
+    context.setAgentState("gc", ImmutableMap.of("k", "v"), /* endOfAgent= */ false);
+
+    context.resetSubAgentStates("p");
+
+    assertThat(context.agentStates()).doesNotContainKey("c");
+    assertThat(context.agentStates()).doesNotContainKey("gc");
+    assertThat(context.endOfAgents()).doesNotContainKey("c");
+    assertThat(context.endOfAgents()).doesNotContainKey("gc");
+  }
+
+  @Test
   public void shouldPauseInvocation_resumableWithLongRunningCall_returnsTrue() {
     InvocationContext context = resumableContext(session, "inv");
     Event event =
