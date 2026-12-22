@@ -887,6 +887,34 @@ public final class LlmAgentTest {
             """);
   }
 
+  @Test
+  public void run_withExampleTool_userMessageStartingWithAttachment_appendsExamples() {
+    ExampleTool tool =
+        ExampleTool.builder()
+            .addExample(
+                Example.builder()
+                    .input(Content.fromParts(Part.fromText("qin")))
+                    .output(
+                        ImmutableList.of(
+                            Content.builder().role("model").parts(Part.fromText("qout")).build()))
+                    .build())
+            .build();
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("done"));
+    LlmAgent agent = createTestAgentBuilder(testLlm).tools(tool).build();
+    InvocationContext invocationContext =
+        createInvocationContext(agent).toBuilder()
+            .userContent(
+                Content.fromParts(
+                    Part.fromBytes(new byte[] {1, 2, 3}, "application/pdf"),
+                    Part.fromText("Summarize this document")))
+            .build();
+
+    var unused = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(String.join("\n", getOnlyElement(testLlm.getRequests()).getSystemInstructions()))
+        .contains("[user]\nqin\n[model]\nqout\n");
+  }
+
   // ---- Resumability: resume into a transferred sub-agent (ResumableLlmAgentTest parity). ----
 
   private static InvocationContext resumableContextWithSeededEvent(
