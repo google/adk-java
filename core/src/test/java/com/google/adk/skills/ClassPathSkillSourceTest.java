@@ -16,6 +16,7 @@
 
 package com.google.adk.skills;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -39,6 +40,7 @@ import java.nio.channels.Channels;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.JarEntry;
@@ -435,6 +437,27 @@ public final class ClassPathSkillSourceTest {
     try (URLClassLoader parent = new URLClassLoader(new URL[] {root}, null);
         URLClassLoader child = new URLClassLoader(new URL[] {root}, parent)) {
       assertSkill(new ClassPathSkillSource("skills/", child), "shared-skill");
+    }
+  }
+
+  @Test
+  public void testScan_leavesSharedCachedJarFileOpen() throws Exception {
+    for (String prefix : ImmutableList.of("", "BOOT-INF/classes/")) {
+      Path jar =
+          skillJar(
+              prefix.isEmpty() ? "cached-root.jar" : "cached-boot-inf.jar", prefix, "cached-skill");
+      URL archiveRoot = jarRoot(jar, "");
+      try (JarFile shared = ((JarURLConnection) archiveRoot.openConnection()).getJarFile();
+          URLClassLoader loader = new URLClassLoader(new URL[] {jarRoot(jar, prefix)}, null)) {
+        // Caching connections share one JarFile, so the scan must not close that instance.
+        assertThat(((JarURLConnection) archiveRoot.openConnection()).getJarFile())
+            .isSameInstanceAs(shared);
+        assertSkill(new ClassPathSkillSource("skills/", loader), "cached-skill");
+        try (InputStream stream =
+            shared.getInputStream(shared.getEntry(prefix + "skills/cached-skill/SKILL.md"))) {
+          assertThat(new String(stream.readAllBytes(), UTF_8)).endsWith("Instructions.");
+        }
+      }
     }
   }
 
@@ -1063,6 +1086,54 @@ public final class ClassPathSkillSourceTest {
   }
 
   @Test
+  public void testScan_dotSegmentNormalizationKeepsFragmentForCustomHandler() throws Exception {
+    Path jar = skillJar("fragment-handler.jar", "BOOT-INF/classes/", "fragment-skill");
+    for (String fragment : ImmutableList.of("", "#runtime")) {
+      String expectedRef = fragment.isEmpty() ? null : fragment.substring(1);
+      URL root =
+          customUrl(
+              jarRoot(jar, "BOOT-INF/other/../classes/" + fragment).toExternalForm(),
+              new URLStreamHandler() {
+                @Override
+                protected URLConnection openConnection(URL url) throws IOException {
+                  // A handler can pick the archive view from the fragment, as the JDK does.
+                  if (!Objects.equals(url.getRef(), expectedRef)) {
+                    throw new IOException("Unexpected fragment");
+                  }
+                  return URI.create(url.toExternalForm()).toURL().openConnection();
+                }
+              });
+      try (URLClassLoader loader = jarReadingLoader(root, jar, "BOOT-INF/classes/")) {
+        assertSkill(new ClassPathSkillSource("skills/", loader), "fragment-skill");
+      }
+    }
+  }
+
+  @Test
+  public void testScan_jarRootWithoutDotSegmentsIsNotReparsed() throws Exception {
+    Path jar = skillJar("not-reparsed.jar", "", "not-reparsed-skill");
+    URL root =
+        customUrl(
+            jarRoot(jar, "").toExternalForm(),
+            new URLStreamHandler() {
+              @Override
+              protected void parseURL(URL url, String spec, int start, int limit) {
+                // Reject relative specs such as ".", which parseURL receives with start 0.
+                checkArgument(start != 0, "Relative spec");
+                super.parseURL(url, spec, start, limit);
+              }
+
+              @Override
+              protected URLConnection openConnection(URL url) throws IOException {
+                return URI.create(url.toExternalForm()).toURL().openConnection();
+              }
+            });
+    try (URLClassLoader loader = jarReadingLoader(root, jar, "")) {
+      assertSkill(new ClassPathSkillSource("skills/", loader), "not-reparsed-skill");
+    }
+  }
+
+  @Test
   public void testScan_encodedDotsRemainLiteralEntryNames() throws Exception {
     Path jar = skillJar("literal-dots.jar", "BOOT-INF/./classes/", "literal-skill");
     try (URLClassLoader loader =
@@ -1081,9 +1152,23 @@ public final class ClassPathSkillSourceTest {
     }
   }
 
-  @SuppressWarnings("deprecation")
+  @SuppressWarnings("deprecation") // URL.of(URI, URLStreamHandler) needs Java 20.
   private static URL customUrl(String spec, URLStreamHandler handler) throws IOException {
     return new URL(null, spec, handler);
+  }
+
+  /** Returns a loader over {@code root} that reads resources straight from {@code jar}. */
+  private static URLClassLoader jarReadingLoader(URL root, Path jar, String prefix) {
+    return new URLClassLoader(new URL[] {root}, null) {
+      @Override
+      public InputStream getResourceAsStream(String name) {
+        try {
+          return jarRoot(jar, prefix + name).openStream();
+        } catch (IOException e) {
+          return null;
+        }
+      }
+    };
   }
 
   private static void assertSkillLoadError(Single<?> single, String message) {

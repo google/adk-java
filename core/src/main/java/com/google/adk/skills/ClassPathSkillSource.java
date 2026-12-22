@@ -59,6 +59,8 @@ import java.util.jar.Manifest;
 public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo> {
 
   private static final Splitter PATH_SPLITTER = Splitter.on('/');
+  private static final Splitter CLASS_PATH_SPLITTER = Splitter.on(File.pathSeparatorChar);
+  private static final Splitter MANIFEST_CLASS_PATH_SPLITTER = Splitter.on(' ').omitEmptyStrings();
 
   private final ResourceSource<ResourceInfo> legacySource;
   private final Single<SkillSource> delegate;
@@ -122,8 +124,7 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
     return delegate.flatMap(source -> source.listResources(skillName, resourceDirectory));
   }
 
-  // These protected overrides preserve 2.x compatibility and only see Guava file: resources,
-  // not jar: roots.
+  // For 2.x compatibility, the protected overrides see only Guava file: resources.
   @Override
   protected Flowable<SkillMdPath<ResourceInfo>> listSkills() {
     return legacySource.listSkills();
@@ -167,19 +168,19 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
   }
 
   private SkillSource selectSource(String baseResourcePath, ClassLoader classLoader) {
-    if (!hasJarRoot(classLoader)) {
+    ImmutableList<ClassLoader> loaders = loaderChain(classLoader);
+    if (!hasJarRoot(loaders)) {
       return legacySource;
     }
 
     ImmutableListMultimap.Builder<ClassLoader, URL> urls = ImmutableListMultimap.builder();
     ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
-    for (ClassLoader loader = classLoader; loader != null; loader = loader.getParent()) {
+    for (ClassLoader loader : loaders) {
       if (loader instanceof URLClassLoader urlLoader) {
         urls.putAll(loader, urlLoader.getURLs());
       } else if (loader.equals(systemLoader)) {
         // Since Java 9 the system loader need not be a URLClassLoader.
-        for (String path :
-            Splitter.on(File.pathSeparatorChar).split(System.getProperty("java.class.path", ""))) {
+        for (String path : CLASS_PATH_SPLITTER.split(System.getProperty("java.class.path", ""))) {
           try {
             urls.put(loader, new File(path).toURI().toURL());
           } catch (IOException | RuntimeException ignored) {
@@ -198,8 +199,8 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
         ResourceHandle::openStream);
   }
 
-  private static boolean hasJarRoot(ClassLoader classLoader) {
-    for (ClassLoader loader = classLoader; loader != null; loader = loader.getParent()) {
+  private static boolean hasJarRoot(ImmutableList<ClassLoader> loaders) {
+    for (ClassLoader loader : loaders) {
       if (loader instanceof URLClassLoader urlLoader) {
         for (URL url : urlLoader.getURLs()) {
           if (url.getProtocol().equals("jar")) {
@@ -209,6 +210,15 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
       }
     }
     return false;
+  }
+
+  /** Returns {@code classLoader} followed by its ancestors, child first. */
+  private static ImmutableList<ClassLoader> loaderChain(ClassLoader classLoader) {
+    ImmutableList.Builder<ClassLoader> chain = ImmutableList.builder();
+    for (ClassLoader loader = classLoader; loader != null; loader = loader.getParent()) {
+      chain.add(loader);
+    }
+    return chain.build();
   }
 
   /** Scans mixed roots once, retaining the discovering loader for lazy reads. */
@@ -222,8 +232,7 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
     }
 
     ImmutableList<ResourceHandle> scan(ImmutableListMultimap<ClassLoader, URL> roots) {
-      // Reserve explicit paths before following manifests so a dependency that is also
-      // on a child's classpath keeps its explicit owner, as it does in Guava.
+      // Reserve explicit file: roots before following manifests to keep their loader, as in Guava.
       for (URL url : roots.values()) {
         if (url.getProtocol().equals("file")) {
           visitedFiles.add(fileFromUrl(url));
@@ -232,8 +241,7 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
       Set<File> scannedFiles = new HashSet<>();
       ImmutableList.Builder<ResourceHandle> resources = ImmutableList.builder();
       for (ClassLoader loader : roots.keySet().asList().reverse()) {
-        // Same-loader overrides resolve in classpath order. Keep distinct loaders' copies
-        // so duplicate skill declarations still conflict.
+        // Within one loader the first copy wins; distinct copies across loaders still conflict.
         Set<String> names = new LinkedHashSet<>();
         for (URL url : roots.get(loader)) {
           if (url.getProtocol().equals("file")) {
@@ -306,7 +314,7 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
       if (classPath == null) {
         return;
       }
-      for (String entry : Splitter.on(' ').omitEmptyStrings().split(classPath)) {
+      for (String entry : MANIFEST_CLASS_PATH_SPLITTER.split(classPath)) {
         try {
           URL dependency = file.toURI().resolve(entry).toURL();
           if (dependency.getProtocol().equals("file")) {
@@ -403,7 +411,7 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
       if (isNetworkProtocol(protocol)) {
         return true;
       }
-      if (!protocol.equalsIgnoreCase("jar")) {
+      if (!Ascii.equalsIgnoreCase(protocol, "jar")) {
         return false;
       }
       spec = spec.substring(separator + 1);
@@ -411,9 +419,9 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
   }
 
   private static boolean isNetworkProtocol(String protocol) {
-    return protocol.equalsIgnoreCase("http")
-        || protocol.equalsIgnoreCase("https")
-        || protocol.equalsIgnoreCase("ftp");
+    return Ascii.equalsIgnoreCase(protocol, "http")
+        || Ascii.equalsIgnoreCase(protocol, "https")
+        || Ascii.equalsIgnoreCase(protocol, "ftp");
   }
 
   @SuppressWarnings("deprecation") // Java 17 needs the context URL to retain its custom handler.
@@ -494,8 +502,7 @@ public final class ClassPathSkillSource extends AbstractSkillSource<ResourceInfo
       for (P info : resources) {
         String relPath = resourceName.apply(info).substring(baseResourcePath.length());
         List<String> parts = PATH_SPLITTER.splitToList(relPath);
-        // Check if the path format matches exactly {skillName}/SKILL.md (or skill.md
-        // case-insensitively).
+        // Match exactly {skillName}/SKILL.md; only the file name ignores case.
         if (parts.size() == 2 && Ascii.equalsIgnoreCase(parts.get(1), "SKILL.md")) {
           String skillName = parts.get(0);
           String logicalName = skillName.replace('_', '-');
