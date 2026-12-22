@@ -698,6 +698,27 @@ public class FirestoreSessionServiceTest {
     assertThat(keywords).containsExactly("hello", "world");
   }
 
+  @Test
+  @SuppressWarnings("unchecked")
+  void appendEvent_indexesUnicodeKeywordsAndKeepsEmbeddedEnglishWords() {
+    Session session = Session.builder(SESSION_ID).appName(APP_NAME).userId(USER_ID).build();
+    Event event =
+        Event.builder()
+            .author(Constants.KEY_USER)
+            .content(Content.fromParts(Part.fromText("北京烤鸭，the CAFÉ! 我用Redis。")))
+            .build();
+    when(mockSessionsCollection.document(SESSION_ID)).thenReturn(mockSessionDocRef);
+    when(mockEventsCollection.document()).thenReturn(mockEventDocRef);
+    when(mockEventDocRef.getId()).thenReturn(EVENT_ID);
+    when(mockEventsCollection.document(EVENT_ID)).thenReturn(mockEventDocRef);
+
+    sessionService.appendEvent(session, event).blockingGet();
+
+    verify(mockEventDocRef).set(sessionDataCaptor.capture());
+    List<String> keywords = (List<String>) sessionDataCaptor.getValue().get("keywords");
+    assertThat(keywords).containsExactly("北京烤鸭", "café", "我用", "redis");
+  }
+
   /** Tests that appendEvent writes three fraction digits, so stored timestamps sort as text. */
   @Test
   @SuppressWarnings("unchecked")

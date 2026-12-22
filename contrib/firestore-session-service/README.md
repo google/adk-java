@@ -2,6 +2,18 @@
 
 This sub-module contains an implementation of a session service for the ADK (Agent Development Kit) that uses Google Firestore as the backend for storing session data. This allows developers to manage user sessions in a scalable and reliable manner using Firestore's NoSQL database capabilities.
 
+## Memory search
+
+Firestore matches indexed keywords. For example, an event containing
+`北京烤鸭，CAFÉ` matches `北京烤鸭` or `café`. Latin words next to non-Latin
+text remain searchable, so `Redis` matches `我用Redis`. A continuous Chinese
+phrase is indexed as a single keyword. A substring such as `烤鸭` alone does
+not match that phrase.
+
+Existing event documents retain their stored keywords. To search older
+events using the new tokens, regenerate their `keywords` fields from the
+original text. No automatic backfill runs on read.
+
 ## Getting Started
 
 To integrate this Firestore session service into your ADK project, add the following dependencies to your project's build configuration: pom.xml for Maven or build.gradle for Gradle.
