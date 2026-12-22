@@ -305,6 +305,76 @@ public class LlmEventSummarizerTest {
         .hasValue(DEFAULT_PROMPT_TEMPLATE.replace("{conversation_history}", expectedHistory));
   }
 
+  @Test
+  public void summarizeEvents_truncationKeepsSurrogatePairsWhole() {
+    // With the 6-character {"q":" prefix, the emoji is the 2,000th code point.
+    String prompt = summarizeSearchCall("x".repeat(1993) + "😀" + "y".repeat(10));
+
+    // The cap counts code points, so the emoji is kept whole and the ten y's plus "} are dropped.
+    assertThat(prompt)
+        .isEqualTo(
+            promptWithSearchArgs("{\"q\":\"" + "x".repeat(1993) + "😀... [truncated 12 chars]"));
+  }
+
+  @Test
+  public void summarizeEvents_contentAtLimitInCodePointsIsNotTruncated() {
+    // 2,000 code points but 2,001 UTF-16 units: the emoji is the last code point of the value.
+    String q = "x".repeat(1991) + "😀";
+
+    String prompt = summarizeSearchCall(q);
+
+    assertThat(prompt).isEqualTo(promptWithSearchArgs("{\"q\":\"" + q + "\"}"));
+  }
+
+  @Test
+  public void summarizeEvents_truncationCountsDroppedCodePoints() {
+    // The first 2,000 code points are ASCII; the five dropped emojis are ten UTF-16 units.
+    String prompt = summarizeSearchCall("x".repeat(1994) + "😀".repeat(5));
+
+    // Five emojis plus "} are seven code points.
+    assertThat(prompt)
+        .isEqualTo(
+            promptWithSearchArgs("{\"q\":\"" + "x".repeat(1994) + "... [truncated 7 chars]"));
+  }
+
+  @Test
+  public void summarizeEvents_truncationKeepsFirstCodePoints() {
+    // Ten leading emojis take 20 UTF-16 units but count as ten code points toward the cap.
+    String prompt = summarizeSearchCall("😀".repeat(10) + "x".repeat(1994));
+
+    // Kept: the prefix, ten emojis and 1,984 x's; dropped: ten x's plus "}.
+    assertThat(prompt)
+        .isEqualTo(
+            promptWithSearchArgs(
+                "{\"q\":\"" + "😀".repeat(10) + "x".repeat(1984) + "... [truncated 12 chars]"));
+  }
+
+  /** Summarizes one {@code search} call with argument {@code q} and returns the prompt sent. */
+  private String summarizeSearchCall(String q) {
+    LlmResponse mockLlmResponse =
+        LlmResponse.builder()
+            .content(Content.builder().parts(ImmutableList.of(Part.fromText("Summary"))).build())
+            .build();
+    when(mockLlm.generateContent(any(LlmRequest.class), eq(false)))
+        .thenReturn(Flowable.just(mockLlmResponse));
+
+    var unused =
+        summarizer
+            .summarizeEvents(
+                ImmutableList.of(
+                    createFunctionCallEvent(1L, "id1", "search", ImmutableMap.of("q", q))))
+            .blockingGet();
+
+    verify(mockLlm).generateContent(llmRequestCaptor.capture(), eq(false));
+    return llmRequestCaptor.getValue().contents().get(0).parts().get().get(0).text().get();
+  }
+
+  /** Returns the default prompt for one {@code search} call rendered with {@code renderedArgs}. */
+  private static String promptWithSearchArgs(String renderedArgs) {
+    return DEFAULT_PROMPT_TEMPLATE.replace(
+        "{conversation_history}", "model: [FUNCTION_CALL: search(" + renderedArgs + ")]");
+  }
+
   private Event createEvent(long timestamp, String text, String author) {
     return Event.builder()
         .timestamp(timestamp)
