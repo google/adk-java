@@ -16,6 +16,7 @@
 
 package com.google.adk.summarizer;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.function.Predicate.not;
 import static java.util.stream.Collectors.joining;
 
@@ -67,10 +68,15 @@ public final class LlmEventSummarizer implements BaseEventSummarizer {
       {conversation_history}
       """;
 
+  // Tool call arguments and responses can be large, such as search results. Cap how much of each
+  // the prompt carries, so compaction does not inflate the context it exists to shrink.
+  private static final int DEFAULT_MAX_TOOL_CONTENT_CHARS = 2000;
+
   private final BaseLlm baseLlm;
   private final String promptTemplate;
   private final InstantSource instantSource;
   private final UuidProvider uuidProvider;
+  private final int maxToolContentChars;
 
   public LlmEventSummarizer(BaseLlm baseLlm) {
     this(baseLlm, DEFAULT_PROMPT_TEMPLATE);
@@ -80,7 +86,25 @@ public final class LlmEventSummarizer implements BaseEventSummarizer {
    * Creates a summarizer with the given prompt template; {@code null} selects the default template.
    */
   public LlmEventSummarizer(BaseLlm baseLlm, @Nullable String promptTemplate) {
-    this(baseLlm, promptTemplate, InstantSource.system(), UuidProvider.SYSTEM);
+    this(
+        baseLlm,
+        promptTemplate,
+        InstantSource.system(),
+        UuidProvider.SYSTEM,
+        DEFAULT_MAX_TOOL_CONTENT_CHARS);
+  }
+
+  /**
+   * Creates a summarizer that keeps at most {@code maxToolContentChars} code points of each tool
+   * call's arguments and each tool response in the prompt; a negative value keeps them whole.
+   * Constructors without {@code maxToolContentChars} keep 2,000. Passing {@code null} as {@code
+   * promptTemplate} selects the default template.
+   *
+   * @throws IllegalArgumentException if {@code maxToolContentChars} is 0
+   */
+  public LlmEventSummarizer(
+      BaseLlm baseLlm, @Nullable String promptTemplate, int maxToolContentChars) {
+    this(baseLlm, promptTemplate, InstantSource.system(), UuidProvider.SYSTEM, maxToolContentChars);
   }
 
   /**
@@ -92,10 +116,23 @@ public final class LlmEventSummarizer implements BaseEventSummarizer {
       @Nullable String promptTemplate,
       InstantSource instantSource,
       UuidProvider uuidProvider) {
+    this(baseLlm, promptTemplate, instantSource, uuidProvider, DEFAULT_MAX_TOOL_CONTENT_CHARS);
+  }
+
+  private LlmEventSummarizer(
+      BaseLlm baseLlm,
+      @Nullable String promptTemplate,
+      InstantSource instantSource,
+      UuidProvider uuidProvider,
+      int maxToolContentChars) {
+    checkArgument(
+        maxToolContentChars != 0,
+        "maxToolContentChars must be positive, or negative to keep tool content whole");
     this.baseLlm = baseLlm;
     this.promptTemplate = promptTemplate != null ? promptTemplate : DEFAULT_PROMPT_TEMPLATE;
     this.instantSource = Objects.requireNonNull(instantSource, "instantSource cannot be null");
     this.uuidProvider = Objects.requireNonNull(uuidProvider, "uuidProvider cannot be null");
+    this.maxToolContentChars = maxToolContentChars;
   }
 
   @Override
@@ -211,12 +248,27 @@ public final class LlmEventSummarizer implements BaseEventSummarizer {
   private String formatFunctionCallToString(String role, FunctionCall f) {
     return String.format(
         "%s: [FUNCTION_CALL: %s(%s)]",
-        role, f.name().orElse("unknown"), toJson(f.args().orElse(ImmutableMap.of())));
+        role, f.name().orElse("unknown"), truncate(toJson(f.args().orElse(ImmutableMap.of()))));
   }
 
   private String formatFunctionResponseToString(String role, FunctionResponse f) {
     return String.format(
         "%s: [FUNCTION_RESPONSE: %s -> %s]",
-        role, f.name().orElse("unknown"), toJson(f.response().orElse(ImmutableMap.of())));
+        role, f.name().orElse("unknown"), truncate(toJson(f.response().orElse(ImmutableMap.of()))));
+  }
+
+  /** Caps {@code text} at the tool content limit, in code points, noting how many it drops. */
+  private String truncate(String text) {
+    if (maxToolContentChars < 0) {
+      return text;
+    }
+    int length = text.codePointCount(0, text.length());
+    if (length <= maxToolContentChars) {
+      return text;
+    }
+    return text.substring(0, text.offsetByCodePoints(0, maxToolContentChars))
+        + "... [truncated "
+        + (length - maxToolContentChars)
+        + " chars]";
   }
 }
