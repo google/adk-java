@@ -34,7 +34,11 @@ public class ReadonlyContext {
     this.invocationContext = invocationContext;
   }
 
-  /** Returns the user content that initiated this invocation. */
+  /**
+   * Returns the user content of this invocation, if any: the message that started it, or the node
+   * input for a workflow task or single-turn node that has one. Empty for a scoped single-turn node
+   * without an input.
+   */
   public Optional<Content> userContent() {
     return invocationContext.userContent();
   }

@@ -387,7 +387,11 @@ public class InvocationContext {
         && (eventBranch.equals(scopeBranch) || eventBranch.startsWith(scopeBranch + "."));
   }
 
-  /** Returns the user content that triggered this invocation, if any. */
+  /**
+   * Returns the user content of this invocation, if any: the message that started it, or the node
+   * input for a workflow task or single-turn node that has one. Empty for a scoped single-turn node
+   * without an input.
+   */
   public Optional<Content> userContent() {
     return Optional.ofNullable(userContent);
   }

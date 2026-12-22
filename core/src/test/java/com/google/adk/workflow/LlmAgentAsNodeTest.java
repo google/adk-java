@@ -43,12 +43,15 @@ import static java.util.stream.Collectors.joining;
 import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.AgentMode;
+import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.Context;
+import com.google.adk.agents.Instruction;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
+import com.google.adk.examples.Example;
 import com.google.adk.flows.llmflows.Functions;
 import com.google.adk.models.BaseLlm;
 import com.google.adk.models.BaseLlmConnection;
@@ -62,6 +65,7 @@ import com.google.adk.testing.TestLlm;
 import com.google.adk.testing.TestNode;
 import com.google.adk.testing.TestUtils.EchoTool;
 import com.google.adk.tools.BaseTool;
+import com.google.adk.tools.ExampleTool;
 import com.google.adk.tools.LongRunningFunctionTool;
 import com.google.adk.tools.ToolContext;
 import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
@@ -274,6 +278,103 @@ public final class LlmAgentAsNodeTest {
     run(chain(source, router), "Help me, please.");
 
     assertThat(helperModel.getLastRequest().contents()).contains(userTurn("Help me, please."));
+  }
+
+  @Test
+  public void runAsync_scopedSingleTurnNode_opensItsTransferTargetWithTheNodeInput() {
+    TestLlm helperModel = TestLlm.create("help");
+    LlmAgent helper = LlmAgent.builder().name("helper").model(helperModel).build();
+    LlmAgent router =
+        LlmAgent.builder()
+            .name("router")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "call_1", "transfer_to_agent", ImmutableMap.of("agent_name", "helper"))))
+            .mode(AgentMode.SINGLE_TURN)
+            .subAgents(helper)
+            .build();
+    RunNodeConfig scoped = RunNodeConfig.builder().overrideIsolationScope("router-scope").build();
+    Node dispatch =
+        dispatcher(
+            "dispatch", (ctx, unused) -> ctx.runNode(router, "route this", scoped).toFlowable());
+
+    run(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, dispatch)).build(), "go");
+
+    List<Content> contents = helperModel.getLastRequest().contents();
+    // The input comes from the scope fallback and from the injected turn, as in Python.
+    assertThat(contents).hasSize(4);
+    assertThat(contents.subList(0, 2))
+        .containsExactly(userTurn("route this"), userTurn("route this"))
+        .inOrder();
+    assertThat(contents.get(2).text()).contains("[router] called tool `transfer_to_agent`");
+    assertThat(contents.get(3).text())
+        .contains("[router] `transfer_to_agent` tool returned result");
+  }
+
+  @Test
+  public void runAsync_scopedSingleTurnNode_givesItsInputAsTheUserContent() {
+    WorkerRun run = runWorker("worker input", "worker-scope", sampleExamples());
+
+    assertThat(run.callbackUserContent()).hasValue(userTurn("worker input"));
+    assertThat(run.instructionUserContent()).hasValue(userTurn("worker input"));
+    assertThat(String.join("\n", run.request().getSystemInstructions())).contains("sample a");
+    assertThat(getLast(run.request().contents())).isEqualTo(userTurn("worker input"));
+    assertThat(textsOf(run.request())).doesNotContain("You will not receive any user replies");
+  }
+
+  @Test
+  public void runAsync_unscopedSingleTurnNode_givesItsInputAsTheUserContent() {
+    WorkerRun run = runWorker("worker input", /* scope= */ null, sampleExamples());
+
+    assertThat(run.callbackUserContent()).hasValue(userTurn("worker input"));
+    assertThat(run.instructionUserContent()).hasValue(userTurn("worker input"));
+    assertThat(String.join("\n", run.request().getSystemInstructions())).contains("sample a");
+    assertThat(getLast(run.request().contents())).isEqualTo(userTurn("worker input"));
+    assertThat(textsOf(run.request())).doesNotContain("You will not receive any user replies");
+  }
+
+  @Test
+  public void runAsync_singleTurnNodeWithMapInput_givesItsJsonAsTheUserContent() {
+    WorkerRun run = runWorker(ImmutableMap.of("city", "Paris"), "worker-scope", sampleExamples());
+
+    assertThat(run.callbackUserContent()).hasValue(userTurn("{\"city\":\"Paris\"}"));
+    assertThat(run.instructionUserContent()).hasValue(userTurn("{\"city\":\"Paris\"}"));
+  }
+
+  @Test
+  public void runAsync_scopedSingleTurnNodeWithoutInput_hasNoUserContentAndNoExamples() {
+    WorkerRun run = runWorker(/* input= */ null, "worker-scope", sampleExamples());
+
+    assertThat(run.callbackUserContent()).isEmpty();
+    assertThat(run.instructionUserContent()).isEmpty();
+    assertThat(String.join("\n", run.request().getSystemInstructions())).doesNotContain("sample a");
+    assertThat(run.request().contents()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_unscopedSingleTurnNodeWithoutInput_keepsTheUserMessageAsTheUserContent() {
+    WorkerRun run = runWorker(/* input= */ null, /* scope= */ null, sampleExamples());
+
+    assertThat(run.callbackUserContent()).hasValue(userTurn("workflow message"));
+    assertThat(run.instructionUserContent()).hasValue(userTurn("workflow message"));
+    assertThat(String.join("\n", run.request().getSystemInstructions())).contains("sample a");
+  }
+
+  @Test
+  public void runAsync_singleTurnNode_givesItsInputToItsExampleProvider() {
+    List<String> queries = new ArrayList<>();
+    ExampleTool examples =
+        ExampleTool.builder()
+            .exampleProvider(query -> {
+              queries.add(query);
+              return ImmutableList.of();
+            })
+            .build();
+
+    var unused = runWorker("worker input", "worker-scope", examples);
+
+    assertThat(queries).containsExactly("worker input");
   }
 
   @Test
@@ -1690,6 +1791,18 @@ public final class LlmAgentAsNodeTest {
   }
 
   @Test
+  public void runNode_singleTurnAgentOutsideWorkflowNode_throwsBeforeCallingTheModel() {
+    TestLlm model = TestLlm.create("done");
+    LlmAgent agent = singleTurnAgent("worker", model);
+    CallbackContext context =
+        new CallbackContext(createInvocationContext(agent), /* eventActions= */ null);
+
+    assertThrows(IllegalStateException.class, () -> agent.runNode(context, "input"));
+
+    assertThat(model.getRequests()).isEmpty();
+  }
+
+  @Test
   public void runNode_mapInputHoldingAValueJsonCannotRepresent_failsWithoutQuotingIt() {
     LlmAgent agent = singleTurnAgent("worker", TestLlm.create("done"));
     Context context = nodeContext(agent, createInvocationContext(agent));
@@ -2036,6 +2149,62 @@ public final class LlmAgentAsNodeTest {
 
   private static Content userTurn(String text) {
     return Content.fromParts(Part.fromText(text));
+  }
+
+  /** The user content a worker's callback and instruction saw, and its model request. */
+  private record WorkerRun(
+      Optional<Content> callbackUserContent,
+      Optional<Content> instructionUserContent,
+      LlmRequest request) {}
+
+  /**
+   * Runs a single-turn worker as a dispatcher's child on {@code input} in {@code scope}, in a turn
+   * whose message is "workflow message", recording the user content its callback and instruction
+   * see.
+   */
+  private static WorkerRun runWorker(
+      @Nullable Object input, @Nullable String scope, ExampleTool examples) {
+    List<Optional<Content>> callbackUserContents = new ArrayList<>();
+    List<Optional<Content>> instructionUserContents = new ArrayList<>();
+    TestLlm model = TestLlm.create("done");
+    LlmAgent worker =
+        LlmAgent.builder()
+            .name("worker")
+            .model(model)
+            .mode(AgentMode.SINGLE_TURN)
+            .instruction(
+                new Instruction.Provider(context -> {
+                  instructionUserContents.add(context.userContent());
+                  return Single.just("Work.");
+                }))
+            .beforeAgentCallback(context -> {
+              callbackUserContents.add(context.userContent());
+              return Maybe.empty();
+            })
+            .tools(examples)
+            .build();
+    RunNodeConfig config = RunNodeConfig.builder().overrideIsolationScope(scope).build();
+    Node dispatch =
+        dispatcher("dispatch", (ctx, unused) -> ctx.runNode(worker, input, config).toFlowable());
+
+    run(
+        Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, dispatch)).build(),
+        "workflow message");
+
+    return new WorkerRun(
+        getOnlyElement(callbackUserContents),
+        getOnlyElement(instructionUserContents),
+        model.getLastRequest());
+  }
+
+  private static ExampleTool sampleExamples() {
+    return ExampleTool.builder()
+        .addExample(
+            Example.builder()
+                .input(userTurn("sample q"))
+                .output(ImmutableList.of(Content.fromParts(Part.fromText("sample a"))))
+                .build())
+        .build();
   }
 
   /** Runs {@code agent} after a node whose output is {@code input}. */
