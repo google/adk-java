@@ -30,9 +30,11 @@ import com.google.adk.artifacts.BaseArtifactService;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
+import com.google.adk.utils.InstructionUtils;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.junit.Before;
 import org.junit.Rule;
@@ -173,6 +175,51 @@ public final class InstructionsTest {
 
     assertThat(result.updatedRequest().getSystemInstructions())
         .containsExactly(instructionFromProvider);
+  }
+
+  @Test
+  public void processRequest_providerCanExplicitlyExpandSessionPlaceholders() {
+    Session session = createSession();
+    session.state().put("user:name", "Alice");
+    session.state().put("app:site", "Paris");
+    Instruction provider =
+        new Instruction.Provider(
+            ctx ->
+                InstructionUtils.injectSessionState(
+                    ctx.invocationContext(), "{user:name} at {app:site}{suffix?}"));
+    LlmAgent agent = LlmAgent.builder().name("agent").instruction(provider).build();
+
+    var result =
+        instructionsProcessor
+            .processRequest(createContext(agent, session), initialRequest)
+            .blockingGet();
+
+    assertThat(result.updatedRequest().getSystemInstructions()).containsExactly("Alice at Paris");
+  }
+
+  @Test
+  public void processRequest_providerCanChooseTemplateFromRunMetadataWithoutChangingState() {
+    Session session = createSession();
+    session.state().put("topic", "rain");
+    Instruction provider =
+        new Instruction.Provider(
+            ctx -> {
+              var invocation = ctx.invocationContext();
+              var mode = invocation.runConfig().customMetadata().get("mode");
+              String template = "brief".equals(mode) ? "Summarize {topic}." : "Explain {topic}.";
+              return InstructionUtils.injectSessionState(invocation, template);
+            });
+    LlmAgent agent = LlmAgent.builder().name("agent").instruction(provider).build();
+    var context = createContext(agent, session);
+    var config = RunConfig.builder().customMetadata(Map.of("mode", "brief")).build();
+    var brief = context.toBuilder().runConfig(config).build();
+
+    var first = instructionsProcessor.processRequest(brief, initialRequest).blockingGet();
+    var next = instructionsProcessor.processRequest(context, initialRequest).blockingGet();
+
+    assertThat(first.updatedRequest().getSystemInstructions()).containsExactly("Summarize rain.");
+    assertThat(next.updatedRequest().getSystemInstructions()).containsExactly("Explain rain.");
+    assertThat(session.state()).containsExactly("topic", "rain");
   }
 
   @Test
