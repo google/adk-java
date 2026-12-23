@@ -150,6 +150,59 @@ public final class InMemorySessionServiceTest {
   }
 
   @Test
+  public void appendEvent_rejectsDeletedSession() {
+    InMemorySessionService sessionService = new InMemorySessionService();
+    Session session =
+        sessionService.createSession("app", "user", new HashMap<>(), "session1").blockingGet();
+    sessionService.createSession("app", "user", new HashMap<>(), "session2").blockingGet();
+    sessionService.deleteSession("app", "user", "session1").blockingAwait();
+
+    sessionService
+        .appendEvent(
+            session,
+            Event.builder()
+                .actions(
+                    EventActions.builder()
+                        .stateDelta(Map.of(State.APP_PREFIX + "key", "value"))
+                        .build())
+                .build())
+        .test()
+        .assertError(SessionNotFoundException.class);
+    assertThat(sessionService.listSessions("app", "user").blockingGet().sessions()).hasSize(1);
+    assertThat(
+            sessionService
+                .getSession("app", "user", "session2", Optional.empty())
+                .blockingGet()
+                .state())
+        .doesNotContainKey(State.APP_PREFIX + "key");
+  }
+
+  @Test
+  public void appendEvent_doesNotRestoreSessionDeletedDuringAppend() {
+    for (boolean keepOtherSession : new boolean[] {false, true}) {
+      InMemorySessionService service = new InMemorySessionService();
+      Session session = service.createSession("app", "user", new HashMap<>(), "one").blockingGet();
+      if (keepOtherSession) {
+        service.createSession("app", "user", new HashMap<>(), "two").blockingGet();
+      }
+      EventActions actions =
+          new EventActions() {
+            @Override
+            public Map<String, Object> stateDelta() {
+              service.deleteSession("app", "user", "one").blockingAwait();
+              return Map.of();
+            }
+          };
+
+      service.appendEvent(session, Event.builder().actions(actions).build()).blockingGet();
+
+      assertThat(service.getSession("app", "user", "one", Optional.empty()).blockingGet()).isNull();
+      assertThat(service.listSessions("app", "user").blockingGet().sessions())
+          .hasSize(keepOtherSession ? 1 : 0);
+    }
+  }
+
+  @Test
   public void appendEvent_updatesSessionState() {
     InMemorySessionService sessionService = new InMemorySessionService();
     Session session =
