@@ -347,7 +347,7 @@ public class FunctionTool extends BaseTool {
         return createList((List<Object>) argValue, typeArgClass);
       }
     } else if (argValue instanceof Map) {
-      return objectMapper.convertValue(argValue, paramType);
+      return objectMapper.convertValue(argValue, objectMapper.constructType(parameterizedType));
     }
     return castValue(argValue, paramType);
   }
