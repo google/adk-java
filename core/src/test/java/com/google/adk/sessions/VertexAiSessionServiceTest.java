@@ -511,6 +511,33 @@ public class VertexAiSessionServiceTest {
   }
 
   @Test
+  public void appendEvent_partialEvent_doesNotCallBackendOrMutateSession() {
+    Session session =
+        Session.builder("1")
+            .appName("123")
+            .userId("user")
+            .state(new ConcurrentHashMap<>())
+            .build();
+    ConcurrentMap<String, Object> stateDelta = new ConcurrentHashMap<>();
+    stateDelta.put("sessionKey", "sessionValue");
+    Event partialEvent =
+        Event.builder()
+            .invocationId("inv-1")
+            .author("model")
+            .partial(true)
+            .timestamp(9999L)
+            .actions(EventActions.builder().stateDelta(stateDelta).build())
+            .build();
+
+    Event appended = vertexAiSessionService.appendEvent(session, partialEvent).blockingGet();
+
+    assertThat(appended).isEqualTo(partialEvent);
+    assertThat(session.events()).isEmpty();
+    assertThat(session.state()).isEmpty();
+    verify(mockApiClient, never()).request(anyString(), anyString(), anyString());
+  }
+
+  @Test
   public void listSessions_empty() {
     assertThat(vertexAiSessionService.listSessions("789", "user1").blockingGet().sessions())
         .isEmpty();
