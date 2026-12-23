@@ -16,6 +16,10 @@
 
 package com.google.adk.flows.llmflows;
 
+import static com.google.adk.testing.ResumabilityTestUtils.newSession;
+import static com.google.adk.testing.ResumabilityTestUtils.resumableRunner;
+import static com.google.adk.testing.ResumabilityTestUtils.runTurn;
+import static com.google.adk.testing.ResumabilityTestUtils.textAgent;
 import static com.google.adk.testing.TestUtils.createInvocationContext;
 import static com.google.adk.testing.TestUtils.createLlmResponse;
 import static com.google.adk.testing.TestUtils.createTestAgentBuilder;
@@ -26,6 +30,7 @@ import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
@@ -37,6 +42,7 @@ import com.google.adk.agents.LoopAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.StreamingMode;
 import com.google.adk.agents.SequentialAgent;
+import com.google.adk.agents.TransferRejectedException;
 import com.google.adk.apps.App;
 import com.google.adk.events.Event;
 import com.google.adk.models.LlmRequest;
@@ -105,6 +111,28 @@ public final class AgentTransferTest {
     public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
       toolContext.setActions(toolContext.actions().toBuilder().escalate(true).build());
       return Single.just(ImmutableMap.of());
+    }
+  }
+
+  /** An agent whose flow resolves every transfer it is asked about to {@code target}. */
+  private static final class FixedTargetAgent extends LlmAgent {
+    private final Optional<BaseAgent> target;
+
+    FixedTargetAgent(LlmAgent.Builder builder, Optional<BaseAgent> target) {
+      super(builder);
+      this.target = target;
+    }
+
+    @Override
+    protected BaseLlmFlow determineLlmFlow() {
+      return new AutoFlow() {
+        @SuppressWarnings("deprecation") // Tests the migration hook.
+        @Override
+        protected Optional<BaseAgent> resolveTransferTarget(
+            InvocationContext context, String agentName) {
+          return target;
+        }
+      };
     }
   }
 
@@ -922,6 +950,110 @@ public final class AgentTransferTest {
     actualEvents = runRunner(runner, invocationContext);
 
     assertThat(simplifyEvents(actualEvents)).containsExactly("root_agent: response5");
+  }
+
+  @Test
+  public void runAsync_transferToGrandchild_runsIt() {
+    TestLlm grandchildLlm = TestLlm.create(createTextLlmResponse("grandchild ran"));
+    Runner runner = new InMemoryRunner(rootTransferringToGrandchild(grandchildLlm), "test");
+
+    ImmutableList<Event> events = runTurn(runner, newSession(runner), "hi");
+
+    assertThat(simplifyEvents(events)).contains("grandchild: grandchild ran");
+  }
+
+  @Test
+  public void runAsync_transferToUnknownAgent_failsWithTransferRejected() {
+    Runner runner =
+        new InMemoryRunner(root(TestLlm.create(transferTo("missing")), textAgent("sub")), "test");
+    Session session = newSession(runner);
+
+    TransferRejectedException error =
+        assertThrows(TransferRejectedException.class, () -> runTurn(runner, session, "hi"));
+
+    assertThat(error).hasMessageThat().isEqualTo("Agent not found: missing");
+  }
+
+  @Test
+  public void runAsync_resolveTransferTargetReturnsEmpty_failsAndTargetNeverRuns() {
+    TestLlm subLlm = TestLlm.create(createTextLlmResponse("sub ran"));
+    Runner runner = new InMemoryRunner(rejectingRootTransferringToSub(subLlm), "test");
+    Session session = newSession(runner);
+
+    TransferRejectedException error =
+        assertThrows(TransferRejectedException.class, () -> runTurn(runner, session, "hi"));
+
+    assertThat(error)
+        .hasMessageThat()
+        .isEqualTo("Agent root is not allowed to transfer to the requested agent.");
+    assertThat(subLlm.getRequests()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_resolveTransferTargetReturnsAnotherAgent_runsThatAgent() {
+    TestLlm namedLlm = TestLlm.create(createTextLlmResponse("named ran"));
+    LlmAgent named = createTestAgentBuilder(namedLlm).name("named").build();
+    LlmAgent chosen = textAgent("chosen", "chosen ran");
+    LlmAgent root =
+        new FixedTargetAgent(
+            createTestAgentBuilder(TestLlm.create(transferTo("named")))
+                .name("root")
+                .subAgents(named, chosen),
+            Optional.of(chosen));
+    Runner runner = new InMemoryRunner(root, "test");
+
+    ImmutableList<Event> events = runTurn(runner, newSession(runner), "hi");
+
+    assertThat(simplifyEvents(events)).contains("chosen: chosen ran");
+    assertThat(namedLlm.getRequests()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_resumable_doesNotCallResolveTransferTarget() {
+    TestLlm subLlm = TestLlm.create(createTextLlmResponse("sub ran"));
+    Runner runner = resumableRunner(rejectingRootTransferringToSub(subLlm));
+
+    ImmutableList<Event> events = runTurn(runner, newSession(runner), "hi");
+
+    assertThat(simplifyEvents(events)).contains("sub: sub ran");
+  }
+
+  @Test
+  public void runAsync_resumable_transferToGrandchild_failsAndGrandchildNeverRuns() {
+    TestLlm grandchildLlm = TestLlm.create(createTextLlmResponse("grandchild ran"));
+    Runner runner = resumableRunner(rootTransferringToGrandchild(grandchildLlm));
+    Session session = newSession(runner);
+
+    assertThrows(TransferRejectedException.class, () -> runTurn(runner, session, "hi"));
+
+    assertThat(grandchildLlm.getRequests()).isEmpty();
+  }
+
+  private static LlmResponse transferTo(String agentName) {
+    return createLlmResponse(Content.fromParts(createTransferCallPart(agentName)));
+  }
+
+  private static LlmAgent root(TestLlm llm, BaseAgent... subAgents) {
+    return createTestAgentBuilder(llm).name("root").subAgents(subAgents).build();
+  }
+
+  /** A root whose model transfers to its grandchild, which runs on {@code grandchildLlm}. */
+  private static LlmAgent rootTransferringToGrandchild(TestLlm grandchildLlm) {
+    LlmAgent grandchild = createTestAgentBuilder(grandchildLlm).name("grandchild").build();
+    LlmAgent sub =
+        createTestAgentBuilder(TestLlm.create(ImmutableList.of()))
+            .name("sub")
+            .subAgents(grandchild)
+            .build();
+    return root(TestLlm.create(transferTo("grandchild")), sub);
+  }
+
+  private static LlmAgent rejectingRootTransferringToSub(TestLlm subLlm) {
+    return new FixedTargetAgent(
+        createTestAgentBuilder(TestLlm.create(transferTo("sub")))
+            .name("root")
+            .subAgents(createTestAgentBuilder(subLlm).name("sub").build()),
+        Optional.empty());
   }
 
   private Runner getRunnerAndCreateSession(LlmAgent agent, Session session) {
