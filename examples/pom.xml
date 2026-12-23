@@ -36,6 +36,7 @@
     <module>configagent</module>
     <module>contextcaching</module>
     <module>helloworld</module>
+    <module>litellm</module>
     <module>mcpfilesystem</module>
     <module>mcpfullresult</module>
     <module>spring_chat</module>
