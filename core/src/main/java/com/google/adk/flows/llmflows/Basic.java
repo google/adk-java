@@ -48,6 +48,8 @@ public final class Basic implements RequestProcessor {
         .ifPresent(liveConnectConfigBuilder::speechConfig);
     Optional.ofNullable(context.runConfig().avatarConfig())
         .ifPresent(liveConnectConfigBuilder::avatarConfig);
+    Optional.ofNullable(context.runConfig().contextWindowCompression())
+        .ifPresent(liveConnectConfigBuilder::contextWindowCompression);
     Optional.ofNullable(context.runConfig().outputAudioTranscription())
         .ifPresent(liveConnectConfigBuilder::outputAudioTranscription);
     Optional.ofNullable(context.runConfig().inputAudioTranscription())

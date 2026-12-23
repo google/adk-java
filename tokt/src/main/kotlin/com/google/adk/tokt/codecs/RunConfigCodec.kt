@@ -67,6 +67,7 @@ internal object RunConfigCodec {
             .map { GenaiModality(it.name) }
         )
         .speechConfig(config.live.speechConfig?.toGenai())
+        .contextWindowCompression(config.live.contextWindowCompression?.toGenai())
         .outputAudioTranscription(config.live.outputAudioTranscription?.toGenai())
         .inputAudioTranscription(config.live.inputAudioTranscription?.toGenai())
     }
@@ -83,6 +84,7 @@ internal object RunConfigCodec {
       addUnsupportedByEveryRun(config)
       if (config.responseModalities().isNotEmpty()) add("responseModalities")
       if (config.speechConfig() != null) add("speechConfig")
+      if (config.contextWindowCompression() != null) add("contextWindowCompression")
       if (config.outputAudioTranscription() != null) add("outputAudioTranscription")
       if (config.inputAudioTranscription() != null) add("inputAudioTranscription")
     }
@@ -145,6 +147,7 @@ internal object RunConfigCodec {
         KtLiveRunConfig(
           responseModalities = responseModalities,
           speechConfig = config.speechConfig()?.toKt(),
+          contextWindowCompression = config.contextWindowCompression()?.toKt(),
           outputAudioTranscription =
             when {
               output != null -> output.toKt()
