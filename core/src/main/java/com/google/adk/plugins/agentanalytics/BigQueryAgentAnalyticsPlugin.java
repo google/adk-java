@@ -100,7 +100,7 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
       ImmutableList.of("https://www.googleapis.com/auth/cloud-platform");
   // Mirrors package-private TaskCompletedTool.NAME in com.google.adk.flows.llmflows.
   private static final String TASK_COMPLETED_TOOL_NAME = "task_completed";
-  // Mirrors GeminiLlmConnection's synthetic error code for unhandled server messages (e.g. goAway).
+  // Mirrors GeminiLlmConnection's synthetic error code for unhandled server messages.
   private static final String UNKNOWN_LIVE_SERVER_MESSAGE_ERROR = "Unknown server message.";
   private static final ImmutableMap<String, String> HITL_EVENT_TYPES =
       ImmutableMap.of(

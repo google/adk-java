@@ -995,6 +995,14 @@ public abstract class BaseLlmFlow implements BaseFlow {
     if (!restartEventIds.isEmpty()) {
       return Single.just(Flowable.<Event>empty());
     }
+    // The connection can still deliver the rest of this turn after the warning.
+    llmResponse
+        .goAway()
+        .ifPresent(
+            warning ->
+                logger.warn(
+                    "Live server will close the connection. Time left: {}",
+                    warning.timeLeft().map(Object::toString).orElse("unknown")));
     Event baseEventForThisLlmResponse = newLiveEvent(invocationContext);
     Event inputScreeningEvent = newLiveEvent(invocationContext);
     Flowable<Event> events =
@@ -1338,6 +1346,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
             || updatedResponse.usageMetadata().isEmpty())
         && updatedResponse.inputTranscription().isEmpty()
         && updatedResponse.outputTranscription().isEmpty()
+        && updatedResponse.voiceActivity().isEmpty()
         && updatedResponse.groundingMetadata().isEmpty()) {
       return processorEvents;
     }
@@ -1510,6 +1519,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
             .modelVersion(llmResponse.modelVersion().orElse(null))
             .inputTranscription(llmResponse.inputTranscription().orElse(null))
             .outputTranscription(llmResponse.outputTranscription().orElse(null))
+            .voiceActivity(llmResponse.voiceActivity().orElse(null))
             .cacheMetadata(llmResponse.cacheMetadata().orElse(null));
 
     Event event = eventBuilder.build();

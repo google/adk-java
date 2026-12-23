@@ -29,8 +29,12 @@ import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
+import com.google.genai.types.LiveServerGoAway;
 import com.google.genai.types.Part;
 import com.google.genai.types.Transcription;
+import com.google.genai.types.VoiceActivity;
+import com.google.genai.types.VoiceActivityType;
+import java.time.Duration;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -58,6 +62,70 @@ public final class LlmResponseTest {
                     .functionCall(FunctionCall.builder().name(functionName).build())
                     .build()))
         .build();
+  }
+
+  @Test
+  public void liveControlFields_roundTrip_preservesPayloads() throws JsonProcessingException {
+    LiveServerGoAway goAway = LiveServerGoAway.builder().timeLeft(Duration.ofMillis(30500)).build();
+    VoiceActivity voiceActivity =
+        VoiceActivity.builder()
+            .voiceActivityType(VoiceActivityType.Known.ACTIVITY_START)
+            .audioOffset(Duration.ofMillis(1250))
+            .build();
+    LlmResponse response =
+        LlmResponse.builder().goAway(goAway).voiceActivity(voiceActivity).build();
+
+    String json = response.toJson();
+    JsonNode node = objectMapper.readTree(json);
+    assertThat(node.at("/goAway/timeLeft").textValue()).isEqualTo("30.5s");
+    assertThat(node.at("/voiceActivity/audioOffset").textValue()).isEqualTo("1.25s");
+    assertThat(node.get("voiceActivity").get("voiceActivityType").asText())
+        .isEqualTo("ACTIVITY_START");
+    LlmResponse restored = LlmResponse.fromJsonString(json, LlmResponse.class);
+    assertThat(restored.goAway()).hasValue(goAway);
+    assertThat(restored.voiceActivity()).hasValue(voiceActivity);
+  }
+
+  @Test
+  public void goAway_wholeSeconds_serializesWithoutFraction() throws JsonProcessingException {
+    LiveServerGoAway goAway = LiveServerGoAway.builder().timeLeft(Duration.ofSeconds(30)).build();
+    LlmResponse response = LlmResponse.builder().goAway(goAway).build();
+
+    JsonNode node = objectMapper.readTree(response.toJson());
+
+    assertThat(node.at("/goAway/timeLeft").textValue()).isEqualTo("30s");
+  }
+
+  @Test
+  public void liveControlFields_nullDurations_areAbsent() {
+    LlmResponse response =
+        LlmResponse.fromJsonString(
+            """
+            {"voiceActivity":{"audioOffset":null},"goAway":{"timeLeft":null}}
+            """,
+            LlmResponse.class);
+
+    assertThat(response.voiceActivity().get().audioOffset()).isEmpty();
+    assertThat(response.goAway().get().timeLeft()).isEmpty();
+  }
+
+  @Test
+  public void liveControlFields_missingFromJson_areAbsent() {
+    LlmResponse response = LlmResponse.fromJsonString("{}", LlmResponse.class);
+
+    assertThat(response.goAway()).isEmpty();
+    assertThat(response.voiceActivity()).isEmpty();
+  }
+
+  @Test
+  public void liveControlFields_explicitNulls_areOmittedOnSerialization()
+      throws JsonProcessingException {
+    LlmResponse response =
+        LlmResponse.fromJsonString("{\"goAway\":null,\"voiceActivity\":null}", LlmResponse.class);
+
+    JsonNode node = objectMapper.readTree(response.toJson());
+    assertThat(node.has("goAway")).isFalse();
+    assertThat(node.has("voiceActivity")).isFalse();
   }
 
   @Test
