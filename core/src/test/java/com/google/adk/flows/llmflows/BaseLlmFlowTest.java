@@ -45,8 +45,10 @@ import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestLlm;
+import com.google.adk.tools.Annotations.Schema;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
+import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -55,9 +57,12 @@ import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionDeclaration;
+import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
+import com.google.genai.types.GoogleSearch;
 import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Part;
+import com.google.genai.types.Tool;
 import com.google.genai.types.Transcription;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
@@ -68,10 +73,12 @@ import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
+import java.lang.reflect.Method;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -1408,6 +1415,387 @@ public final class BaseLlmFlowTest {
         assertThrows(
             IllegalArgumentException.class,
             () -> requestProcessor.processRequest(invocationContext, request));
+    assertThat(thrown)
+        .hasMessageThat()
+        .contains("Object in tools list is not of a supported type: java.lang.String");
+  }
+
+  public static final class SampleTools {
+    private SampleTools() {}
+
+    public static ImmutableMap<String, Object> fnAlpha(@Schema(name = "q") String q) {
+      return ImmutableMap.of("v", q);
+    }
+
+    public static ImmutableMap<String, Object> fnBeta(@Schema(name = "q") String q) {
+      return ImmutableMap.of("v", q);
+    }
+
+    public static ImmutableMap<String, Object> fnGamma(@Schema(name = "q") String q) {
+      return ImmutableMap.of("v", q);
+    }
+
+    public static ImmutableMap<String, Object> fnDelta(@Schema(name = "q") String q) {
+      return ImmutableMap.of("v", q);
+    }
+
+    public static ImmutableMap<String, Object> fnSubclass(@Schema(name = "q") String q) {
+      return ImmutableMap.of("v", q);
+    }
+  }
+
+  private static LlmRequest applyToolsSequentially(
+      LlmRequest initialRequest, List<Object> toolsUnion, InvocationContext invocationContext) {
+    LlmRequest.Builder builder = initialRequest.toBuilder();
+    ToolContext toolContext = ToolContext.builder(invocationContext).build();
+    ReadonlyContext readonlyContext = new ReadonlyContext(invocationContext);
+    for (Object toolOrToolset : toolsUnion) {
+      if (toolOrToolset instanceof BaseTool baseTool) {
+        Completable c = baseTool.processLlmRequest(builder, toolContext);
+        if (c != null) {
+          c.blockingAwait();
+        }
+      } else if (toolOrToolset instanceof BaseToolset baseToolset) {
+        Completable c = baseToolset.processLlmRequest(builder, toolContext);
+        if (c != null) {
+          c.blockingAwait();
+        }
+        for (BaseTool tool : baseToolset.getTools(readonlyContext).toList().blockingGet()) {
+          Completable tc = tool.processLlmRequest(builder, toolContext);
+          if (tc != null) {
+            tc.blockingAwait();
+          }
+        }
+      }
+    }
+    return builder.build();
+  }
+
+  private static void assertToolRegistrationEqual(LlmRequest actual, LlmRequest expected) {
+    assertThat(actual).isEqualTo(expected);
+    assertThat(actual.tools().entrySet())
+        .containsExactlyElementsIn(expected.tools().entrySet())
+        .inOrder();
+  }
+
+  @Test
+  public void functionTool_inheritsBaseToolProcessLlmRequest_andAlwaysHasDeclaration()
+      throws Exception {
+    Method processLlmRequest =
+        FunctionTool.class.getMethod(
+            "processLlmRequest", LlmRequest.Builder.class, ToolContext.class);
+    assertThat(processLlmRequest.getDeclaringClass()).isEqualTo(BaseTool.class);
+    assertThat(FunctionTool.create(SampleTools.class, "fnAlpha").declaration()).isPresent();
+  }
+
+  @Test
+  public void getRequestProcessorFromTools_noTools_leavesRequestUnchanged() {
+    TestLlm testLlm = createTestLlm(LlmResponse.builder().build());
+    LlmAgent agent = createTestAgentBuilder(testLlm).build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+    BaseLlmFlow baseLlmFlow = createBaseLlmFlowWithoutProcessors();
+    RequestProcessor requestProcessor = baseLlmFlow.getRequestProcessorFromTools(agent);
+
+    LlmRequest emptyInitial = LlmRequest.builder().build();
+    LlmRequest emptyActual =
+        requestProcessor
+            .processRequest(invocationContext, emptyInitial)
+            .map(RequestProcessingResult::updatedRequest)
+            .blockingGet();
+    assertToolRegistrationEqual(emptyActual, emptyInitial);
+    assertThat(emptyActual.config()).isEmpty();
+    assertThat(emptyActual.liveConnectConfig().tools()).isEmpty();
+
+    LlmRequest searchOnlyInitial =
+        LlmRequest.builder()
+            .config(
+                GenerateContentConfig.builder()
+                    .tools(
+                        ImmutableList.of(
+                            Tool.builder().googleSearch(GoogleSearch.builder().build()).build()))
+                    .build())
+            .build();
+    LlmRequest searchOnlyActual =
+        requestProcessor
+            .processRequest(invocationContext, searchOnlyInitial)
+            .map(RequestProcessingResult::updatedRequest)
+            .blockingGet();
+    assertToolRegistrationEqual(searchOnlyActual, searchOnlyInitial);
+
+    baseLlmFlow.run(invocationContext).ignoreElements().blockingAwait();
+    LlmRequest sentRequest = getOnlyElement(testLlm.getRequests());
+    assertThat(sentRequest.tools()).isEmpty();
+    assertThat(sentRequest.config()).isEmpty();
+    assertThat(sentRequest.liveConnectConfig().tools()).isEmpty();
+  }
+
+  @Test
+  public void getRequestProcessorFromTools_plainFunctionTools_matchesSequentialProcessLlmRequest() {
+    FunctionTool alpha = FunctionTool.create(SampleTools.class, "fnAlpha");
+    FunctionTool beta = FunctionTool.create(SampleTools.class, "fnBeta");
+    FunctionTool gamma = FunctionTool.create(SampleTools.class, "fnGamma");
+    ImmutableList<Object> toolsUnion = ImmutableList.of(alpha, beta, gamma);
+
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(LlmResponse.builder().build()))
+            .tools(toolsUnion)
+            .build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+    RequestProcessor requestProcessor =
+        createBaseLlmFlowWithoutProcessors().getRequestProcessorFromTools(agent);
+
+    BaseTool existingTool =
+        new BaseTool("existing", "pre-registered") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name("existing").build());
+          }
+        };
+    LlmRequest emptyInitial = LlmRequest.builder().build();
+    LlmRequest searchOnlyInitial =
+        LlmRequest.builder()
+            .config(
+                GenerateContentConfig.builder()
+                    .tools(
+                        ImmutableList.of(
+                            Tool.builder().googleSearch(GoogleSearch.builder().build()).build()))
+                    .build())
+            .build();
+    LlmRequest prePopulatedInitial =
+        LlmRequest.builder()
+            .appendTools(ImmutableList.of(existingTool))
+            .config(
+                GenerateContentConfig.builder()
+                    .tools(
+                        ImmutableList.of(
+                            Tool.builder()
+                                .functionDeclarations(
+                                    ImmutableList.of(existingTool.declaration().get()))
+                                .build(),
+                            Tool.builder().googleSearch(GoogleSearch.builder().build()).build()))
+                    .build())
+            .build();
+    LlmRequest twoDeclToolsInitial =
+        LlmRequest.builder()
+            .appendTools(ImmutableList.of(existingTool))
+            .config(
+                GenerateContentConfig.builder()
+                    .tools(
+                        ImmutableList.of(
+                            Tool.builder()
+                                .functionDeclarations(
+                                    ImmutableList.of(existingTool.declaration().get()))
+                                .build(),
+                            Tool.builder()
+                                .functionDeclarations(
+                                    ImmutableList.of(
+                                        FunctionDeclaration.builder().name("dropped").build()))
+                                .build(),
+                            Tool.builder().googleSearch(GoogleSearch.builder().build()).build()))
+                    .build())
+            .build();
+
+    for (LlmRequest initial :
+        ImmutableList.of(
+            emptyInitial, searchOnlyInitial, prePopulatedInitial, twoDeclToolsInitial)) {
+      LlmRequest actual =
+          requestProcessor
+              .processRequest(invocationContext, initial)
+              .map(RequestProcessingResult::updatedRequest)
+              .blockingGet();
+      LlmRequest expected = applyToolsSequentially(initial, toolsUnion, invocationContext);
+      assertToolRegistrationEqual(actual, expected);
+    }
+  }
+
+  @Test
+  public void getRequestProcessorFromTools_mixedTools_matchesSequentialProcessLlmRequest()
+      throws Exception {
+    FunctionTool alpha = FunctionTool.create(SampleTools.class, "fnAlpha");
+    FunctionTool beta = FunctionTool.create(SampleTools.class, "fnBeta");
+    FunctionTool gamma = FunctionTool.create(SampleTools.class, "fnGamma");
+    FunctionTool delta = FunctionTool.create(SampleTools.class, "fnDelta");
+
+    AtomicInteger subclassOverrideCalls = new AtomicInteger();
+    FunctionTool subclassTool =
+        new FunctionTool(null, SampleTools.class.getMethod("fnSubclass", String.class), false) {
+          @Override
+          public Completable processLlmRequest(
+              LlmRequest.Builder llmRequestBuilder, ToolContext toolContext) {
+            subclassOverrideCalls.incrementAndGet();
+            llmRequestBuilder.appendInstructions(ImmutableList.of("subclass-instruction"));
+            return super.processLlmRequest(llmRequestBuilder, toolContext);
+          }
+        };
+
+    BaseTool customTool =
+        new BaseTool("custom_tool", "custom base tool") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name("custom_tool").build());
+          }
+        };
+
+    BaseTool emptyDeclTool = new BaseTool("empty_decl_tool", "no declaration") {};
+
+    BaseTool toolsetMember =
+        new BaseTool("toolset_tool", "from toolset") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name("toolset_tool").build());
+          }
+        };
+    BaseToolset toolset =
+        new BaseToolset() {
+          @Override
+          public Flowable<BaseTool> getTools(ReadonlyContext readonlyContext) {
+            return Flowable.just(toolsetMember);
+          }
+
+          @Override
+          public Completable processLlmRequest(
+              LlmRequest.Builder builder, ToolContext toolContext) {
+            return Completable.fromAction(
+                () -> builder.appendInstructions(ImmutableList.of("toolset-instruction")));
+          }
+
+          @Override
+          public void close() {}
+        };
+
+    ImmutableList<Object> toolsUnion =
+        ImmutableList.of(
+            alpha, beta, subclassTool, customTool, emptyDeclTool, toolset, gamma, delta);
+
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(LlmResponse.builder().build()))
+            .tools(toolsUnion)
+            .build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+    RequestProcessor requestProcessor =
+        createBaseLlmFlowWithoutProcessors().getRequestProcessorFromTools(agent);
+
+    BaseTool preExistingTool =
+        new BaseTool("preexisting", "already on request") {
+          @Override
+          public Optional<FunctionDeclaration> declaration() {
+            return Optional.of(FunctionDeclaration.builder().name("preexisting").build());
+          }
+        };
+    LlmRequest initial =
+        LlmRequest.builder()
+            .appendTools(ImmutableList.of(preExistingTool))
+            .config(
+                GenerateContentConfig.builder()
+                    .tools(
+                        ImmutableList.of(
+                            Tool.builder().googleSearch(GoogleSearch.builder().build()).build(),
+                            Tool.builder()
+                                .functionDeclarations(
+                                    ImmutableList.of(preExistingTool.declaration().get()))
+                                .build()))
+                    .build())
+            .build();
+
+    LlmRequest actual =
+        requestProcessor
+            .processRequest(invocationContext, initial)
+            .map(RequestProcessingResult::updatedRequest)
+            .blockingGet();
+    assertThat(subclassOverrideCalls.get()).isEqualTo(1);
+
+    LlmRequest expected = applyToolsSequentially(initial, toolsUnion, invocationContext);
+    assertToolRegistrationEqual(actual, expected);
+  }
+
+  @Test
+  public void getRequestProcessorFromTools_duplicatePlainFunctionTool_errorsThroughStreamInOrder() {
+    FunctionTool alpha1 = FunctionTool.create(SampleTools.class, "fnAlpha");
+    FunctionTool beta1 = FunctionTool.create(SampleTools.class, "fnBeta");
+    FunctionTool alpha2 = FunctionTool.create(SampleTools.class, "fnAlpha");
+    FunctionTool beta2 = FunctionTool.create(SampleTools.class, "fnBeta");
+
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(LlmResponse.builder().build()))
+            .tools(ImmutableList.of(alpha1, beta1, alpha2, beta2))
+            .build();
+    InvocationContext invocationContext = createInvocationContext(agent);
+    RequestProcessor requestProcessor =
+        createBaseLlmFlowWithoutProcessors().getRequestProcessorFromTools(agent);
+
+    Single<RequestProcessingResult> single =
+        requestProcessor.processRequest(invocationContext, LlmRequest.builder().build());
+    single
+        .test()
+        .assertError(e ->
+            e instanceof IllegalArgumentException
+                && Objects.equals(e.getMessage(), "Duplicate tool name: fnAlpha"));
+
+    LlmAgent conflictAgent =
+        createTestAgentBuilder(createTestLlm(LlmResponse.builder().build()))
+            .tools(ImmutableList.of(beta1, alpha1))
+            .build();
+    RequestProcessor conflictProcessor =
+        createBaseLlmFlowWithoutProcessors().getRequestProcessorFromTools(conflictAgent);
+    LlmRequest withAlpha = LlmRequest.builder().appendTools(ImmutableList.of(alpha2)).build();
+    conflictProcessor
+        .processRequest(createInvocationContext(conflictAgent), withAlpha)
+        .test()
+        .assertError(e ->
+            e instanceof IllegalArgumentException
+                && Objects.equals(e.getMessage(), "Duplicate tool name: fnAlpha"));
+
+    LlmAgent existingBeforeBatchDupAgent =
+        createTestAgentBuilder(createTestLlm(LlmResponse.builder().build()))
+            .tools(ImmutableList.of(alpha1, beta2, alpha2))
+            .build();
+    RequestProcessor existingBeforeBatchDupProcessor =
+        createBaseLlmFlowWithoutProcessors()
+            .getRequestProcessorFromTools(existingBeforeBatchDupAgent);
+    LlmRequest withBeta = LlmRequest.builder().appendTools(ImmutableList.of(beta1)).build();
+    existingBeforeBatchDupProcessor
+        .processRequest(createInvocationContext(existingBeforeBatchDupAgent), withBeta)
+        .test()
+        .assertError(e ->
+            e instanceof IllegalArgumentException
+                && Objects.equals(e.getMessage(), "Duplicate tool name: fnBeta"));
+
+    BaseTool dup1 = new BaseTool("dup", "first dup") {};
+    BaseTool dup2 = new BaseTool("dup", "second dup") {};
+    LlmAgent singleAlphaAgent =
+        createTestAgentBuilder(createTestLlm(LlmResponse.builder().build()))
+            .tools(ImmutableList.of(alpha1))
+            .build();
+    RequestProcessor singleAlphaProcessor =
+        createBaseLlmFlowWithoutProcessors().getRequestProcessorFromTools(singleAlphaAgent);
+    LlmRequest withDuplicateExisting =
+        LlmRequest.builder().tools(ImmutableMap.of("k1", dup1, "k2", dup2, "k3", alpha2)).build();
+    singleAlphaProcessor
+        .processRequest(createInvocationContext(singleAlphaAgent), withDuplicateExisting)
+        .test()
+        .assertError(e ->
+            e instanceof IllegalArgumentException
+                && Objects.equals(e.getMessage(), "Duplicate tool name: dup"));
+  }
+
+  @Test
+  public void getRequestProcessorFromTools_unsupportedTypeAfterPlainFunctionTools_throwsSync() {
+    FunctionTool alpha = FunctionTool.create(SampleTools.class, "fnAlpha");
+    FunctionTool beta = FunctionTool.create(SampleTools.class, "fnBeta");
+    LlmAgent agent =
+        createTestAgentBuilder(createTestLlm(LlmResponse.builder().build()))
+            .tools(ImmutableList.of(alpha, beta, "unsupported-tool-type-string"))
+            .build();
+
+    InvocationContext invocationContext = createInvocationContext(agent);
+    RequestProcessor requestProcessor =
+        createBaseLlmFlowWithoutProcessors().getRequestProcessorFromTools(agent);
+    LlmRequest emptyRequest = LlmRequest.builder().build();
+
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> requestProcessor.processRequest(invocationContext, emptyRequest));
     assertThat(thrown)
         .hasMessageThat()
         .contains("Object in tools list is not of a supported type: java.lang.String");

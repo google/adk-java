@@ -48,14 +48,18 @@ import com.google.adk.models.LlmResponse;
 import com.google.adk.telemetry.Tracing;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
+import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import com.google.genai.types.Content;
+import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.FunctionResponse;
+import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.Part;
+import com.google.genai.types.Tool;
 import com.google.genai.types.Transcription;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
@@ -168,19 +172,52 @@ public abstract class BaseLlmFlow implements BaseFlow {
   }
 
   /**
-   * Constructs a {@link RequestProcessor} that sequentially applies the {@code processLlmRequest}
-   * methods of all tools and toolsets associated with this agent to the incoming {@link
-   * LlmRequest}.
+   * Constructs a {@link RequestProcessor} that registers all tools and toolsets associated with
+   * this agent on the incoming {@link LlmRequest}, batching runs of plain {@link FunctionTool}
+   * instances and sequentially applying {@code processLlmRequest} for all other tools and toolsets.
    *
    * @return A {@link RequestProcessor} that applies tool-specific modifications to LLM requests.
    */
   @VisibleForTesting
   RequestProcessor getRequestProcessorFromTools(LlmAgent agent) {
     return (context, request) -> {
+      List<?> toolsUnion = agent.toolsUnion();
+      boolean offerTaskCompleted = TaskCompletedTool.offeredTo(context, agent);
+      int n = toolsUnion.size();
+      int firstNonFn = 0;
+      while (firstNonFn < n && isPlainFunctionTool(toolsUnion.get(firstNonFn))) {
+        firstNonFn++;
+      }
+      // Fast path: skips context and Flowable setup on the common all-FunctionTool case.
+      if (firstNonFn == n && !offerTaskCompleted) {
+        if (n == 0) {
+          return Single.just(RequestProcessingResult.create(request, ImmutableList.of()));
+        }
+        return Single.fromCallable(() -> {
+          LlmRequest.Builder builder = request.toBuilder();
+          appendFunctionToolsBatch(builder, toolsUnion, request);
+          return RequestProcessingResult.create(builder.build(), ImmutableList.of());
+        });
+      }
+
       ReadonlyContext readonlyContext = new ReadonlyContext(context);
       List<BiFunction<LlmRequest.Builder, ToolContext, Completable>> processors = new ArrayList<>();
 
-      for (Object toolOrToolset : agent.toolsUnion()) {
+      for (int i = 0; i < n; ) {
+        Object toolOrToolset = toolsUnion.get(i);
+        if (isPlainFunctionTool(toolOrToolset)) {
+          int start = i;
+          while (i < n && isPlainFunctionTool(toolsUnion.get(i))) {
+            i++;
+          }
+          List<?> batch = toolsUnion.subList(start, i);
+          processors.add((builder, ctx) -> {
+            appendFunctionToolsBatch(builder, batch, builder.build());
+            return Completable.complete();
+          });
+          continue;
+        }
+        i++;
         if (toolOrToolset instanceof BaseTool baseTool) {
           processors.add((builder, ctx) -> {
             Completable c = baseTool.processLlmRequest(builder, ctx);
@@ -206,7 +243,7 @@ public abstract class BaseLlmFlow implements BaseFlow {
         }
       }
 
-      if (TaskCompletedTool.offeredTo(context, agent)) {
+      if (offerTaskCompleted) {
         processors.add((builder, ctx) -> {
           // A step's own task_completed tool wins, even one from a toolset.
           if (builder.build().tools().containsKey(TaskCompletedTool.NAME)) {
@@ -225,6 +262,75 @@ public abstract class BaseLlmFlow implements BaseFlow {
               Single.fromCallable(
                   () -> RequestProcessingResult.create(builder.build(), ImmutableList.of())));
     };
+  }
+
+  // Plain FunctionTool inherits BaseTool.processLlmRequest and always builds a declaration.
+  private static boolean isPlainFunctionTool(Object toolOrToolset) {
+    return toolOrToolset != null && toolOrToolset.getClass() == FunctionTool.class;
+  }
+
+  private static void appendFunctionToolsBatch(
+      LlmRequest.Builder builder, List<?> functionTools, LlmRequest current) {
+    int count = functionTools.size();
+    // Reversing preserves the map iteration order of sequential single-tool appendTools calls.
+    List<BaseTool> reversedTools = new ArrayList<>(count);
+    ImmutableList.Builder<FunctionDeclaration> addedDecls =
+        ImmutableList.builderWithExpectedSize(count);
+    for (int i = 0; i < count; i++) {
+      reversedTools.add((FunctionTool) functionTools.get(count - 1 - i));
+      addedDecls.add(((FunctionTool) functionTools.get(i)).declaration().orElseThrow());
+    }
+    try {
+      builder.appendTools(reversedTools);
+    } catch (IllegalArgumentException e) {
+      // Replay per-tool appends in forward order so the error matches the sequential path.
+      LlmRequest.Builder replay = current.toBuilder();
+      for (Object tool : functionTools) {
+        replay.appendTools(ImmutableList.of((BaseTool) tool));
+      }
+      throw e;
+    }
+    ImmutableList<Tool> newTools =
+        mergeFunctionDeclarations(
+            current.config().flatMap(GenerateContentConfig::tools).orElse(ImmutableList.of()),
+            addedDecls.build());
+    builder.config(
+        current
+            .config()
+            .map(GenerateContentConfig::toBuilder)
+            .orElseGet(GenerateContentConfig::builder)
+            .tools(newTools)
+            .build());
+    builder.liveConnectConfig(current.liveConnectConfig().toBuilder().tools(newTools).build());
+  }
+
+  private static ImmutableList<Tool> mergeFunctionDeclarations(
+      List<Tool> existingTools, ImmutableList<FunctionDeclaration> addedDecls) {
+    if (existingTools.isEmpty()) {
+      return ImmutableList.of(Tool.builder().functionDeclarations(addedDecls).build());
+    }
+    Tool firstWithDecls = null;
+    ImmutableList.Builder<Tool> newTools = ImmutableList.builder();
+    for (Tool tool : existingTools) {
+      if (tool.functionDeclarations().isEmpty()) {
+        newTools.add(tool);
+      } else if (firstWithDecls == null) {
+        // Intentionally drop any later declaration-bearing Tool to match BaseTool's findFirst.
+        firstWithDecls = tool;
+      }
+    }
+    Tool merged =
+        firstWithDecls == null
+            ? Tool.builder().functionDeclarations(addedDecls).build()
+            : firstWithDecls.toBuilder()
+                .functionDeclarations(
+                    ImmutableList.<FunctionDeclaration>builderWithExpectedSize(
+                            firstWithDecls.functionDeclarations().get().size() + addedDecls.size())
+                        .addAll(firstWithDecls.functionDeclarations().get())
+                        .addAll(addedDecls)
+                        .build())
+                .build();
+    return newTools.add(merged).build();
   }
 
   /**
