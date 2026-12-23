@@ -136,7 +136,8 @@ public class Event extends JsonBaseModel {
 
   /**
    * Set of ids of the long running function calls. Agent client will know from this field about
-   * which function call is long running.
+   * which function call is long running. On an event without function calls, these IDs can also
+   * record approved calls that have started and are waiting for their results.
    */
   @JsonProperty("longRunningToolIds")
   public Optional<Set<String>> longRunningToolIds() {

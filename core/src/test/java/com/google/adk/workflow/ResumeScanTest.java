@@ -262,6 +262,18 @@ public final class ResumeScanTest {
   }
 
   @Test
+  public void scan_lateApprovedToolMarkerDoesNotReopenAnAnsweredCall() {
+    ImmutableList<Event> events =
+        ImmutableList.of(
+            interruptEvent("wf@1/chat@1", "a1"),
+            answerEvent("a1", ImmutableMap.of("v", 1)),
+            nodeEvent("wf@1/chat@1").longRunningToolIds(ImmutableSet.of("a1")).build());
+    RecoveredNode recovered = ResumeScan.scan(events, "wf@1", "inv").get("chat@1");
+    assertThat(recovered.resolvedResponses).containsKey("a1");
+    assertThat(recovered.ranSinceAnswers).isFalse();
+  }
+
+  @Test
   public void scan_rerunAfterAnAnswer_dropsTheTransferRecordedBeforeIt() {
     ImmutableList<Event> events =
         ImmutableList.of(

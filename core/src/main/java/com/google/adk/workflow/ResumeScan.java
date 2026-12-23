@@ -526,6 +526,14 @@ final class ResumeScan {
     }
   }
 
+  // Approval records an existing call's start, not a second interrupt. A custom node can
+  // still raise a new interrupt without any content.
+  static boolean isPendingCallMarker(Event event, Set<String> knownCalls) {
+    return event.content().isEmpty()
+        && event.hasPendingLongRunningToolCall()
+        && knownCalls.containsAll(event.longRunningToolIds().orElseThrow());
+  }
+
   /**
    * One pass over an event log. An event belongs to the {@code name@runId} segment of the direct
    * child of {@code basePath} that it comes from.
@@ -561,6 +569,9 @@ final class ResumeScan {
       // False for an event that a descendant of the owner emitted.
       boolean isDirect = eventPath.equals(ownerPath);
       RecoveredNode node = recovered.computeIfAbsent(key, unused -> new RecoveredNode());
+      if (isPendingCallMarker(event, node.interruptIds)) {
+        return;
+      }
       event.isolationScope().filter(scope -> !scope.isEmpty()).ifPresent(node.taskScopes::add);
       if (!isDirect) {
         event

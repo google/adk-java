@@ -101,7 +101,7 @@ final class StepResume {
     // Only branches that agent tools open are resumed here.
     boolean hasAgentTools = context.agent().subAgents().stream().anyMatch(LlmAgent::runsAsTool);
     ImmutableList<Event> events =
-        hasAgentTools || context.isResumable()
+        hasAgentTools || context.isResumable() || context.nodePath().isPresent()
             ? context.events(/* currentInvocation= */ true, /* currentBranch= */ true)
             : ImmutableList.of();
     // An answer on an agent tool's branch resumes that tool first, whatever else is still open.
@@ -114,6 +114,19 @@ final class StepResume {
     // A delegating mode agent's own open call holds its step, even without resumability.
     if (context.agentMode(context.agent()).isPresent()
         && tools.values().stream().anyMatch(LlmAgent::delegatesTask)
+        && context.hasUnansweredLongRunningCallBy(context.agent())) {
+      return PAUSE;
+    }
+    // A workflow can resume by invocation ID even without legacy resumability. While an
+    // approved tool is pending, a message-less resume must not ask the model to run it again.
+    if (!context.isResumable()
+        && context.nodePath().isPresent()
+        && events.stream()
+            .anyMatch(
+                e ->
+                    context.agent().name().equals(e.author())
+                        && e.content().isEmpty()
+                        && e.hasPendingLongRunningToolCall())
         && context.hasUnansweredLongRunningCallBy(context.agent())) {
       return PAUSE;
     }

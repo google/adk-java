@@ -1179,7 +1179,9 @@ public final class NodeRunner {
       } else if (isMessageAsOutput(event)) {
         outputKept = nodeState.tryProduceOutput(event.content().get());
       }
-      event.longRunningToolIds().ifPresent(nodeState::addInterruptIds);
+      if (!ResumeScan.isPendingCallMarker(event, ownOpenCalls)) {
+        event.longRunningToolIds().ifPresent(nodeState::addInterruptIds);
+      }
       // An event of a nested node was already acted on at that node's level.
       if (isNullOrEmpty(event.author()) || event.author().equals(node.name())) {
         event

@@ -19,7 +19,6 @@ package com.google.adk.flows.llmflows;
 import static com.google.adk.flows.llmflows.Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -46,10 +45,12 @@ import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,19 +87,23 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
     ImmutableMap<String, AuthoredFunctionCall> functionCallsById =
         functionCallsById(events, agentName);
     ImmutableSet<String> confirmationRequestedIds = confirmationRequestedIds(events);
-    // Calls this agent already re-ran since the approval; skipped before validation, not re-logged.
-    //
-    // Only responses this agent produced count. A peer event landing after the approval that
-    // reuses the pending call's ID would otherwise convince this scan the tool had already run,
-    // silently dropping the approval - and it short-circuits before the resumability check, so
-    // that would not even leave a log line.
-    ImmutableSet<String> alreadyResumedIds =
-        events.subList(finalConfirmationEventIndex + 1, events.size()).stream()
-            .filter(event -> Objects.equals(event.author(), agentName))
-            .flatMap(event -> event.functionResponses().stream())
-            .map(FunctionResponse::id)
-            .flatMap(Optional::stream)
-            .collect(toImmutableSet());
+
+    // Skip calls this agent already ran after approval. A peer response reusing the same ID
+    // must not suppress this agent's approval. This check precedes validation, so a call
+    // skipped on account of a response or a marker would not even leave a log line.
+    Set<String> alreadyResumedIds = new HashSet<>();
+    for (Event event : events.subList(finalConfirmationEventIndex + 1, events.size())) {
+      if (!Objects.equals(event.author(), agentName)) {
+        continue;
+      }
+      for (FunctionResponse response : event.functionResponses()) {
+        response.id().ifPresent(alreadyResumedIds::add);
+      }
+      // Only count pending IDs on the tool side. A model call can precede execution.
+      if (event.functionCalls().isEmpty()) {
+        event.longRunningToolIds().ifPresent(alreadyResumedIds::addAll);
+      }
+    }
 
     // Search backwards from the event before confirmation for the corresponding
     // request_confirmation function calls emitted by the model.
@@ -151,28 +156,51 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
               invocationContext,
               toolsToResumeWithArgs.values(),
               ImmutableMap.copyOf(toolsToResumeWithConfirmation))
-          .map(assembledEvent ->
-              RequestProcessingResult.create(llmRequest, ImmutableList.of(assembledEvent)))
+          .map(
+              assembledEvent ->
+                  RequestProcessingResult.create(
+                      llmRequest, approvalEvents(invocationContext, assembledEvent)))
           .defaultIfEmpty(RequestProcessingResult.create(llmRequest, ImmutableList.of()))
-          .onErrorResumeNext(e -> {
-            // A confirmed call whose child node waits makes the agent wait too; the flow saves the
-            // finished calls' responses first, so they do not run again on resume.
-            Throwable wait =
-                e instanceof Functions.WaitWithFinishedResponses kept ? kept.getCause() : e;
-            if (NodeRunner.isWaitSignal(wait)) {
-              return Single.error(e);
-            }
-            // Python fails every agent; limit to workflow nodes to keep other agents unchanged.
-            if (invocationContext.nodePath().isPresent()) {
-              // Drops other confirmed calls' responses; a retry reruns them (like Python, Kotlin).
-              return Single.error(e);
-            }
-            logger.error("Error processing request confirmation", e);
-            return Single.just(RequestProcessingResult.create(llmRequest, ImmutableList.of()));
-          });
+          .onErrorResumeNext(
+              e -> {
+                // A confirmed call whose child node waits makes the agent wait too; the flow saves
+                // the
+                // finished calls' responses first, so they do not run again on resume.
+                Throwable wait =
+                    e instanceof Functions.WaitWithFinishedResponses kept ? kept.getCause() : e;
+                if (NodeRunner.isWaitSignal(wait)) {
+                  return Single.error(e);
+                }
+                // Python fails every agent; limit to workflow nodes to keep other agents unchanged.
+                if (invocationContext.nodePath().isPresent()) {
+                  // Drops other confirmed calls' responses; a retry reruns them (like Python,
+                  // Kotlin).
+                  return Single.error(e);
+                }
+                logger.error("Error processing request confirmation", e);
+                return Single.just(RequestProcessingResult.create(llmRequest, ImmutableList.of()));
+              });
     }
 
     return Single.just(RequestProcessingResult.create(llmRequest, ImmutableList.of()));
+  }
+
+  private static ImmutableList<Event> approvalEvents(InvocationContext context, Event merged) {
+    if (!merged.hasPendingLongRunningToolCall() || merged.functionResponses().isEmpty()) {
+      return ImmutableList.of(merged);
+    }
+    // Pending IDs make an event final. Keep the regular tools' results and deltas on the
+    // response so a client displaying final responses never prints them as an answer.
+    Event response = merged.toBuilder().longRunningToolIds(null).build();
+    Event marker =
+        Event.builder()
+            .id(context.newUuid())
+            .invocationId(merged.invocationId())
+            .author(merged.author())
+            .branch(merged.branch().orElse(null))
+            .longRunningToolIds(merged.longRunningToolIds().orElseThrow())
+            .build();
+    return ImmutableList.of(response, marker);
   }
 
   private static Optional<ConfirmationResult> findMostRecentConfirmations(
