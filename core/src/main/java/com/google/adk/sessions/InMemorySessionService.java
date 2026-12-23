@@ -302,6 +302,10 @@ public final class InMemorySessionService implements BaseSessionService {
     Objects.requireNonNull(session.userId(), "session.userId cannot be null");
     Objects.requireNonNull(session.id(), "session.id cannot be null");
 
+    if (event.partial().orElse(false)) {
+      return Single.just(event);
+    }
+
     String appName = session.appName();
     String userId = session.userId();
     String sessionId = session.id();
