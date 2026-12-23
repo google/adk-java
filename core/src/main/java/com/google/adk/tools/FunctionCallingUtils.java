@@ -215,17 +215,24 @@ public final class FunctionCallingUtils {
       Schema.Builder builder = Schema.builder();
       Class<?> rawClass = javaType.getRawClass();
 
-      if (javaType.isCollectionLikeType() && List.class.isAssignableFrom(rawClass)) {
+      if (javaType.isCollectionLikeType() || javaType.isArrayType()) {
         builder
             .type("ARRAY")
             .items(buildSchemaRecursive(javaType.getContentType(), context, objectMapper));
       } else if (javaType.isMapLikeType()) {
         builder.type("OBJECT");
-      } else if (String.class.equals(rawClass)) {
+      } else if (String.class.equals(rawClass)
+          || Character.class.equals(rawClass)
+          || char.class.equals(rawClass)) {
         builder.type("STRING");
       } else if (Boolean.class.equals(rawClass) || boolean.class.equals(rawClass)) {
         builder.type("BOOLEAN");
-      } else if (Integer.class.equals(rawClass) || int.class.equals(rawClass)) {
+      } else if (Integer.class.equals(rawClass)
+          || int.class.equals(rawClass)
+          || Byte.class.equals(rawClass)
+          || byte.class.equals(rawClass)
+          || Short.class.equals(rawClass)
+          || short.class.equals(rawClass)) {
         builder.type("INTEGER");
       } else if (Double.class.equals(rawClass)
           || double.class.equals(rawClass)
@@ -240,6 +247,8 @@ public final class FunctionCallingUtils {
           enumValues.add(enumConstant.toString());
         }
         builder.enum_(enumValues).type("STRING").format("enum");
+      } else if (Object.class.equals(rawClass)) {
+        builder.type("OBJECT");
       } else { // POJO
         if (!objectMapper.canSerialize(rawClass)) {
           throw new IllegalArgumentException(

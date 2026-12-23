@@ -33,7 +33,7 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
-import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -337,15 +337,12 @@ public class FunctionTool extends BaseTool {
     }
   }
 
-  @SuppressWarnings("unchecked") // For tool parameter type casting.
   private @Nullable Object resolveArgumentValue(
-      @Nullable Object argValue, Class<?> paramType, Type parameterizedType, String paramName) {
-    if (paramType.equals(List.class)) {
-      if (argValue instanceof List) {
-        Type type = ((ParameterizedType) parameterizedType).getActualTypeArguments()[0];
-        Class<?> typeArgClass = getTypeClass(type, paramName);
-        return createList((List<Object>) argValue, typeArgClass);
-      }
+      @Nullable Object argValue, Class<?> paramType, Type parameterizedType) {
+    if (Collection.class.isAssignableFrom(paramType) && argValue instanceof List<?>) {
+      return objectMapper.convertValue(
+          argValue,
+          objectMapper.constructType(parameterizedType != null ? parameterizedType : paramType));
     } else if (argValue instanceof Map) {
       return objectMapper.convertValue(argValue, paramType);
     }
@@ -409,13 +406,12 @@ public class FunctionTool extends BaseTool {
             innerType = Object.class;
           }
           Class<?> innerClass = getTypeClass(innerType, paramName);
-          Object resolvedValue = resolveArgumentValue(argValue, innerClass, innerType, paramName);
+          Object resolvedValue = resolveArgumentValue(argValue, innerClass, innerType);
           arguments[i] = Optional.ofNullable(resolvedValue);
         }
       } else {
         arguments[i] =
-            resolveArgumentValue(
-                argValue, paramType, parameters[i].getParameterizedType(), paramName);
+            resolveArgumentValue(argValue, paramType, parameters[i].getParameterizedType());
       }
     }
     return arguments;
@@ -432,28 +428,6 @@ public class FunctionTool extends BaseTool {
       throw new IllegalArgumentException(
           String.format("Unsupported parameterized type %s for '%s'", type, paramName));
     }
-  }
-
-  private List<Object> createList(List<Object> values, Class<?> type) {
-    List<Object> list = new ArrayList<>();
-    // List of parameterized type is not supported.
-    if (type == null) {
-      return list;
-    }
-    Class<?> cls = type;
-    for (Object value : values) {
-      if (cls == Integer.class
-          || cls == Long.class
-          || cls == Double.class
-          || cls == Float.class
-          || cls == Boolean.class
-          || cls == String.class) {
-        list.add(castValue(value, cls));
-      } else {
-        list.add(objectMapper.convertValue(value, type));
-      }
-    }
-    return list;
   }
 
   private Object castValue(Object value, Class<?> type) {

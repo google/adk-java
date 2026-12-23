@@ -22,8 +22,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Schema;
 import java.lang.reflect.Type;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.SortedSet;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -101,5 +104,93 @@ public final class FunctionCallingUtilsTest {
             .build();
 
     assertThat(schema).isEqualTo(expectedSchema);
+  }
+
+  @Test
+  public void buildSchemaFromType_setAndCollectionTypes_returnArrayWithItems() {
+    assertThat(
+            FunctionCallingUtils.buildSchemaFromType(
+                new TypeReference<Set<String>>() {}.getType()))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("STRING").build())
+                .build());
+    assertThat(
+            FunctionCallingUtils.buildSchemaFromType(
+                new TypeReference<SortedSet<String>>() {}.getType()))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("STRING").build())
+                .build());
+    assertThat(
+            FunctionCallingUtils.buildSchemaFromType(
+                new TypeReference<Collection<String>>() {}.getType()))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("STRING").build())
+                .build());
+    assertThat(
+            FunctionCallingUtils.buildSchemaFromType(
+                new TypeReference<Set<? extends PojoWithFields>>() {}.getType()))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(
+                    Schema.builder()
+                        .type("OBJECT")
+                        .properties(
+                            ImmutableMap.of(
+                                "field1", Schema.builder().type("STRING").build(),
+                                "field2", Schema.builder().type("INTEGER").build()))
+                        .build())
+                .build());
+  }
+
+  @Test
+  public void buildSchemaFromType_untypedSetAndObjectArray_returnArrayOfObject() {
+    Schema expected =
+        Schema.builder().type("ARRAY").items(Schema.builder().type("OBJECT").build()).build();
+
+    assertThat(FunctionCallingUtils.buildSchemaFromType(Set.class)).isEqualTo(expected);
+    assertThat(FunctionCallingUtils.buildSchemaFromType(new TypeReference<Set<?>>() {}.getType()))
+        .isEqualTo(expected);
+    assertThat(FunctionCallingUtils.buildSchemaFromType(Object[].class)).isEqualTo(expected);
+  }
+
+  @Test
+  public void buildSchemaFromType_arrayTypes_returnArrayWithItems() {
+    assertThat(FunctionCallingUtils.buildSchemaFromType(String[].class))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("STRING").build())
+                .build());
+    assertThat(FunctionCallingUtils.buildSchemaFromType(char[].class))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("STRING").build())
+                .build());
+    assertThat(FunctionCallingUtils.buildSchemaFromType(int[].class))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("INTEGER").build())
+                .build());
+    assertThat(FunctionCallingUtils.buildSchemaFromType(byte[].class))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("INTEGER").build())
+                .build());
+    assertThat(FunctionCallingUtils.buildSchemaFromType(short[].class))
+        .isEqualTo(
+            Schema.builder()
+                .type("ARRAY")
+                .items(Schema.builder().type("INTEGER").build())
+                .build());
   }
 }
