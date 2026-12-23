@@ -16,8 +16,6 @@
 
 package com.google.adk.events;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
-
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -36,12 +34,14 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.GroundingMetadata;
+import com.google.genai.types.Part;
 import com.google.genai.types.Transcription;
 import java.time.InstantSource;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
 /** Represents an event in a session. */
@@ -380,19 +380,36 @@ public class Event extends JsonBaseModel {
   /** Returns all function calls from this event. */
   @JsonIgnore
   public final ImmutableList<FunctionCall> functionCalls() {
-    return content().flatMap(Content::parts).stream()
-        .flatMap(List::stream)
-        .flatMap(part -> part.functionCall().stream())
-        .collect(toImmutableList());
+    return extractFromParts(Part::functionCall);
   }
 
   /** Returns all function responses from this event. */
   @JsonIgnore
   public final ImmutableList<FunctionResponse> functionResponses() {
-    return content().flatMap(Content::parts).stream()
-        .flatMap(List::stream)
-        .flatMap(part -> part.functionResponse().stream())
-        .collect(toImmutableList());
+    return extractFromParts(Part::functionResponse);
+  }
+
+  private <T> ImmutableList<T> extractFromParts(Function<Part, Optional<T>> extractor) {
+    List<Part> parts = content().flatMap(Content::parts).orElse(ImmutableList.of());
+    T first = null;
+    ImmutableList.Builder<T> builder = null;
+    for (Part part : parts) {
+      T value = extractor.apply(part).orElse(null);
+      if (value == null) {
+        continue;
+      }
+      if (first == null) {
+        first = value;
+      } else {
+        if (builder == null) {
+          builder = ImmutableList.<T>builder().add(first);
+        }
+        builder.add(value);
+      }
+    }
+    return builder != null
+        ? builder.build()
+        : (first == null ? ImmutableList.of() : ImmutableList.of(first));
   }
 
   /** Returns whether the event has a trailing code execution result. */
