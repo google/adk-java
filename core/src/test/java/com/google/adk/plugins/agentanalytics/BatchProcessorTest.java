@@ -27,9 +27,11 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.api.core.ApiFuture;
 import com.google.api.core.ApiFutures;
 import com.google.api.core.SettableApiFuture;
 import com.google.cloud.bigquery.storage.v1.AppendRowsResponse;
+import com.google.cloud.bigquery.storage.v1.Exceptions.AppendSerializationError;
 import com.google.cloud.bigquery.storage.v1.RowError;
 import com.google.cloud.bigquery.storage.v1.StreamWriter;
 import com.google.common.collect.ImmutableMap;
@@ -37,6 +39,7 @@ import com.google.rpc.Status;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -49,6 +52,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -63,6 +67,7 @@ import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.jspecify.annotations.Nullable;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -316,6 +321,152 @@ public class BatchProcessorTest {
     verify(mockWriter).append(any(ArrowRecordBatch.class));
     // A generic append exception must count the batch as dropped under "append_error".
     assertEquals(1L, (long) batchProcessor.getDropStats().get("append_error"));
+  }
+
+  private static Map<String, Object> eventRow(String eventType) {
+    Map<String, Object> row = new HashMap<>();
+    row.put("event_type", eventType);
+    return row;
+  }
+
+  private static AppendSerializationError serializationError(
+      @Nullable Map<Integer, String> rowIndexToErrorMessage) {
+    return new AppendSerializationError(
+        3, "serialization failed", "stream", rowIndexToErrorMessage);
+  }
+
+  /** Records the event_type of every row of each appended batch, in append order. */
+  private List<List<String>> recordAppendedEventTypes(
+      IntFunction<ApiFuture<AppendRowsResponse>> responseForCall) {
+    List<List<String>> appended = new ArrayList<>();
+    when(mockWriter.append(any(ArrowRecordBatch.class)))
+        .thenAnswer(
+            invocation -> {
+              ArrowRecordBatch recordedBatch = invocation.getArgument(0);
+              List<String> eventTypes = new ArrayList<>();
+              try (VectorSchemaRoot root =
+                  VectorSchemaRoot.create(schema, batchProcessor.allocator)) {
+                new VectorLoader(root).load(recordedBatch);
+                for (int i = 0; i < root.getRowCount(); i++) {
+                  eventTypes.add(String.valueOf(root.getVector("event_type").getObject(i)));
+                }
+              }
+              appended.add(eventTypes);
+              return responseForCall.apply(appended.size());
+            });
+    return appended;
+  }
+
+  @Test
+  public void flush_serializationError_reappendsOnlyValidRows() throws Exception {
+    AppendSerializationError error =
+        serializationError(ImmutableMap.of(1, "bad row 1", 3, "bad row 3"));
+    List<List<String>> appended =
+        recordAppendedEventTypes(
+            call ->
+                call == 1
+                    ? ApiFutures.immediateFailedFuture(error)
+                    : ApiFutures.immediateFuture(AppendRowsResponse.getDefaultInstance()));
+    for (String eventType : new String[] {"A", "BAD_1", "B", "BAD_3", "C"}) {
+      batchProcessor.queue.offer(eventRow(eventType));
+    }
+
+    batchProcessor.flush();
+
+    assertEquals(2, appended.size());
+    assertEquals(List.of("A", "BAD_1", "B", "BAD_3", "C"), appended.get(0));
+    assertEquals(List.of("A", "B", "C"), appended.get(1));
+    assertEquals(2L, (long) batchProcessor.getDropStats().get("serialization_error"));
+    assertEquals(0L, (long) batchProcessor.getDropStats().get("append_error"));
+  }
+
+  @Test
+  public void flush_serializationError_allRowsRejected_skipsReappend() throws Exception {
+    AppendSerializationError error =
+        serializationError(ImmutableMap.of(0, "bad row 0", 1, "bad row 1"));
+    List<List<String>> appended =
+        recordAppendedEventTypes(call -> ApiFutures.immediateFailedFuture(error));
+    batchProcessor.queue.offer(eventRow("BAD_0"));
+    batchProcessor.queue.offer(eventRow("BAD_1"));
+
+    batchProcessor.flush();
+
+    assertEquals(1, appended.size());
+    assertEquals(2L, (long) batchProcessor.getDropStats().get("serialization_error"));
+  }
+
+  @Test
+  public void flush_serializationError_withoutRowIndices_dropsWholeBatch() throws Exception {
+    for (Map<Integer, String> noIndices :
+        Arrays.<Map<Integer, String>>asList(null, ImmutableMap.of())) {
+      Mockito.reset(mockWriter);
+      AppendSerializationError error = serializationError(noIndices);
+      List<List<String>> appended =
+          recordAppendedEventTypes(call -> ApiFutures.immediateFailedFuture(error));
+      batchProcessor.queue.offer(eventRow("A"));
+      batchProcessor.queue.offer(eventRow("B"));
+
+      batchProcessor.flush();
+
+      assertEquals(1, appended.size());
+    }
+    assertEquals(4L, (long) batchProcessor.getDropStats().get("serialization_error"));
+  }
+
+  @Test
+  public void flush_serializationError_onlyOutOfRangeIndices_dropsWholeBatch() throws Exception {
+    AppendSerializationError error = serializationError(ImmutableMap.of(7, "bad row 7"));
+    List<List<String>> appended =
+        recordAppendedEventTypes(call -> ApiFutures.immediateFailedFuture(error));
+    batchProcessor.queue.offer(eventRow("A"));
+    batchProcessor.queue.offer(eventRow("B"));
+
+    batchProcessor.flush();
+
+    assertEquals(1, appended.size());
+    assertEquals(2L, (long) batchProcessor.getDropStats().get("serialization_error"));
+  }
+
+  @Test
+  public void flush_serializationError_reappendFailsWithAppendError_countsRemainingAsAppendError()
+      throws Exception {
+    AppendSerializationError error = serializationError(ImmutableMap.of(0, "bad row 0"));
+    List<List<String>> appended =
+        recordAppendedEventTypes(
+            call ->
+                call == 1
+                    ? ApiFutures.immediateFailedFuture(error)
+                    : ApiFutures.immediateFailedFuture(new RuntimeException("unavailable")));
+    batchProcessor.queue.offer(eventRow("BAD_0"));
+    batchProcessor.queue.offer(eventRow("A"));
+    batchProcessor.queue.offer(eventRow("B"));
+
+    batchProcessor.flush();
+
+    assertEquals(2, appended.size());
+    assertEquals(List.of("A", "B"), appended.get(1));
+    assertEquals(1L, (long) batchProcessor.getDropStats().get("serialization_error"));
+    assertEquals(2L, (long) batchProcessor.getDropStats().get("append_error"));
+  }
+
+  @Test
+  public void flush_serializationError_reappendFailsWithSerializationError_doesNotRetryAgain()
+      throws Exception {
+    AppendSerializationError first = serializationError(ImmutableMap.of(0, "bad row 0"));
+    // Indices of the retry are relative to the retried rows; even if reported, no third attempt.
+    AppendSerializationError second = serializationError(ImmutableMap.of(1, "bad row"));
+    List<List<String>> appended =
+        recordAppendedEventTypes(
+            call -> ApiFutures.immediateFailedFuture(call == 1 ? first : second));
+    batchProcessor.queue.offer(eventRow("BAD_0"));
+    batchProcessor.queue.offer(eventRow("A"));
+    batchProcessor.queue.offer(eventRow("B"));
+
+    batchProcessor.flush();
+
+    assertEquals(2, appended.size());
+    assertEquals(3L, (long) batchProcessor.getDropStats().get("serialization_error"));
+    assertEquals(0L, (long) batchProcessor.getDropStats().get("append_error"));
   }
 
   @Test
