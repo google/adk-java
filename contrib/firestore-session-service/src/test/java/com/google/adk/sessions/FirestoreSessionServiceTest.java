@@ -1575,6 +1575,161 @@ public class FirestoreSessionServiceTest {
     verify(mockWriteBatch, never()).commit();
   }
 
+  /** Tests that appendEvent with a regular (non-prefixed) state key updates session state. */
+  @Test
+  void appendEvent_withRegularStateDeltaKey_updatesSessionState() {
+    Session session =
+        Session.builder(SESSION_ID)
+            .appName(APP_NAME)
+            .userId(USER_ID)
+            .state(new ConcurrentHashMap<>())
+            .build();
+
+    EventActions actions =
+        EventActions.builder()
+            .stateDelta(new ConcurrentHashMap<>(ImmutableMap.of("myKey", "myValue")))
+            .build();
+
+    Event event =
+        Event.builder()
+            .author("model")
+            .content(Content.builder().parts(List.of(Part.fromText("."))).build())
+            .actions(actions)
+            .build();
+
+    when(mockSessionsCollection.document(SESSION_ID)).thenReturn(mockSessionDocRef);
+    when(mockEventsCollection.document()).thenReturn(mockEventDocRef);
+    when(mockEventDocRef.getId()).thenReturn(EVENT_ID);
+    when(mockEventsCollection.document(EVENT_ID)).thenReturn(mockEventDocRef);
+    when(mockSessionDocRef.update(anyMap())).thenReturn(ApiFutures.immediateFuture(mockWriteResult));
+
+    sessionService.appendEvent(session, event).test().assertComplete();
+
+    assertThat(session.state()).containsEntry("myKey", "myValue");
+  }
+
+  /** Tests that deleteSession silently succeeds when the session has no events. */
+  @Test
+  void deleteSession_whenSessionHasNoEvents_deletesSessionDocumentOnly() {
+    when(mockSessionsCollection.document(SESSION_ID)).thenReturn(mockSessionDocRef);
+    when(mockSessionDocRef.get()).thenReturn(ApiFutures.immediateFuture(mockSessionSnapshot));
+    when(mockSessionSnapshot.exists()).thenReturn(true);
+    when(mockSessionSnapshot.get(Constants.KEY_APP_NAME)).thenReturn(APP_NAME);
+    when(mockSessionDocRef.collection(Constants.EVENTS_SUBCOLLECTION_NAME))
+        .thenReturn(mockEventsCollection);
+    when(mockEventsCollection.get()).thenReturn(ApiFutures.immediateFuture(mockQuerySnapshot));
+    when(mockQuerySnapshot.getDocuments()).thenReturn(Collections.emptyList());
+
+    sessionService.deleteSession(APP_NAME, USER_ID, SESSION_ID).test().assertComplete();
+
+    verify(mockWriteBatch, never()).commit();
+    verify(mockSessionDocRef).delete();
+  }
+
+  /** Tests that listSessions silently skips documents whose data() returns null. */
+  @Test
+  void listSessions_whenDocumentDataIsNull_skipsDocument() {
+    when(mockSessionsCollection.whereEqualTo(Constants.KEY_APP_NAME, APP_NAME))
+        .thenReturn(mockQuery);
+    when(mockQuery.get()).thenReturn(ApiFutures.immediateFuture(mockQuerySnapshot));
+
+    QueryDocumentSnapshot nullDataDoc = mock(QueryDocumentSnapshot.class);
+    when(nullDataDoc.getData()).thenReturn(null);
+
+    QueryDocumentSnapshot validDoc = mock(QueryDocumentSnapshot.class);
+    when(validDoc.getData())
+        .thenReturn(
+            ImmutableMap.of(
+                "id", SESSION_ID,
+                "appName", APP_NAME,
+                "userId", USER_ID,
+                "updateTime", NOW.toString()));
+
+    when(mockQuerySnapshot.getDocuments()).thenReturn(ImmutableList.of(nullDataDoc, validDoc));
+
+    TestObserver<ListSessionsResponse> testObserver =
+        sessionService.listSessions(APP_NAME, USER_ID).test();
+
+    testObserver.awaitCount(1);
+    testObserver.assertComplete();
+    testObserver.assertValue(response -> response.sessions().size() == 1);
+  }
+
+  /**
+   * Tests that getSession gracefully skips a part whose "functionCall" value is not a Map,
+   * exercising the safeCast type-mismatch path and functionCallPartFromMap(null).
+   */
+  @Test
+  void getSession_withNonMapFunctionCallValue_skipsInvalidPart() {
+    when(mockSessionsCollection.document(SESSION_ID)).thenReturn(mockSessionDocRef);
+    when(mockSessionDocRef.get()).thenReturn(ApiFutures.immediateFuture(mockSessionSnapshot));
+    when(mockSessionSnapshot.exists()).thenReturn(true);
+    when(mockSessionSnapshot.getReference()).thenReturn(mockSessionDocRef);
+    when(mockSessionSnapshot.getData())
+        .thenReturn(
+            ImmutableMap.of(
+                "id", SESSION_ID,
+                "appName", APP_NAME,
+                "userId", USER_ID,
+                "updateTime", NOW.toString(),
+                "state", Collections.emptyMap()));
+
+    // Event with a "functionCall" value that is a String, not a Map
+    when(mockEventSnapshot.getData())
+        .thenReturn(
+            ImmutableMap.of(
+                Constants.KEY_AUTHOR, "agent",
+                Constants.KEY_TIMESTAMP, NOW.toString(),
+                "content",
+                    ImmutableMap.of(
+                        "parts", ImmutableList.of(ImmutableMap.of("functionCall", "not-a-map")))));
+    when(mockQuery.get()).thenReturn(ApiFutures.immediateFuture(mockQuerySnapshot));
+    when(mockQuerySnapshot.getDocuments()).thenReturn(ImmutableList.of(mockEventSnapshot));
+
+    TestObserver<Session> testObserver =
+        sessionService.getSession(APP_NAME, USER_ID, SESSION_ID, Optional.empty()).test();
+
+    testObserver.awaitCount(1);
+    testObserver.assertComplete();
+    testObserver.assertValue(
+        session -> {
+          // The malformed part is skipped; the event is still returned with empty parts
+          assertThat(session.events()).hasSize(1);
+          return true;
+        });
+  }
+
+  /** Tests that appendEvent with an empty-string text part does not add it to keywords. */
+  @Test
+  @SuppressWarnings("unchecked")
+  void appendEvent_withEmptyStringTextPart_producesNoKeywords() {
+    Session session =
+        Session.builder(SESSION_ID)
+            .appName(APP_NAME)
+            .userId(USER_ID)
+            .state(new ConcurrentHashMap<>())
+            .build();
+
+    Event event =
+        Event.builder()
+            .author("model")
+            .content(Content.builder().parts(List.of(Part.fromText(""))).build())
+            .build();
+
+    when(mockSessionsCollection.document(SESSION_ID)).thenReturn(mockSessionDocRef);
+    when(mockEventsCollection.document()).thenReturn(mockEventDocRef);
+    when(mockEventDocRef.getId()).thenReturn(EVENT_ID);
+    when(mockEventsCollection.document(EVENT_ID)).thenReturn(mockEventDocRef);
+    when(mockSessionDocRef.update(anyMap())).thenReturn(ApiFutures.immediateFuture(mockWriteResult));
+
+    sessionService.appendEvent(session, event).test().assertComplete();
+
+    ArgumentCaptor<Map<String, Object>> eventCaptor = ArgumentCaptor.forClass(Map.class);
+    verify(mockEventDocRef).set(eventCaptor.capture());
+    // keywords key is omitted entirely when the extracted set is empty
+    assertThat(eventCaptor.getValue()).doesNotContainKey("keywords");
+  }
+
   private static AlreadyExistsException alreadyExists() {
     return new AlreadyExistsException(
         "Document already exists",
