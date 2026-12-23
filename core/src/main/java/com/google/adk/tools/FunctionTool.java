@@ -207,7 +207,7 @@ public class FunctionTool extends BaseTool {
     this.func = func;
     this.funcDeclaration =
         FunctionCallingUtils.buildFunctionDeclaration(
-            this.func, ImmutableList.of("toolContext", "inputStream"));
+            this.func, ImmutableList.of("toolContext", "inputStream"), objectMapper);
     this.requireConfirmation = requireConfirmation;
     this.objectMapper = objectMapper;
   }
