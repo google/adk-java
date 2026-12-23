@@ -159,17 +159,8 @@ public final class ExampleUtilsTest {
   }
 
   @Test
-  public void buildExampleSi_noExamples_returnsIntroAndEnd() {
-    String expected =
-        """
-        <EXAMPLES>
-        Begin few-shot
-        The following are examples of user queries and model responses using the available tools.
-
-        End few-shot
-        <EXAMPLES>\
-        """;
-    assertThat(ExampleUtils.buildExampleSi(providerOf(), "test query")).isEqualTo(expected);
+  public void buildExampleSi_noExamples_returnsEmptyString() {
+    assertThat(ExampleUtils.buildExampleSi(providerOf(), "test query")).isEmpty();
   }
 
   @Test

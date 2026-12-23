@@ -63,6 +63,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
+import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Type;
@@ -77,6 +78,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.After;
@@ -777,6 +779,26 @@ public final class LlmAgentTest {
     assertThat(request.config().isPresent()).isTrue();
     var config = request.config().get();
     assertThat(config.tools().isPresent()).isFalse();
+  }
+
+  @Test
+  public void run_withExampleToolWithoutExamples_sendsTheSameSystemInstructionAsWithoutIt() {
+    Optional<Content> withTool =
+        runAndGetSystemInstruction(ImmutableList.of(ExampleTool.builder().build()));
+    Optional<Content> withoutTool = runAndGetSystemInstruction(ImmutableList.of());
+
+    assertThat(withTool).isEqualTo(withoutTool);
+  }
+
+  private static Optional<Content> runAndGetSystemInstruction(ImmutableList<BaseTool> tools) {
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("done"));
+    LlmAgent agent = createTestAgentBuilder(testLlm).instruction("Be brief.").tools(tools).build();
+
+    var unused = agent.runAsync(createInvocationContext(agent)).toList().blockingGet();
+
+    return getOnlyElement(testLlm.getRequests())
+        .config()
+        .flatMap(GenerateContentConfig::systemInstruction);
   }
 
   private static String runWithFunctionCallExampleAndGetSystemInstruction(String modelName) {

@@ -35,6 +35,8 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A tool that injects (few-shot) examples into the outgoing LLM request as system instructions.
@@ -48,6 +50,8 @@ import java.util.Optional;
  * </ul>
  */
 public final class ExampleTool extends BaseTool {
+
+  private static final Logger logger = LoggerFactory.getLogger(ExampleTool.class);
 
   private final Optional<BaseExampleProvider> exampleProvider;
   private final List<Example> examples;
@@ -83,8 +87,12 @@ public final class ExampleTool extends BaseTool {
 
     BaseExampleProvider provider = exampleProvider.orElse(unusedQuery -> examples);
     String model = llmRequestBuilder.build().model().orElse(null);
-    llmRequestBuilder.appendInstructions(
-        ImmutableList.of(ExampleUtils.buildExampleSi(provider, query, model)));
+    String exampleText = ExampleUtils.buildExampleSi(provider, query, model);
+    if (exampleText.isEmpty()) {
+      logger.debug("No few-shot examples; nothing added to the request.");
+      return Completable.complete();
+    }
+    llmRequestBuilder.appendInstructions(ImmutableList.of(exampleText));
     // Delegate to BaseTool to keep any declaration bookkeeping (none for this tool)
     return super.processLlmRequest(llmRequestBuilder, toolContext);
   }

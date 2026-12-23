@@ -99,9 +99,13 @@ public final class ExampleUtils {
    *
    * @param examples List of examples.
    * @param model Name of the model the prompt is for, or {@code null}.
-   * @return string representation of the examples block.
+   * @return string representation of the examples block, or an empty string without examples.
    */
   private static String convertExamplesToText(List<Example> examples, @Nullable String model) {
+    // An empty block makes some models read the conversation that follows it as examples.
+    if (examples.isEmpty()) {
+      return "";
+    }
     // Loose match: vendor-hosted ids like "google.gemini-2.5-flash" are Gemini.
     boolean isGemini = model == null || model.contains("gemini-");
     StringBuilder examplesStr = new StringBuilder(EXAMPLES_INTRO);
@@ -245,7 +249,7 @@ public final class ExampleUtils {
    *
    * @param exampleProvider Source of examples.
    * @param query User query.
-   * @return formatted string with few-shot examples.
+   * @return formatted string with few-shot examples, or an empty string if there are none.
    */
   public static String buildExampleSi(BaseExampleProvider exampleProvider, String query) {
     return buildExampleSi(exampleProvider, query, /* model= */ null);
@@ -253,7 +257,8 @@ public final class ExampleUtils {
 
   /**
    * Builds a formatted few-shot example string for the given query, formatting function calls and
-   * responses for {@code model} (as for Gemini when it is {@code null}).
+   * responses for {@code model} (as for Gemini when it is {@code null}). Returns an empty string if
+   * the provider returns no examples.
    *
    * <p>This method is only for use by Agent Development Kit.
    */

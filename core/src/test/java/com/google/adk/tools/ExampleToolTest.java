@@ -112,7 +112,7 @@ public final class ExampleToolTest {
   }
 
   @Test
-  public void processLlmRequest_providerReturnsNoExamples_appendsEmptyFewShotBlock() {
+  public void processLlmRequest_providerReturnsNoExamples_appendsNothing() {
     ExampleTool tool =
         ExampleTool.builder().exampleProvider(unusedQuery -> ImmutableList.of()).build();
     InvocationContext ctx = buildInvocationContext();
@@ -120,36 +120,18 @@ public final class ExampleToolTest {
 
     tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
 
-    assertThat(builder.build().getSystemInstructions())
-        .containsExactly(
-            """
-            <EXAMPLES>
-            Begin few-shot
-            The following are examples of user queries and model responses using the available tools.
-
-            End few-shot
-            <EXAMPLES>\
-            """);
+    assertThat(builder.build().getSystemInstructions()).isEmpty();
   }
 
   @Test
-  public void processLlmRequest_withoutExamples_appendsEmptyFewShotBlock() {
+  public void processLlmRequest_withoutExamples_appendsNothing() {
     ExampleTool tool = ExampleTool.builder().build();
     InvocationContext ctx = buildInvocationContext();
     LlmRequest.Builder builder = LlmRequest.builder().model("gemini-2.0-flash");
 
     tool.processLlmRequest(builder, ToolContext.builder(ctx).build()).blockingAwait();
 
-    assertThat(builder.build().getSystemInstructions())
-        .containsExactly(
-            """
-            <EXAMPLES>
-            Begin few-shot
-            The following are examples of user queries and model responses using the available tools.
-
-            End few-shot
-            <EXAMPLES>\
-            """);
+    assertThat(builder.build().getSystemInstructions()).isEmpty();
   }
 
   @Test
