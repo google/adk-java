@@ -54,8 +54,11 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.SequentialAgent;
+import com.google.adk.agents.TransferRejectedException;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
+import com.google.adk.flows.llmflows.AutoFlow;
+import com.google.adk.flows.llmflows.BaseLlmFlow;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.testing.ResumabilityTestUtils;
 import com.google.adk.testing.TestLlm;
@@ -341,9 +344,74 @@ public final class AgentTransferLoopTest {
     FailedTurn turn = new WorkflowSession(workflow(new Edge(START, router))).failingTurn(go());
 
     // A task sub-agent is a tool, not a transfer target, so the transfer fails and runs nothing.
-    assertThat(turn.error()).isInstanceOf(IllegalStateException.class);
+    assertThat(turn.error()).isInstanceOf(TransferRejectedException.class);
     assertThat(turn.error()).hasMessageThat().contains("which runs only as a tool");
     assertThat(bookerModel.getRequests()).isEmpty();
+  }
+
+  // An override can swap in another agent, so the error names that agent and not the requested
+  // name.
+  @Test
+  public void singleTurnNodeWhoseOverridePicksATaskAgent_failsNamingThatAgent() {
+    TestLlm bookerModel = says("unused");
+    LlmAgent booker =
+        LlmAgent.builder().name("booker").model(bookerModel).mode(AgentMode.TASK).build();
+    LlmAgent router =
+        new LlmAgent(
+            LlmAgent.builder()
+                .name("router")
+                .model(TestLlm.create(transferTo("alias")))
+                .mode(AgentMode.SINGLE_TURN)
+                .subAgents(booker, chat("helper", says("unused")))) {
+          @Override
+          protected BaseLlmFlow determineLlmFlow() {
+            return new AutoFlow() {
+              @SuppressWarnings("deprecation") // Tests the migration hook.
+              @Override
+              protected Optional<BaseAgent> resolveTransferTarget(
+                  InvocationContext context, String agentName) {
+                return Optional.of(booker);
+              }
+            };
+          }
+        };
+
+    FailedTurn turn =
+        new WorkflowSession(workflow(new Edge(START, router)), /* resumable= */ false)
+            .failingTurn(go());
+
+    assertThat(turn.error()).isInstanceOf(TransferRejectedException.class);
+    assertThat(turn.error())
+        .hasMessageThat()
+        .isEqualTo("Agent router cannot transfer to agent booker, which runs only as a tool.");
+    assertThat(bookerModel.getRequests()).isEmpty();
+  }
+
+  // A task agent elsewhere in the tree has the target's name, and a tree search finds it first.
+  @Test
+  public void singleTurnNodeHandoffToATaskAgentsNamesake_runsTheDeclaredTarget() {
+    TestLlm taskModel = says("unused");
+    LlmAgent taskNamesake =
+        LlmAgent.builder().name("booker").model(taskModel).mode(AgentMode.TASK).build();
+    LlmAgent other =
+        LlmAgent.builder()
+            .name("other")
+            .model(says("unused"))
+            .mode(AgentMode.CHAT)
+            .subAgents(taskNamesake)
+            .build();
+    LlmAgent router =
+        LlmAgent.builder()
+            .name("router")
+            .model(TestLlm.create(transferTo("booker")))
+            .mode(AgentMode.SINGLE_TURN)
+            .subAgents(other, chat("booker", says("booked")))
+            .build();
+
+    ImmutableList<Event> events = new WorkflowSession(workflow(new Edge(START, router))).turn(go());
+
+    assertThat(contentOf("booker", events).stringifyContent()).isEqualTo("booked");
+    assertThat(taskModel.getRequests()).isEmpty();
   }
 
   @Test

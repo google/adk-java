@@ -33,6 +33,7 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.agents.Role;
 import com.google.adk.agents.RunConfig.StreamingMode;
+import com.google.adk.agents.TransferRejectedException;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.flows.BaseFlow;
@@ -1384,47 +1385,61 @@ public abstract class BaseLlmFlow implements BaseFlow {
       return self;
     }
     String agentToTransfer = event.actions().transferToAgent().get();
-    Optional<BaseAgent> nextAgent = context.agent().rootAgent().findAgent(agentToTransfer);
-    if (nextAgent.isEmpty()) {
+    // Resumable only: restricting the default flow too would move behavior for existing callers.
+    Optional<BaseAgent> target =
+        context.isResumable() && context.agent() instanceof LlmAgent llmAgent
+            ? declaredTransferTarget(context, llmAgent, agentToTransfer)
+            : resolveTransferTarget(context, agentToTransfer);
+    // Without a target, the agent of that name only decides which error to report.
+    Optional<BaseAgent> namedAgent =
+        target.or(() -> context.agent().rootAgent().findAgent(agentToTransfer));
+    if (namedAgent.isEmpty()) {
       logger.error("Agent not found: {}", agentToTransfer);
       return self.concatWith(
-          Flowable.error(new IllegalStateException("Agent not found: " + agentToTransfer)));
+          Flowable.error(new TransferRejectedException("Agent not found: " + agentToTransfer)));
     }
     // In a workflow an agent its parent calls as a tool runs only as one, even when the model names
     // it in a transfer.
-    if (context.nodePath().isPresent() && LlmAgent.runsAsTool(nextAgent.get())) {
+    if (context.nodePath().isPresent() && LlmAgent.runsAsTool(namedAgent.get())) {
       return self.concatWith(
           Flowable.error(
-              new IllegalStateException(
+              new TransferRejectedException(
                   "Agent "
                       + context.agent().name()
                       + " cannot transfer to agent "
-                      + agentToTransfer
+                      + namedAgent.get().name()
                       + ", which runs only as a tool.")));
     }
-    BaseAgent target;
-    // Resumable only: restricting the default flow too would move behavior for existing callers.
-    if (context.isResumable() && context.agent() instanceof LlmAgent llmAgent) {
-      Optional<BaseAgent> declared = declaredTransferTarget(context, llmAgent, agentToTransfer);
-      if (declared.isEmpty()) {
-        return self.concatWith(
-            Flowable.error(
-                new IllegalStateException(
-                    "Agent "
-                        + llmAgent.name()
-                        + " is not allowed to transfer to the requested agent.")));
-      }
-      target = declared.get();
-    } else {
-      target = nextAgent.get();
+    if (target.isEmpty()) {
+      return self.concatWith(
+          Flowable.error(
+              new TransferRejectedException(
+                  "Agent "
+                      + context.agent().name()
+                      + " is not allowed to transfer to the requested agent.")));
     }
     // Otherwise the target can build its request from a session missing the transfer event.
     return self.concatWith(
         PersistBarrier.awaitPersisted(context, ImmutableList.of(event))
             .andThen(
                 // Not around the barrier: andThen may subscribe the target on another thread.
-                Flowable.defer(() -> target.runAsync(context))
+                Flowable.defer(() -> target.get().runAsync(context))
                     .compose(Tracing.withContext(spanContext))));
+  }
+
+  /**
+   * Returns the agent to run for a transfer to {@code agentName}, or empty to reject the transfer
+   * with {@link TransferRejectedException}. By default, any agent in the tree can be the target.
+   * Resumable runs, live runs, and workflow chat and task nodes do not call this method. A workflow
+   * node that resumes a paused target finds it by {@code agentName} without calling this method.
+   *
+   * @deprecated Override only to keep transfers that will soon be rejected by default: to an agent
+   *     other than the caller's sub-agents, parent and peers, or to a parent or peer that the
+   *     caller's disallow settings exclude. A future major version removes this method.
+   */
+  @Deprecated
+  protected Optional<BaseAgent> resolveTransferTarget(InvocationContext context, String agentName) {
+    return context.agent().rootAgent().findAgent(agentName);
   }
 
   /**
