@@ -31,6 +31,7 @@
     <module>contrib/planners</module>
     <module>contrib/firestore-session-service</module>
     <module>contrib/database-session-service</module>
+    <module>contrib/groovy</module>
     <module>integrations/langchain4j</module>
     <module>integrations/spring-ai</module>
     <module>examples</module>
@@ -85,6 +86,8 @@
     <maven-plugin-tools.version>3.9.0</maven-plugin-tools.version>
     <httpclient5.version>5.6.1</httpclient5.version>
     <netty.version>4.1.118.Final</netty.version>
+    <groovy.version>5.0.8</groovy.version>
+    <gmavenplus.version>5.1.0</gmavenplus.version>
     <!-- Prepended to the surefire JVM args. Empty by default; any module whose tests resolve
          mockito-core (directly or transitively) must set it to
          "-javaagent:${org.mockito:mockito-core:jar}" so the inline mock maker loads as a
