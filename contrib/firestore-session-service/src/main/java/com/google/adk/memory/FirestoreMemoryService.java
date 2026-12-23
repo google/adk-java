@@ -30,6 +30,7 @@ import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -130,9 +131,9 @@ public class FirestoreMemoryService implements BaseMemoryService {
   private Set<String> extractKeywords(String text) {
     Set<String> keywords = new HashSet<>();
     if (text != null && !text.isEmpty()) {
-      Matcher matcher = WORD_PATTERN.matcher(text.toLowerCase(Locale.ROOT));
+      Matcher matcher = WORD_PATTERN.matcher(Normalizer.normalize(text, Normalizer.Form.NFC));
       while (matcher.find()) {
-        String word = matcher.group();
+        String word = matcher.group().toLowerCase(Locale.ROOT);
         if (!Constants.STOP_WORDS.contains(word)) {
           keywords.add(word);
         }

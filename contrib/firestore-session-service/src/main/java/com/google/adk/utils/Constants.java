@@ -64,8 +64,11 @@ public class Constants {
   /** Stop words for keyword extraction, loaded from properties. */
   public static final Set<String> STOP_WORDS = FirestoreProperties.getInstance().getStopWords();
 
-  /** Pattern to match words for keyword extraction. */
-  public static final Pattern WORD_PATTERN = Pattern.compile("[A-Za-z]+");
+  /** Letter runs used for both indexing and querying Firestore memory. */
+  public static final Pattern WORD_PATTERN =
+      // Keep combining marks with their letters and preserve the Redis keyword in 我用Redis.
+      // Possessive runs avoid recursive backtracking on long, unspaced text.
+      Pattern.compile("(?:\\p{IsLatin}\\p{M}*)++|(?:[\\p{L}&&[^\\p{IsLatin}]]\\p{M}*)++");
 
   /** root collection name fof firestore */
   public static final String ROOT_COLLECTION_NAME =
