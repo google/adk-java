@@ -34,10 +34,12 @@ import com.google.adk.models.LlmResponse;
 import com.google.adk.testing.TestLlm;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.AudioTranscriptionConfig;
+import com.google.genai.types.AutomaticActivityDetection;
 import com.google.genai.types.AvatarConfig;
 import com.google.genai.types.CustomizedAvatar;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.Modality;
+import com.google.genai.types.RealtimeInputConfig;
 import com.google.genai.types.Schema;
 import com.google.genai.types.SpeechConfig;
 import com.google.genai.types.VoiceConfig;
@@ -100,6 +102,7 @@ public final class BasicTest {
         .isNotEqualTo(TEST_GEN_CONFIG.temperature());
     assertThat(updatedRequest.liveConnectConfig()).isNotNull();
     assertThat(updatedRequest.liveConnectConfig().responseModalities().get()).isEmpty();
+    assertThat(updatedRequest.liveConnectConfig().realtimeInputConfig()).isEmpty();
     assertThat(result.events()).isEmpty();
   }
 
@@ -284,6 +287,28 @@ public final class BasicTest {
     assertThat(updatedRequest.liveConnectConfig().inputAudioTranscription())
         .hasValue(TEST_AUDIO_TRANSCRIPTION_CONFIG);
     assertThat(result.events()).isEmpty();
+  }
+
+  @Test
+  public void processRequest_buildsLiveConnectConfigFromRunConfig_realtimeInputConfig() {
+    RealtimeInputConfig realtimeInputConfig =
+        RealtimeInputConfig.builder()
+            .automaticActivityDetection(
+                AutomaticActivityDetection.builder().silenceDurationMs(500).build())
+            .build();
+    RunConfig runConfig =
+        RunConfig.builder()
+            .streamingMode(RunConfig.StreamingMode.BIDI)
+            .realtimeInputConfig(realtimeInputConfig)
+            .build();
+
+    RequestProcessingResult result =
+        basicProcessor
+            .processRequest(createInvocationContext(testAgent, runConfig), initialRequest)
+            .blockingGet();
+
+    assertThat(result.updatedRequest().liveConnectConfig().realtimeInputConfig())
+        .hasValue(realtimeInputConfig);
   }
 
   @Test
