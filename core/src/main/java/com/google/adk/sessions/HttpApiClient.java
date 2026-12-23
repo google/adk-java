@@ -40,8 +40,12 @@ public class HttpApiClient extends ApiClient {
     super(apiKey, httpOptions);
   }
 
-  /** Constructs an ApiClient for Vertex AI APIs. */
-  HttpApiClient(
+  /**
+   * Constructs an ApiClient for Vertex AI APIs.
+   *
+   * <p>This constructor is only for use by Agent Development Kit.
+   */
+  public HttpApiClient(
       @Nullable String project,
       @Nullable String location,
       @Nullable GoogleCredentials credentials,
