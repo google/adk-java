@@ -34,6 +34,7 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Observable;
 import io.reactivex.rxjava3.core.Single;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -151,28 +152,27 @@ public final class LoadArtifactsTool extends BaseTool {
       return Completable.complete();
     }
 
-    return Iterables.getLast(currentContents)
-        .parts()
-        .filter(partsList -> !partsList.isEmpty())
-        .flatMap(partsList -> partsList.get(0).functionResponse())
-        .filter(fr -> Objects.equals(fr.name().orElse(null), "load_artifacts"))
-        .flatMap(FunctionResponse::response)
-        .flatMap(responseMap -> Optional.ofNullable(responseMap.get("artifact_names")))
-        .filter(obj -> obj instanceof List)
-        .map(obj -> (List<?>) obj)
-        .filter(list -> !list.isEmpty())
-        .map(
-            artifactNamesRaw -> {
-              @SuppressWarnings("unchecked")
-              List<String> artifactNamesToLoad = (List<String>) artifactNamesRaw;
+    // Parallel function calls are answered in one content, so the load_artifacts response can be
+    // any of its parts, as in adk-python.
+    List<String> artifactNamesToLoad = new ArrayList<>();
+    for (Part part : Iterables.getLast(currentContents).parts().orElse(ImmutableList.of())) {
+      part.functionResponse()
+          .filter(fr -> Objects.equals(fr.name().orElse(null), "load_artifacts"))
+          .flatMap(FunctionResponse::response)
+          .flatMap(responseMap -> Optional.ofNullable(responseMap.get("artifact_names")))
+          .filter(obj -> obj instanceof List)
+          .ifPresent(
+              artifactNamesRaw -> {
+                @SuppressWarnings("unchecked")
+                List<String> artifactNames = (List<String>) artifactNamesRaw;
+                artifactNamesToLoad.addAll(artifactNames);
+              });
+    }
 
-              return Observable.fromIterable(artifactNamesToLoad)
-                  .flatMapCompletable(
-                      artifactName ->
-                          loadAndAppendIndividualArtifact(
-                              llmRequestBuilder, toolContext, artifactName));
-            })
-        .orElse(Completable.complete());
+    return Observable.fromIterable(artifactNamesToLoad)
+        .concatMapCompletable(
+            artifactName ->
+                loadAndAppendIndividualArtifact(llmRequestBuilder, toolContext, artifactName));
   }
 
   private Completable loadAndAppendIndividualArtifact(
