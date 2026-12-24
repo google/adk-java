@@ -73,6 +73,7 @@ public final class LocalSkillSource extends AbstractSkillSource<Path> {
               try (Stream<Path> paths = Files.walk(resourceDir)) {
                 return paths
                     .filter(Files::isRegularFile)
+                    .filter(path -> isWithinRealPath(skillDir, path))
                     .map(skillDir::relativize)
                     // Join the path's name elements with '/' on every OS, not the platform
                     // separator, to match ClassPathSkillSource and InMemorySkillSource.
@@ -101,6 +102,7 @@ public final class LocalSkillSource extends AbstractSkillSource<Path> {
                         SKILL_LOAD_ERROR,
                         t)))
         .filter(Files::isDirectory)
+        .filter(dir -> isWithinRealPath(skillsBasePath, dir))
         .mapOptional(this::findSkillMd)
         .map(skillMd -> new SkillMdPath<>(skillMd.getParent().getFileName().toString(), skillMd));
   }
@@ -141,6 +143,9 @@ public final class LocalSkillSource extends AbstractSkillSource<Path> {
 
   @Override
   protected ReadableByteChannel openChannel(Path path) throws IOException {
+    if (!isWithinRealPath(skillsBasePath, path)) {
+      throw new IOException("Path escapes skills base directory: " + path);
+    }
     return Files.newByteChannel(path);
   }
 
@@ -159,13 +164,42 @@ public final class LocalSkillSource extends AbstractSkillSource<Path> {
           "Path traversal detected; component must not escape its base directory: " + component,
           errorCode);
     }
+    // The lexical check above does not follow symbolic links. Resolve the nearest existing
+    // ancestor of both paths so a link inside the base cannot point outside it, while a path
+    // that does not exist yet still gets the usual not-found handling from the caller.
+    Path existingBase = nearestExistingPath(normalizedBase);
+    Path existingResolved = nearestExistingPath(resolved);
+    if (existingBase == null
+        || existingResolved == null
+        || !isWithinRealPath(existingBase, existingResolved)) {
+      throw new SkillSourceException(
+          "Path traversal detected; component must not escape its base directory: " + component,
+          errorCode);
+    }
     return resolved;
   }
 
+  private static boolean isWithinRealPath(Path base, Path path) {
+    try {
+      return path.toRealPath().startsWith(base.toRealPath());
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  private static Path nearestExistingPath(Path path) {
+    Path current = path;
+    while (current != null && !Files.exists(current) && !Files.isSymbolicLink(current)) {
+      current = current.getParent();
+    }
+    return current;
+  }
+
   private Optional<Path> findSkillMd(Path dir) {
-    return Optional.of(dir.resolve("SKILL.md"))
+    return Stream.of(dir.resolve("SKILL.md"), dir.resolve("skill.md"))
         .filter(Files::exists)
-        .or(() -> Optional.of(dir.resolve("skill.md")))
-        .filter(Files::exists);
+        .filter(skillMd -> isWithinRealPath(dir, skillMd))
+        .filter(skillMd -> isWithinRealPath(skillsBasePath, skillMd))
+        .findFirst();
   }
 }
