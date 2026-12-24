@@ -62,6 +62,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -238,18 +239,18 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
             : Single.just(false);
 
     Runner runner = runnerBuilder.build();
+    AtomicBoolean skipped = new AtomicBoolean(false);
     taskDisposables.add(
         skipExecution
             .flatMapPublisher(
                 skip -> {
                   if (skip) {
+                    skipped.set(true);
                     cancel(ctx, eventQueue);
                     return Flowable.empty();
                   }
                   return Maybe.defer(
-                          () -> {
-                            return prepareSession(ctx, runner.appName(), runner.sessionService());
-                          })
+                          () -> prepareSession(ctx, runner.appName(), runner.sessionService()))
                       .flatMapPublisher(
                           session -> {
                             updater.startWork();
@@ -261,15 +262,17 @@ public class AgentExecutor implements io.a2a.server.agentexecution.AgentExecutor
                           });
                 })
             .concatMap(
-                event -> {
-                  return p.process(event, ctx, agentExecutorConfig.afterEventCallback(), eventQueue)
-                      .toFlowable();
-                })
+                event ->
+                    p.process(event, ctx, agentExecutorConfig.afterEventCallback(), eventQueue)
+                        .toFlowable())
             // Ignore all events from the runner, since they are already processed.
             .ignoreElements()
             .materialize()
             .flatMapCompletable(
-                notification -> handleExecutionEnd(ctx, notification.getError(), eventQueue))
+                notification ->
+                    skipped.get()
+                        ? Completable.complete()
+                        : handleExecutionEnd(ctx, notification.getError(), eventQueue))
             .doFinally(() -> cleanupTask(ctx.getTaskId()))
             .subscribe(
                 () -> {},

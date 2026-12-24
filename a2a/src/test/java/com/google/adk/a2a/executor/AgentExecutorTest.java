@@ -73,11 +73,14 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.schedulers.Schedulers;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
 import org.junit.Before;
 import org.junit.Test;
@@ -227,6 +230,63 @@ public final class AgentExecutorTest {
             .findFirst();
 
     assertThat(artifactEvent).isEmpty();
+
+    List<TaskState> states =
+        enqueuedEvents.stream()
+            .filter(e -> e instanceof TaskStatusUpdateEvent)
+            .map(e -> ((TaskStatusUpdateEvent) e).getStatus().state())
+            .toList();
+    assertThat(states).containsExactly(TaskState.SUBMITTED, TaskState.CANCELED).inOrder();
+  }
+
+  @Test
+  public void execute_withAsyncBeforeExecuteCallback_skipsExecutionWithoutCompletedState()
+      throws Exception {
+    CountDownLatch latch = new CountDownLatch(1);
+    Callbacks.BeforeExecuteCallback callback =
+        ctx ->
+            Single.fromCallable(
+                    () -> {
+                      latch.countDown();
+                      return true;
+                    })
+                .subscribeOn(Schedulers.io());
+
+    AgentExecutorConfig config =
+        AgentExecutorConfig.builder().beforeExecuteCallback(callback).build();
+
+    AgentExecutor executor =
+        new AgentExecutor.Builder()
+            .agentExecutorConfig(config)
+            .app(App.builder().name("test_app").rootAgent(testAgent).build())
+            .sessionService(new InMemorySessionService())
+            .artifactService(new InMemoryArtifactService())
+            .build();
+
+    RequestContext ctx = createRequestContext();
+    executor.execute(ctx, eventQueue);
+
+    assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+    // Wait briefly for reactive downstream completion after callback emits.
+    long deadline = System.currentTimeMillis() + 2000;
+    while (System.currentTimeMillis() < deadline) {
+      boolean hasCanceled =
+          enqueuedEvents.stream()
+              .filter(e -> e instanceof TaskStatusUpdateEvent)
+              .map(e -> ((TaskStatusUpdateEvent) e).getStatus().state())
+              .anyMatch(state -> state == TaskState.CANCELED);
+      if (hasCanceled) {
+        break;
+      }
+      Thread.sleep(20);
+    }
+
+    List<TaskState> states =
+        enqueuedEvents.stream()
+            .filter(e -> e instanceof TaskStatusUpdateEvent)
+            .map(e -> ((TaskStatusUpdateEvent) e).getStatus().state())
+            .toList();
+    assertThat(states).containsExactly(TaskState.SUBMITTED, TaskState.CANCELED).inOrder();
   }
 
   @Test
