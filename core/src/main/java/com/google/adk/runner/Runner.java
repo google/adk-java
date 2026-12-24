@@ -63,7 +63,6 @@ import com.google.adk.telemetry.Tracing;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.utils.CollectionUtils;
-import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.NodeRunner;
@@ -77,7 +76,6 @@ import com.google.common.collect.MapMaker;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.AudioTranscriptionConfig;
 import com.google.genai.types.Content;
-import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Modality;
 import com.google.genai.types.Part;
@@ -97,7 +95,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -618,8 +615,7 @@ public class Runner {
     List<Completable> completables = new ArrayList<>();
     completables.add(agent.close());
     if (node != null) {
-      Set<BaseAgent> nodeAgents = new LinkedHashSet<>();
-      collectAgents(node, nodeAgents);
+      ImmutableSet<BaseAgent> nodeAgents = NodeRunner.agentsIn(node);
       // Closing an agent closes its sub-agents, so skip agents whose ancestor is closed here.
       nodeAgents.stream()
           .filter(nodeAgent -> !hasAncestorIn(nodeAgent, nodeAgents))
@@ -627,18 +623,6 @@ public class Runner {
     }
     completables.add(this.pluginManager.close());
     return Completable.mergeDelayError(completables);
-  }
-
-  /** Adds the agents that {@code node} runs, through its own graph and nested workflows. */
-  private static void collectAgents(Node node, Set<BaseAgent> agents) {
-    if (node instanceof BaseAgent agent) {
-      agents.add(agent);
-    } else if (node instanceof Workflow workflow) {
-      for (Edge edge : workflow.edges()) {
-        collectAgents(edge.from(), agents);
-        collectAgents(edge.to(), agents);
-      }
-    }
   }
 
   /** Returns whether {@code agents} contains an ancestor of {@code agent}. */
@@ -1794,17 +1778,18 @@ public class Runner {
   }
 
   /**
-   * Returns the newest session event with a call that a function response in {@code newMessage}
-   * answers, which gives the invocation the message resumes.
+   * Returns the session event with a call that a function response in {@code newMessage} answers,
+   * preferring an unanswered long-running call within the newest matching invocation.
    */
   private static Optional<Event> matchingFunctionCallEvent(Session session, Content newMessage) {
-    return newestCallEvent(session, functionResponseIds(newMessage));
+    return Functions.findMatchingFunctionCallEvent(
+        session.immutableEvents(), functionResponseIds(newMessage));
   }
 
   /**
-   * Returns the newest event whose function call the first function response in {@code message}
-   * answers, as Python's {@code find_matching_function_call} does; the answer event takes its
-   * branch and isolation scope.
+   * Returns the event whose function call the first function response in {@code message} answers,
+   * preferring an unanswered long-running call within the newest matching invocation; the answer
+   * event takes its branch and isolation scope.
    */
   private static Optional<Event> callAnsweredFirst(Session session, Content message) {
     return message.parts().stream()
@@ -1814,23 +1799,9 @@ public class Runner {
         .findFirst()
         .flatMap(FunctionResponse::id)
         .filter(id -> !id.isEmpty())
-        .flatMap(id -> newestCallEvent(session, ImmutableSet.of(id)));
-  }
-
-  /** Returns the newest session event with a function call whose ID is in {@code callIds}. */
-  private static Optional<Event> newestCallEvent(Session session, Set<String> callIds) {
-    if (callIds.isEmpty()) {
-      return Optional.empty();
-    }
-    ImmutableList<Event> events = session.immutableEvents();
-    for (int i = events.size() - 1; i >= 0; i--) {
-      Event event = events.get(i);
-      if (event.functionCalls().stream()
-          .anyMatch(call -> call.id().filter(callIds::contains).isPresent())) {
-        return Optional.of(event);
-      }
-    }
-    return Optional.empty();
+        .flatMap(id ->
+            Functions.findMatchingFunctionCallEvent(
+                session.immutableEvents(), ImmutableSet.of(id)));
   }
 
   /**
@@ -1902,23 +1873,25 @@ public class Runner {
     checkArgument(
         !requireFirstId || responses.get(0).id().isPresent(),
         "A function response id is required to resume an invocation.");
-    Set<String> unmatched = functionResponseIds(newMessage);
+    Set<String> responseIds = functionResponseIds(newMessage);
+    int unmatchedCount = 0;
     Set<String> invocationIds = new HashSet<>();
     Set<Optional<String>> scopes = new HashSet<>();
     ImmutableList<Event> events = session.immutableEvents();
-    for (int i = events.size() - 1; i >= 0 && !unmatched.isEmpty(); i--) {
-      Event event = events.get(i);
-      for (FunctionCall call : event.functionCalls()) {
-        if (call.id().filter(unmatched::remove).isPresent()) {
-          invocationIds.add(event.invocationId());
-          scopes.add(event.isolationScope());
-        }
+    for (String id : responseIds) {
+      Optional<Event> callEvent =
+          Functions.findMatchingFunctionCallEvent(events, ImmutableSet.of(id));
+      if (callEvent.isEmpty()) {
+        unmatchedCount++;
+      } else {
+        invocationIds.add(callEvent.get().invocationId());
+        scopes.add(callEvent.get().isolationScope());
       }
     }
     checkArgument(
-        unmatched.isEmpty(),
+        unmatchedCount == 0,
         "No matching function call for %s of the resume message's function responses.",
-        unmatched.size());
+        unmatchedCount);
     checkArgument(
         invocationIds.size() <= 1,
         "The resume message's function responses span %s invocations; all of them must answer the"

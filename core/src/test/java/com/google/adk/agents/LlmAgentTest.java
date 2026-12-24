@@ -63,6 +63,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
+import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Type;
@@ -782,6 +783,26 @@ public final class LlmAgentTest {
     assertThat(config.tools().isPresent()).isFalse();
   }
 
+  @Test
+  public void run_withExampleToolWithoutExamples_sendsTheSameSystemInstructionAsWithoutIt() {
+    Optional<Content> withTool =
+        runAndGetSystemInstruction(ImmutableList.of(ExampleTool.builder().build()));
+    Optional<Content> withoutTool = runAndGetSystemInstruction(ImmutableList.of());
+
+    assertThat(withTool).isEqualTo(withoutTool);
+  }
+
+  private static Optional<Content> runAndGetSystemInstruction(ImmutableList<BaseTool> tools) {
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("done"));
+    LlmAgent agent = createTestAgentBuilder(testLlm).instruction("Be brief.").tools(tools).build();
+
+    var unused = agent.runAsync(createInvocationContext(agent)).toList().blockingGet();
+
+    return getOnlyElement(testLlm.getRequests())
+        .config()
+        .flatMap(GenerateContentConfig::systemInstruction);
+  }
+
   private static String runWithFunctionCallExampleAndGetSystemInstruction(String modelName) {
     ExampleTool tool =
         ExampleTool.builder()
@@ -888,6 +909,34 @@ public final class LlmAgentTest {
             End few-shot
             <EXAMPLES>\
             """);
+  }
+
+  @Test
+  public void run_withExampleTool_userMessageStartingWithAttachment_appendsExamples() {
+    ExampleTool tool =
+        ExampleTool.builder()
+            .addExample(
+                Example.builder()
+                    .input(Content.fromParts(Part.fromText("qin")))
+                    .output(
+                        ImmutableList.of(
+                            Content.builder().role("model").parts(Part.fromText("qout")).build()))
+                    .build())
+            .build();
+    TestLlm testLlm = createTestLlm(createTextLlmResponse("done"));
+    LlmAgent agent = createTestAgentBuilder(testLlm).tools(tool).build();
+    InvocationContext invocationContext =
+        createInvocationContext(agent).toBuilder()
+            .userContent(
+                Content.fromParts(
+                    Part.fromBytes(new byte[] {1, 2, 3}, "application/pdf"),
+                    Part.fromText("Summarize this document")))
+            .build();
+
+    var unused = agent.runAsync(invocationContext).toList().blockingGet();
+
+    assertThat(String.join("\n", getOnlyElement(testLlm.getRequests()).getSystemInstructions()))
+        .contains("[user]\nqin\n[model]\nqout\n");
   }
 
   // ---- Resumability: resume into a transferred sub-agent (ResumableLlmAgentTest parity). ----

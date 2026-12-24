@@ -155,6 +155,8 @@ class PluginState {
   private final AtomicLong droppedAfterFinalize = new AtomicLong();
   // Rows dropped because the live-writer permit cap was exhausted (sustained Storage outage).
   private final AtomicLong droppedWriterPermitExhausted = new AtomicLong();
+  // Rows whose content failed to parse and fell back to the "[CONTENT_PARSE_FAILED]" JSON sentinel.
+  private final AtomicLong contentParseFailed = new AtomicLong();
   private final Semaphore writerPermits = new Semaphore(MAX_LIVE_WRITERS);
   // Cleanup owners for admitted writers, registered BEFORE StreamWriter construction so a writer
   // can never exist without an owner (a construction/startup failure or a plugin close racing
@@ -748,11 +750,17 @@ class PluginState {
     droppedShutdownTimeout.addAndGet(stats.getOrDefault("shutdown_timeout", 0L));
   }
 
+  void recordContentParseFailed() {
+    contentParseFailed.incrementAndGet();
+  }
+
   /**
    * Aggregated dropped-row counters across closed and still-live BatchProcessors, plus rows lost
    * before a processor existed ({@code writer_create_error}) or after their invocation was
-   * finalized ({@code late_after_finalize}). Non-zero values indicate analytics rows that never
-   * reached BigQuery.
+   * finalized ({@code late_after_finalize}), and {@code content_parse_failed}. Non-zero values for
+   * the drop counters indicate analytics rows that never reached BigQuery, whereas {@code
+   * content_parse_failed} counts rows whose content failed to parse and were still written with the
+   * {@code "[CONTENT_PARSE_FAILED]"} sentinel.
    */
   ImmutableMap<String, Long> getDropStats() {
     long queueFull = droppedQueueFull.get();
@@ -777,6 +785,7 @@ class PluginState {
         .put("writer_permit_exhausted", droppedWriterPermitExhausted.get())
         .put("writer_create_error", droppedWriterCreateError.get())
         .put("late_after_finalize", droppedAfterFinalize.get())
+        .put("content_parse_failed", contentParseFailed.get())
         .buildOrThrow();
   }
 

@@ -16,6 +16,7 @@
 
 package com.google.adk.flows.llmflows;
 
+import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 
@@ -27,6 +28,7 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.Role;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
+import com.google.adk.annotations.Experimental;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
@@ -39,6 +41,7 @@ import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.ToolContext;
 import com.google.adk.tools.computeruse.ComputerUseTool;
+import com.google.adk.workflow.NodeInfo;
 import com.google.adk.workflow.NodeRunner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -68,6 +71,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -219,7 +223,7 @@ public final class Functions {
           }
           var mergedEvent = maybeMergedEvent.get();
 
-          if (events.size() > 1) {
+          if (events.size() > 1 && !mergedEvent.functionResponses().isEmpty()) {
             return Maybe.just(mergedEvent)
                 .compose(
                     Tracing.<Event>trace("execute_tool (merged)")
@@ -488,29 +492,238 @@ public final class Functions {
   }
 
   /**
-   * Returns the most recent function-call event whose call id matches a function response in the
-   * last event, or empty. Mirrors Python ADK's {@code find_matching_function_call}.
+   * Returns the function-call event whose call id matches a function response in the last event, or
+   * empty. Prefers calls matching the last event's branch, workflow node path, and invocation (or
+   * the newest matching invocation), then an unanswered long-running call within it, falling back
+   * to the newest matching call.
    */
   public static Optional<Event> findMatchingFunctionCallEvent(List<Event> events) {
     if (events.isEmpty()) {
       return Optional.empty();
     }
+    Event last = Iterables.getLast(events);
     Set<String> responseIds = new HashSet<>();
-    for (FunctionResponse functionResponse : Iterables.getLast(events).functionResponses()) {
+    for (FunctionResponse functionResponse : last.functionResponses()) {
       functionResponse.id().ifPresent(responseIds::add);
     }
     if (responseIds.isEmpty()) {
       return Optional.empty();
     }
-    for (int i = events.size() - 2; i >= 0; i--) {
-      Event event = events.get(i);
+    List<Event> prior = events.subList(0, events.size() - 1);
+    String responseInvocationId = nullToEmpty(last.invocationId());
+    String responseBranch = last.branch().orElse("");
+    String responsePath = last.nodeInfo().map(NodeInfo::path).orElse("");
+    return findMatchingFunctionCallEvent(
+        prior, responseIds, responseInvocationId, responseBranch, responsePath);
+  }
+
+  /**
+   * Returns the event in {@code events} whose function call matches any id in {@code callIds},
+   * preferring an unanswered long-running call within the newest matching invocation before falling
+   * back to the newest matching call.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  @Experimental
+  public static Optional<Event> findMatchingFunctionCallEvent(
+      List<Event> events, Set<String> callIds) {
+    return findMatchingFunctionCallEvent(events, callIds, "", "", "");
+  }
+
+  private static Optional<Event> findMatchingFunctionCallEvent(
+      List<Event> events,
+      Set<String> callIds,
+      String targetInvocationId,
+      String targetBranch,
+      String targetPath) {
+    if (events.isEmpty() || callIds.isEmpty()) {
+      return Optional.empty();
+    }
+    List<PendingCall> calls = new ArrayList<>();
+    for (Event event : events) {
+      if (!calls.isEmpty()) {
+        Set<String> pendingConfirmations = event.actions().requestedToolConfirmations().keySet();
+        for (FunctionResponse response : event.functionResponses()) {
+          response
+              .id()
+              .filter(id -> callIds.contains(id) && !pendingConfirmations.contains(id))
+              .ifPresent(id -> markAnsweredCall(calls, event, id));
+        }
+      }
+      Set<String> longRunningIds = event.longRunningToolIds().orElse(ImmutableSet.of());
+      String invocationId = nullToEmpty(event.invocationId());
+      String callBranch = event.branch().orElse("");
+      String callPath = event.nodeInfo().map(NodeInfo::path).orElse("");
       for (FunctionCall functionCall : event.functionCalls()) {
-        if (functionCall.id().isPresent() && responseIds.contains(functionCall.id().get())) {
-          return Optional.of(event);
+        String id = functionCall.id().orElse(null);
+        if (id == null || !callIds.contains(id)) {
+          continue;
+        }
+        calls.add(
+            new PendingCall(
+                event, id, invocationId, callBranch, callPath, longRunningIds.contains(id)));
+      }
+    }
+    if (calls.isEmpty()) {
+      return Optional.empty();
+    }
+    String newestInvocation = newestInvocationInScope(calls, targetBranch, targetPath);
+    Event best = null;
+    int bestRank = Integer.MAX_VALUE;
+    for (int i = calls.size() - 1; i >= 0; i--) {
+      PendingCall call = calls.get(i);
+      int rank =
+          selectionRank(call, targetInvocationId, newestInvocation, targetBranch, targetPath);
+      if (rank < bestRank) {
+        bestRank = rank;
+        best = call.event;
+        if (rank == 0) {
+          break;
         }
       }
     }
-    return Optional.empty();
+    return Optional.ofNullable(best);
+  }
+
+  private static final class PendingCall {
+    final Event event;
+    final String callId;
+    final String invocationId;
+    final String branch;
+    final String nodePath;
+    final boolean isLongRunning;
+    boolean answered;
+
+    PendingCall(
+        Event event,
+        String callId,
+        String invocationId,
+        String branch,
+        String nodePath,
+        boolean isLongRunning) {
+      this.event = event;
+      this.callId = callId;
+      this.invocationId = invocationId;
+      this.branch = branch;
+      this.nodePath = nodePath;
+      this.isLongRunning = isLongRunning;
+    }
+  }
+
+  /**
+   * Marks the single best unanswered call matching {@code responseId} as answered. Agent responses
+   * require an exact invocation, branch, and node-path match; user responses match any call when
+   * their branch or node path is empty and stay in their own invocation once it has emitted a call
+   * in scope.
+   */
+  private static void markAnsweredCall(
+      List<PendingCall> calls, Event responseEvent, String responseId) {
+    boolean isUser = Objects.equals(responseEvent.author(), Role.USER);
+    String responseInvocationId = nullToEmpty(responseEvent.invocationId());
+    String responseBranch = responseEvent.branch().orElse("");
+    String responsePath = responseEvent.nodeInfo().map(NodeInfo::path).orElse("");
+    boolean hasEarlierCallInScope =
+        !responseInvocationId.isEmpty()
+            && hasEarlierCallInInvocation(
+                calls, responseInvocationId, responseId, responseBranch, responsePath);
+    PendingCall best = null;
+    int bestRank = Integer.MAX_VALUE;
+    for (int i = calls.size() - 1; i >= 0; i--) {
+      PendingCall call = calls.get(i);
+      if (call.answered || !call.callId.equals(responseId)) {
+        continue;
+      }
+      boolean sameInvocation = responseInvocationId.equals(call.invocationId);
+      boolean exactBranch = responseBranch.equals(call.branch);
+      boolean exactPath = responsePath.equals(call.nodePath);
+      if (!isUser) {
+        if (sameInvocation && exactBranch && exactPath) {
+          call.answered = true;
+          return;
+        }
+        continue;
+      }
+      if (!sameInvocation && hasEarlierCallInScope) {
+        continue;
+      }
+      if ((!responseBranch.isEmpty() && !exactBranch) || (!responsePath.isEmpty() && !exactPath)) {
+        continue;
+      }
+      // Priority (lower is better): same invocation, long-running call, exact branch, then newest.
+      int rank = (sameInvocation ? 0 : 4) + (call.isLongRunning ? 0 : 2) + (exactBranch ? 0 : 1);
+      if (rank < bestRank) {
+        bestRank = rank;
+        best = call;
+        if (rank == 0) {
+          break;
+        }
+      }
+    }
+    if (best != null) {
+      best.answered = true;
+    }
+  }
+
+  private static boolean hasEarlierCallInInvocation(
+      List<PendingCall> calls,
+      String invocationId,
+      String callId,
+      String responseBranch,
+      String responsePath) {
+    for (PendingCall call : calls) {
+      if (call.callId.equals(callId)
+          && invocationId.equals(call.invocationId)
+          && (responseBranch.isEmpty() || responseBranch.equals(call.branch))
+          && (responsePath.isEmpty() || responsePath.equals(call.nodePath))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns the invocation id of the newest call matching any explicit branch/path filter, or the
+   * newest call overall when none matches that filter.
+   */
+  private static String newestInvocationInScope(
+      List<PendingCall> calls, String targetBranch, String targetPath) {
+    for (int i = calls.size() - 1; i >= 0; i--) {
+      PendingCall call = calls.get(i);
+      if ((targetBranch.isEmpty() || targetBranch.equals(call.branch))
+          && (targetPath.isEmpty() || targetPath.equals(call.nodePath))) {
+        return call.invocationId;
+      }
+    }
+    return calls.get(calls.size() - 1).invocationId;
+  }
+
+  /**
+   * Ranks a candidate call (lower is better): explicit branch/node-path match, then target
+   * invocation (or newest matching invocation when unspecified), then unanswered long-running call;
+   * ties resolve newest-first.
+   */
+  private static int selectionRank(
+      PendingCall call,
+      String targetInvocationId,
+      String newestInvocation,
+      String targetBranch,
+      String targetPath) {
+    boolean matchesExplicitScope =
+        (targetBranch.isEmpty() || targetBranch.equals(call.branch))
+            && (targetPath.isEmpty() || targetPath.equals(call.nodePath));
+    String preferredInvocation =
+        targetInvocationId.isEmpty() ? newestInvocation : targetInvocationId;
+    int invocationTier;
+    if (preferredInvocation.equals(call.invocationId)) {
+      invocationTier = 0;
+    } else if (newestInvocation.equals(call.invocationId)) {
+      invocationTier = 1;
+    } else {
+      invocationTier = 2;
+    }
+    boolean unansweredLongRunning = call.isLongRunning && !call.answered;
+    int scopeTier = (matchesExplicitScope ? 0 : 3) + invocationTier;
+    return scopeTier * 2 + (unansweredLongRunning ? 0 : 1);
   }
 
   /**
@@ -585,7 +798,11 @@ public final class Functions {
                   isLive,
                   toolOtelContext)
               .compose(Tracing.withContext(toolOtelContext))
-              .doOnSuccess(event -> toolExecution.context().setFunctionResponseEvent(event))
+              .doOnSuccess(event -> {
+                if (!event.functionResponses().isEmpty()) {
+                  toolExecution.context().setFunctionResponseEvent(event);
+                }
+              })
               // A child node waiting on the user pauses the tool call rather than failing it.
               .doOnError(error -> {
                 if (!NodeRunner.isWaitSignal(error)) {
@@ -645,12 +862,9 @@ public final class Functions {
               .flatMapMaybe(finalOptionalResult -> {
                 Map<String, Object> finalFunctionResult = finalOptionalResult.orElse(null);
                 boolean hasNoResult = finalFunctionResult == null || finalFunctionResult.isEmpty();
-                // A long-running tool with no result yet defers its response, so skip the
-                // function-response event to avoid re-invoking the model with a
-                // placeholder. The empty-map case is included because FunctionTool
-                // coerces an absent return into an empty map.
+                // A pending call answers later, so keep only data deltas; no return maps to {}.
                 if (tool.longRunning() && hasNoResult) {
-                  return Maybe.empty();
+                  return Maybe.fromOptional(buildDataDeltaEvent(toolContext, invocationContext));
                 }
                 Event event =
                     buildResponseEvent(tool, finalFunctionResult, toolContext, invocationContext);
@@ -726,6 +940,7 @@ public final class Functions {
         event.actions().toBuilder()
             .stateDelta(new ConcurrentHashMap<>())
             .artifactDelta(new ConcurrentHashMap<>())
+            .deletedArtifactIds(new HashSet<>())
             .skipSummarization(null)
             .build();
     return actions.equals(new EventActions())
@@ -756,16 +971,18 @@ public final class Functions {
       mergedActionsBuilder.merge(event.actions());
     }
 
-    return Optional.of(
+    Event.Builder mergedEventBuilder =
         Event.builder()
             .id(invocationContext.newUuid())
             .invocationId(baseEvent.invocationId())
             .author(baseEvent.author())
             .branch(baseEvent.branch().orElse(null))
-            .content(Content.builder().role(Role.USER).parts(mergedParts).build())
             .actions(mergedActionsBuilder.build())
-            .timestamp(baseEvent.timestamp())
-            .build());
+            .timestamp(baseEvent.timestamp());
+    if (!mergedParts.isEmpty()) {
+      mergedEventBuilder.content(Content.builder().role(Role.USER).parts(mergedParts).build());
+    }
+    return Optional.of(mergedEventBuilder.build());
   }
 
   private static Maybe<Map<String, Object>> maybeInvokeBeforeToolCall(
@@ -878,6 +1095,35 @@ public final class Functions {
                 e instanceof RuntimeException || NodeRunner.isWaitSignal(e)
                     ? e
                     : new RuntimeException("Failed to call tool: " + tool.name(), e)));
+  }
+
+  /**
+   * Builds a content-less event carrying data deltas from {@code toolContext} for a deferred
+   * long-running tool, or empty if none were recorded.
+   */
+  private static Optional<Event> buildDataDeltaEvent(
+      ToolContext toolContext, InvocationContext invocationContext) {
+    EventActions actions = toolContext.eventActions();
+    if (actions.stateDelta().isEmpty()
+        && actions.artifactDelta().isEmpty()
+        && actions.deletedArtifactIds().isEmpty()) {
+      return Optional.empty();
+    }
+    EventActions dataDeltas =
+        EventActions.builder()
+            .stateDelta(actions.stateDelta())
+            .artifactDelta(actions.artifactDelta())
+            .deletedArtifactIds(new HashSet<>(actions.deletedArtifactIds()))
+            .build();
+    return Optional.of(
+        Event.builder()
+            .id(invocationContext.newUuid())
+            .timestamp(invocationContext.now().toEpochMilli())
+            .invocationId(invocationContext.invocationId())
+            .author(invocationContext.agent().name())
+            .branch(invocationContext.branch().orElse(null))
+            .actions(dataDeltas)
+            .build());
   }
 
   private static Event buildResponseEvent(

@@ -973,6 +973,15 @@ public final class PluginStateTest {
   }
 
   @Test
+  public void recordContentParseFailed_incrementsDropStat() {
+    assertEquals(0L, (long) pluginState.getDropStats().get("content_parse_failed"));
+
+    pluginState.recordContentParseFailed();
+
+    assertEquals(1L, (long) pluginState.getDropStats().get("content_parse_failed"));
+  }
+
+  @Test
   public void constructor_disabledConfig_createsNoWriteClientOrOffloader() throws IOException {
     BigQueryLoggerConfig disabledConfig =
         config.toBuilder().enabled(false).gcsBucketName("test-bucket").build();

@@ -41,6 +41,7 @@ final class JsonFormatter {
   static final String MAX_DEPTH_MESSAGE = "[max depth exceeded]";
   static final String REDACTED_MESSAGE = "[REDACTED]";
   static final String UNSERIALIZABLE_MESSAGE = "[UNSERIALIZABLE]";
+  static final char REPLACEMENT_CHARACTER = '\uFFFD';
   // Guard against unbounded recursion on deeply nested (non-cyclic) payloads.
   static final int MAX_TRUNCATE_DEPTH = 200;
 
@@ -123,7 +124,7 @@ final class JsonFormatter {
       try {
         ObjectNode node = mapper.createObjectNode();
         for (Map.Entry<?, ?> entry : map.entrySet()) {
-          String key = String.valueOf(entry.getKey());
+          String key = replaceUnpairedSurrogates(String.valueOf(entry.getKey()));
           if (isSensitiveKey(key)) {
             node.set(key, mapper.valueToTree(REDACTED_MESSAGE));
             continue;
@@ -200,23 +201,26 @@ final class JsonFormatter {
       boolean isTruncated = false;
       if (node.isTextual()) {
         String text = node.asText();
-        if (Utf8.encodedLength(text) > maxLength) {
-          return TruncationResult.create(mapper.valueToTree(truncate(text, maxLength)), true);
+        String safeText = replaceUnpairedSurrogates(text);
+        if (Utf8.encodedLength(safeText) > maxLength) {
+          return TruncationResult.create(mapper.valueToTree(truncate(safeText, maxLength)), true);
         }
-        return TruncationResult.create(node, false);
+        return TruncationResult.create(
+            safeText.equals(text) ? node : mapper.valueToTree(safeText), false);
       } else if (node.isObject()) {
         ObjectNode newNode = mapper.createObjectNode();
         Set<Map.Entry<String, JsonNode>> properties = node.properties();
         for (Map.Entry<String, JsonNode> entry : properties) {
+          String key = replaceUnpairedSurrogates(entry.getKey());
           // Redact sensitive values without descending into them. Per parity with the
           // Python plugin, redaction does not set the is_truncated flag.
-          if (isSensitiveKey(entry.getKey())) {
-            newNode.set(entry.getKey(), mapper.valueToTree(REDACTED_MESSAGE));
+          if (isSensitiveKey(key)) {
+            newNode.set(key, mapper.valueToTree(REDACTED_MESSAGE));
             continue;
           }
           TruncationResult res =
               recursiveSmartTruncate(entry.getValue(), maxLength, visited, depth + 1);
-          newNode.set(entry.getKey(), res.node());
+          newNode.set(key, res.node());
           isTruncated = isTruncated || res.isTruncated();
         }
         return TruncationResult.create(newNode, isTruncated);
@@ -241,6 +245,7 @@ final class JsonFormatter {
     if (s == null) {
       return TruncationResult.create(mapper.nullNode(), false);
     }
+    s = replaceUnpairedSurrogates(s);
     if (Utf8.encodedLength(s) <= maxLength) {
       return TruncationResult.create(mapper.valueToTree(s), false);
     }
@@ -255,6 +260,7 @@ final class JsonFormatter {
     if (s == null) {
       return null;
     }
+    s = replaceUnpairedSurrogates(s);
     if (Utf8.encodedLength(s) <= budget) {
       return s;
     }
@@ -290,6 +296,40 @@ final class JsonFormatter {
     }
 
     return s.substring(0, charIndex) + suffix;
+  }
+
+  /**
+   * Replaces each unpaired UTF-16 surrogate with U+FFFD.
+   *
+   * <p>Text from models, tools or users can contain a lone surrogate. Such a string is not valid
+   * UTF-8, and {@link Utf8#encodedLength} throws {@link IllegalArgumentException} on it. Valid
+   * surrogate pairs are kept. Returns the same instance when nothing needs to change.
+   */
+  static @Nullable String replaceUnpairedSurrogates(@Nullable String s) {
+    if (s == null) {
+      return null;
+    }
+    StringBuilder sb = null;
+    int length = s.length();
+    for (int i = 0; i < length; i++) {
+      char c = s.charAt(i);
+      if (Character.isHighSurrogate(c)
+          && i + 1 < length
+          && Character.isLowSurrogate(s.charAt(i + 1))) {
+        if (sb != null) {
+          sb.append(c).append(s.charAt(i + 1));
+        }
+        i++;
+      } else if (Character.isSurrogate(c)) {
+        if (sb == null) {
+          sb = new StringBuilder(length).append(s, 0, i);
+        }
+        sb.append(REPLACEMENT_CHARACTER);
+      } else if (sb != null) {
+        sb.append(c);
+      }
+    }
+    return sb == null ? s : sb.toString();
   }
 
   /** Converts a JsonNode to a standard Java object (Map, List, etc.). */

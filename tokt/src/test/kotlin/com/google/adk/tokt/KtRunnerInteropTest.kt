@@ -85,6 +85,9 @@ import com.google.adk.kt.types.FunctionCallingConfig as KtFunctionCallingConfig
 import com.google.adk.kt.types.FunctionCallingConfigMode as KtFunctionCallingConfigMode
 import com.google.adk.kt.types.FunctionDeclaration as KtFunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse as KtFunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob as KtFunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData as KtFunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart as KtFunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling as KtFunctionResponseScheduling
 import com.google.adk.kt.types.GenerateContentConfig as KtConfig
 import com.google.adk.kt.types.GenerationConfigRoutingConfig as KtRoutingConfig
@@ -215,6 +218,9 @@ import com.google.genai.types.FunctionCall as GenaiFunctionCall
 import com.google.genai.types.FunctionCallingConfig as GenaiFunctionCallingConfig
 import com.google.genai.types.FunctionDeclaration as GenaiFunctionDeclaration
 import com.google.genai.types.FunctionResponse as GenaiFunctionResponse
+import com.google.genai.types.FunctionResponseBlob as GenaiFunctionResponseBlob
+import com.google.genai.types.FunctionResponseFileData as GenaiFunctionResponseFileData
+import com.google.genai.types.FunctionResponsePart as GenaiFunctionResponsePart
 import com.google.genai.types.GenerateContentConfig as GenaiGenerateContentConfig
 import com.google.genai.types.GenerateContentResponseUsageMetadata as GenaiUsageMetadata
 import com.google.genai.types.GroundingChunk as GenaiGroundingChunk
@@ -6695,6 +6701,134 @@ class KtRunnerInteropTest {
   }
 
   @Test
+  fun partCodec_functionResponseMedia_crossesBothWays() {
+    // Media a tool returned beside its response must reach the other side, inline and by URI.
+    val bytes = byteArrayOf(1, 2, 3)
+    val inline =
+      GenaiFunctionResponsePart.builder()
+        .inlineData(
+          GenaiFunctionResponseBlob.builder()
+            .data(bytes)
+            .mimeType("image/png")
+            .displayName("chart")
+            .build()
+        )
+        .build()
+    val byUri =
+      GenaiFunctionResponsePart.builder()
+        .fileData(
+          GenaiFunctionResponseFileData.builder()
+            .fileUri("gs://bucket/report.pdf")
+            .mimeType("application/pdf")
+            .displayName("report")
+            .build()
+        )
+        .build()
+    val javaPart =
+      GenaiPart.builder()
+        .functionResponse(GenaiFunctionResponse.builder().name("f").parts(inline, byUri).build())
+        .build()
+
+    val kt = assertNotNull(PartCodec.fromJavaOrThrow(javaPart).functionResponse)
+    assertEquals(2, kt.parts.size)
+    val ktBlob = assertNotNull(kt.parts[0].inlineData)
+    assertContentEquals(bytes, ktBlob.data)
+    assertEquals("image/png", ktBlob.mimeType)
+    assertEquals("chart", ktBlob.displayName)
+    assertNull(kt.parts[0].fileData)
+    assertEquals(
+      KtFunctionResponseFileData(
+        mimeType = "application/pdf",
+        displayName = "report",
+        fileUri = "gs://bucket/report.pdf",
+      ),
+      kt.parts[1].fileData,
+    )
+    assertNull(kt.parts[1].inlineData)
+
+    val back =
+      assertNotNull(PartCodec.toJavaOrThrow(KtPart(functionResponse = kt)).functionResponse().get())
+    assertEquals(2, back.parts().get().size)
+    val (backInline, backByUri) = back.parts().get()
+    val backBlob = backInline.inlineData().get()
+    assertContentEquals(bytes, backBlob.data().get())
+    assertEquals("image/png", backBlob.mimeType().get())
+    assertEquals("chart", backBlob.displayName().get())
+    assertFalse(backInline.fileData().isPresent)
+    val backFile = backByUri.fileData().get()
+    assertEquals("gs://bucket/report.pdf", backFile.fileUri().get())
+    assertEquals("application/pdf", backFile.mimeType().get())
+    assertEquals("report", backFile.displayName().get())
+    assertFalse(backByUri.inlineData().isPresent)
+  }
+
+  @Test
+  fun partCodec_functionResponseWithoutMedia_carriesNoParts() {
+    val javaPart =
+      GenaiPart.builder()
+        .functionResponse(GenaiFunctionResponse.builder().name("f").build())
+        .build()
+
+    assertEquals(emptyList(), PartCodec.fromJavaOrThrow(javaPart).functionResponse?.parts)
+    val emptyParts =
+      GenaiPart.builder()
+        .functionResponse(GenaiFunctionResponse.builder().name("f").parts(emptyList()).build())
+        .build()
+    assertEquals(emptyList(), PartCodec.fromJavaOrThrow(emptyParts).functionResponse?.parts)
+    // No empty parts list on the Java side, so the response serializes as it did before.
+    assertFalse(
+      PartCodec.toJavaOrThrow(KtPart(functionResponse = KtFunctionResponse(name = "f")))
+        .functionResponse()
+        .get()
+        .parts()
+        .isPresent
+    )
+  }
+
+  @Test
+  fun partCodec_sparseFunctionResponseMedia_crossesBothWays() {
+    // Unset media fields must stay unset both ways, not fail in the genai builders.
+    val bytes = byteArrayOf(1)
+    val javaPart =
+      GenaiPart.builder()
+        .functionResponse(
+          GenaiFunctionResponse.builder()
+            .name("f")
+            .parts(
+              GenaiFunctionResponsePart.builder()
+                .inlineData(GenaiFunctionResponseBlob.builder().data(bytes).build())
+                .build(),
+              GenaiFunctionResponsePart.builder()
+                .fileData(GenaiFunctionResponseFileData.builder().fileUri("gs://b/o").build())
+                .build(),
+              GenaiFunctionResponsePart.builder().build(),
+            )
+            .build()
+        )
+        .build()
+
+    val kt = assertNotNull(PartCodec.fromJavaOrThrow(javaPart).functionResponse)
+    assertEquals(
+      listOf(
+        KtFunctionResponsePart(inlineData = KtFunctionResponseBlob(data = bytes)),
+        KtFunctionResponsePart(fileData = KtFunctionResponseFileData(fileUri = "gs://b/o")),
+        KtFunctionResponsePart(),
+      ),
+      kt.parts,
+    )
+
+    val (blobOnly, uriOnly, empty) =
+      PartCodec.toJavaOrThrow(KtPart(functionResponse = kt)).functionResponse().get().parts().get()
+    val backBlob = blobOnly.inlineData().get()
+    assertContentEquals(bytes, backBlob.data().get())
+    assertFalse(backBlob.mimeType().isPresent)
+    val backFile = uriOnly.fileData().get()
+    assertEquals("gs://b/o", backFile.fileUri().get())
+    assertFalse(backFile.mimeType().isPresent)
+    assertFalse(empty.inlineData().isPresent || empty.fileData().isPresent)
+  }
+
+  @Test
   fun partCodec_functionResponseScheduling_unknownValue_mapsToUnspecified() {
     val part =
       GenaiPart.builder()
@@ -6772,6 +6906,53 @@ class KtRunnerInteropTest {
         "the tool's function response in a later request",
       )
     assertEquals("SILENT", response.scheduling().getOrNull()?.toString())
+  }
+
+  @Test
+  fun ktRunner_functionResponseMediaInHistory_reachesTheJavaModel() = runBlocking {
+    // Media a tool returned, stored with its function response, must reach the Java model.
+    val bytes = byteArrayOf(1, 2, 3)
+    val model = SequentialJavaModel(listOf(modelText("done")))
+    val agent = KtLlmAgent(name = "a", model = JavaAdkToKt.asKtModel(model))
+    val runner = KtInMemoryRunner(app = KtApp(appName = "app", rootAgent = agent))
+    val session = runner.sessionService.createSession(KtSessionKey("app", "u", "s"))
+    val call = KtPart(functionCall = KtFunctionCall(name = "render", id = "c1"))
+    val answer =
+      KtPart(
+        functionResponse =
+          KtFunctionResponse(
+            name = "render",
+            id = "c1",
+            response = mapOf("status" to "rendered"),
+            parts =
+              listOf(
+                KtFunctionResponsePart(
+                  inlineData = KtFunctionResponseBlob(mimeType = "image/png", data = bytes)
+                )
+              ),
+          )
+      )
+    for (event in
+      listOf(
+        KtEvent(author = "a", content = KtContent(role = "model", parts = listOf(call))),
+        KtEvent(author = "user", content = KtContent(role = "user", parts = listOf(answer))),
+      )) {
+      val unused = runner.sessionService.appendEvent(session, event)
+    }
+
+    runner.turn()
+
+    val response =
+      assertNotNull(
+        model.requests
+          .flatMap { it.contents() }
+          .flatMap { it.parts().getOrNull().orEmpty() }
+          .firstNotNullOfOrNull { it.functionResponse().getOrNull() },
+        "the stored function response in the request",
+      )
+    val media = assertNotNull(response.parts().getOrNull()?.singleOrNull()?.inlineData()?.get())
+    assertEquals("image/png", media.mimeType().getOrNull())
+    assertContentEquals(bytes, media.data().getOrNull())
   }
 
   @Test

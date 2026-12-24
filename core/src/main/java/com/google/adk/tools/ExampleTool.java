@@ -17,6 +17,7 @@
 package com.google.adk.tools;
 
 import static com.google.common.base.Strings.isNullOrEmpty;
+import static java.util.stream.Collectors.joining;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.adk.agents.ConfigAgentUtils.ConfigurationException;
@@ -26,12 +27,16 @@ import com.google.adk.examples.ExampleUtils;
 import com.google.adk.models.LlmRequest;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.genai.types.Content;
+import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A tool that injects (few-shot) examples into the outgoing LLM request as system instructions.
@@ -45,6 +50,8 @@ import java.util.Optional;
  * </ul>
  */
 public final class ExampleTool extends BaseTool {
+
+  private static final Logger logger = LoggerFactory.getLogger(ExampleTool.class);
 
   private final Optional<BaseExampleProvider> exampleProvider;
   private final List<Example> examples;
@@ -63,21 +70,29 @@ public final class ExampleTool extends BaseTool {
   @Override
   public Completable processLlmRequest(
       LlmRequest.Builder llmRequestBuilder, ToolContext toolContext) {
-    // Do not add anything if no user text
+    List<Part> parts = toolContext.userContent().flatMap(Content::parts).orElse(ImmutableList.of());
+    if (parts.isEmpty()) {
+      return Completable.complete();
+    }
     String query =
-        toolContext
-            .userContent()
-            .flatMap(content -> content.parts().flatMap(parts -> parts.stream().findFirst()))
-            .flatMap(part -> part.text())
-            .orElse("");
-    if (query.isEmpty()) {
+        parts.stream()
+            .filter(part -> !part.thought().orElse(false))
+            .flatMap(part -> part.text().stream())
+            .filter(text -> !text.isEmpty())
+            .collect(joining(" "));
+    // A static list needs no query; a provider has nothing to search for without one.
+    if (query.isEmpty() && exampleProvider.isPresent()) {
       return Completable.complete();
     }
 
     BaseExampleProvider provider = exampleProvider.orElse(unusedQuery -> examples);
     String model = llmRequestBuilder.build().model().orElse(null);
-    llmRequestBuilder.appendInstructions(
-        ImmutableList.of(ExampleUtils.buildExampleSi(provider, query, model)));
+    String exampleText = ExampleUtils.buildExampleSi(provider, query, model);
+    if (exampleText.isEmpty()) {
+      logger.debug("No few-shot examples; nothing added to the request.");
+      return Completable.complete();
+    }
+    llmRequestBuilder.appendInstructions(ImmutableList.of(exampleText));
     // Delegate to BaseTool to keep any declaration bookkeeping (none for this tool)
     return super.processLlmRequest(llmRequestBuilder, toolContext);
   }

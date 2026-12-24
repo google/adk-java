@@ -264,6 +264,82 @@ public class JsonFormatterTest {
   }
 
   @Test
+  public void truncate_withLoneSurrogate_replacesItAndKeepsByteBudget() {
+    String withLoneSurrogate = "ab\uD800cd";
+
+    assertEquals("ab\uFFFDcd", JsonFormatter.truncate(withLoneSurrogate, 100));
+    // U+FFFD takes 3 bytes in UTF-8: "ab" (2) + U+FFFD (3) + "cd" (2) = 7 bytes.
+    assertEquals("ab\uFFFDcd", JsonFormatter.truncate(withLoneSurrogate, 7));
+  }
+
+  @Test
+  public void truncateWithStatus_withLoneSurrogate_doesNotThrow() {
+    JsonFormatter.TruncationResult result = JsonFormatter.truncateWithStatus("x\uDBFF", 100);
+
+    assertEquals("x\uFFFD", result.node().asText());
+    assertFalse(result.isTruncated());
+  }
+
+  @Test
+  public void smartTruncate_withLoneSurrogateInNestedValue_replacesIt() {
+    Map<String, Object> input = new HashMap<>();
+    input.put("msg", "bad \uDC00 value");
+    input.put("list", ImmutableList.of("ok", "\uD83D"));
+
+    JsonFormatter.TruncationResult result = JsonFormatter.smartTruncate(input, 100);
+
+    assertEquals("bad \uFFFD value", result.node().get("msg").asText());
+    assertEquals("\uFFFD", result.node().get("list").get(1).asText());
+    assertFalse(result.isTruncated());
+  }
+
+  @Test
+  public void smartTruncate_withLoneSurrogateInObjectKey_sanitizesKeyAndKeepsValidPairs() {
+    Map<String, Object> input = new HashMap<>();
+    input.put("bad\uD800key", "val");
+    input.put("emoji\uD83D\uDE00key", "hi \uD83D\uDE00");
+    input.put("temp:secret\uDC00", "top-secret");
+
+    JsonFormatter.TruncationResult result = JsonFormatter.smartTruncate(input, 100);
+
+    assertEquals("val", result.node().get("bad\uFFFDkey").asText());
+    assertEquals("hi \uD83D\uDE00", result.node().get("emoji\uD83D\uDE00key").asText());
+    assertEquals("[REDACTED]", result.node().get("temp:secret\uFFFD").asText());
+    assertFalse(result.isTruncated());
+  }
+
+  @Test
+  public void redactTree_withLoneSurrogate_replacesIt() {
+    JsonNode result =
+        JsonFormatter.redactTree(
+            ImmutableMap.of(
+                "note", "x\uD800y",
+                "k\uDC00", "v\uD83D\uDE00",
+                "temp:\uD800", "secret"));
+
+    assertEquals("x\uFFFDy", result.get("note").asText());
+    assertEquals("v\uD83D\uDE00", result.get("k\uFFFD").asText());
+    assertEquals("[REDACTED]", result.get("temp:\uFFFD").asText());
+  }
+
+  @Test
+  public void truncate_withValidSurrogatePair_keepsIt() {
+    String emoji = "hi \uD83D\uDE00";
+
+    assertEquals(emoji, JsonFormatter.truncate(emoji, 100));
+    // Budget 18 = "...[truncated]" (14 bytes) + 4 bytes; "hi " is 3 bytes so the 4-byte emoji
+    // must not be split mid-pair when the full string exceeds 18 bytes.
+    assertEquals("hi ...[truncated]", JsonFormatter.truncate(emoji + "0123456789012345", 18));
+  }
+
+  @Test
+  public void replaceUnpairedSurrogates_handlesMixedSequences() {
+    assertEquals(
+        "\uFFFD\uD83D\uDE00", JsonFormatter.replaceUnpairedSurrogates("\uD800\uD83D\uDE00"));
+    assertEquals("\uFFFD\uFFFD", JsonFormatter.replaceUnpairedSurrogates("\uDC00\uD800"));
+  }
+
+  @Test
   public void smartTruncate_withCycle_detectsCycle() {
     ObjectMapper mapper = new ObjectMapper();
     ObjectNode node = mapper.createObjectNode();

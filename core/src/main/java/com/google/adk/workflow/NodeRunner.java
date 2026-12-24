@@ -163,6 +163,28 @@ public final class NodeRunner {
     return error instanceof NodeInterruptedException;
   }
 
+  /**
+   * Returns the agents that {@code node} runs through its own graph, nested workflows and parallel
+   * nodes.
+   *
+   * <p>This method is only for use by Agent Development Kit.
+   */
+  public static ImmutableSet<BaseAgent> agentsIn(Node node) {
+    checkNotNull(node);
+    ImmutableSet.Builder<BaseAgent> agents = ImmutableSet.builder();
+    addAgents(node, agents);
+    return agents.build();
+  }
+
+  private static void addAgents(Node node, ImmutableSet.Builder<BaseAgent> agents) {
+    Node unwrapped = ParallelWorkers.unwrap(node);
+    if (unwrapped instanceof BaseAgent agent) {
+      agents.add(agent);
+    } else if (unwrapped instanceof Workflow workflow) {
+      workflow.graph().ifPresent(graph -> graph.nodes().forEach(child -> addAgents(child, agents)));
+    }
+  }
+
   /** Returns a builder for a runner of one node. */
   static Builder builder() {
     return new Builder();

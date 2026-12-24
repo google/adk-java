@@ -187,9 +187,11 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
   }
 
   /**
-   * Returns aggregated dropped-row counters keyed by reason ({@code queue_full}, {@code
-   * append_error}, {@code serialization_error}). Non-zero values indicate analytics rows that never
-   * reached BigQuery.
+   * Returns aggregated analytics loss and fallback counters keyed by reason (e.g., {@code
+   * queue_full}, {@code append_error}, {@code serialization_error}, {@code content_parse_failed}).
+   * Non-zero values for drop counters indicate analytics rows that never reached BigQuery; {@code
+   * content_parse_failed} counts rows whose content failed to parse and were still written with the
+   * {@code "[CONTENT_PARSE_FAILED]"} sentinel.
    */
   public ImmutableMap<String, Long> getDropStats() {
     return state.getDropStats();
@@ -386,26 +388,25 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
                   content,
                   traceIds.traceId(),
                   traceIds.spanId() != null ? traceIds.spanId() : "no_span")
-              .thenAccept(
-                  parsedContent -> {
-                    row.put(
-                        "content_parts",
-                        config.logMultiModalContent() ? parsedContent.parts() : ImmutableList.of());
-                    row.put("content", parsedContent.content());
-                    row.put("is_truncated", isContentTruncated || parsedContent.isTruncated());
-                  })
-              .exceptionally(
-                  ex -> {
-                    logger.log(
-                        Level.WARNING,
-                        "Failed to parse content for invocation ID: "
-                            + invocationContext.invocationId(),
-                        ex);
-                    row.put("content", "Failed to parse content.");
-                    row.put("content_parts", ImmutableList.of());
-                    row.put("is_truncated", true);
-                    return null;
-                  });
+              .thenAccept(parsedContent -> {
+                row.put(
+                    "content_parts",
+                    config.logMultiModalContent() ? parsedContent.parts() : ImmutableList.of());
+                row.put("content", parsedContent.content());
+                row.put("is_truncated", isContentTruncated || parsedContent.isTruncated());
+              })
+              .exceptionally(ex -> {
+                logger.log(
+                    Level.WARNING,
+                    "Failed to parse content for invocation ID: "
+                        + invocationContext.invocationId(),
+                    ex);
+                state.recordContentParseFailed();
+                row.put("content", "\"[CONTENT_PARSE_FAILED]\"");
+                row.put("content_parts", ImmutableList.of());
+                row.put("is_truncated", true);
+                return null;
+              });
     } else {
       parseFuture = CompletableFuture.completedFuture(null);
     }
