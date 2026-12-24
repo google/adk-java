@@ -78,7 +78,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.After;
@@ -445,7 +445,9 @@ public final class LlmAgentTest {
 
   @Test
   public void resolveModel_withModelName_resolvesFromRegistry() {
-    String modelName = "test-model";
+    // LlmRegistry caches the model it creates for a name for the life of the JVM, so use a name
+    // that no earlier run has resolved.
+    String modelName = "test-model-" + UUID.randomUUID();
     TestLlm testLlm = createTestLlm(LlmResponse.builder().build());
     LlmRegistry.registerLlm(modelName, (unusedName) -> testLlm);
     LlmAgent agent = createTestAgentBuilder(testLlm).model(modelName).build();

@@ -33,12 +33,29 @@ import io.reactivex.rxjava3.core.Flowable;
 import java.util.ArrayList;
 import java.util.Optional;
 import java.util.Set;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public final class ComponentRegistryTest {
+
+  private ComponentRegistry originalRegistry;
+
+  // Tests register components in the global registry; give each test a fresh one so that a test
+  // does not see what an earlier test (or an earlier run of the same test) registered.
+  @Before
+  public void setUp() {
+    originalRegistry = ComponentRegistry.getInstance();
+    ComponentRegistry.setInstance(new ComponentRegistry());
+  }
+
+  @After
+  public void tearDown() {
+    ComponentRegistry.setInstance(originalRegistry);
+  }
 
   @Test
   public void testPreWiredEntries() {
