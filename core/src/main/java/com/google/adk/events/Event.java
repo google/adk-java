@@ -37,13 +37,13 @@ import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Transcription;
-import java.time.InstantSource;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import org.jspecify.annotations.Nullable;
 
+// BEGIN_GENERATED_CODE: Event
 /** Represents an event in a session. */
 @JsonDeserialize(builder = Event.Builder.class)
 public class Event extends JsonBaseModel {
@@ -72,19 +72,9 @@ public class Event extends JsonBaseModel {
   private @Nullable Object output;
   private @Nullable NodeInfo nodeInfo;
   private @Nullable CacheMetadata cacheMetadata;
-
   private long timestamp;
 
   private Event() {}
-
-  /**
-   * Returns a random event id. Agents, tools, and plugins that build events inside an invocation
-   * should use {@code InvocationContext.newUuid()} instead so the id follows its {@link
-   * UuidProvider}.
-   */
-  public static String generateEventId() {
-    return UuidProvider.SYSTEM.newUuid();
-  }
 
   /** The event id. */
   @JsonProperty("id")
@@ -174,29 +164,8 @@ public class Event extends JsonBaseModel {
     return Optional.ofNullable(errorCode);
   }
 
-  @JsonProperty("finishReason")
-  public Optional<FinishReason> finishReason() {
-    return Optional.ofNullable(finishReason);
-  }
-
   public void setErrorCode(@Nullable FinishReason errorCode) {
     this.errorCode = errorCode;
-  }
-
-  /**
-   * Sets the finish reason from an {@link Optional}.
-   *
-   * @deprecated Use {@link #setFinishReason(FinishReason)} with {@code finishReason.orElse(null)}
-   *     instead.
-   */
-  @Deprecated
-  @SuppressWarnings("checkstyle:IllegalType")
-  public void setFinishReason(Optional<FinishReason> finishReason) {
-    this.finishReason = finishReason.orElse(null);
-  }
-
-  public void setFinishReason(@Nullable FinishReason finishReason) {
-    this.finishReason = finishReason;
   }
 
   @JsonProperty("errorMessage")
@@ -206,6 +175,15 @@ public class Event extends JsonBaseModel {
 
   public void setErrorMessage(@Nullable String errorMessage) {
     this.errorMessage = errorMessage;
+  }
+
+  @JsonProperty("finishReason")
+  public Optional<FinishReason> finishReason() {
+    return Optional.ofNullable(finishReason);
+  }
+
+  public void setFinishReason(@Nullable FinishReason finishReason) {
+    this.finishReason = finishReason;
   }
 
   @JsonProperty("usageMetadata")
@@ -243,17 +221,6 @@ public class Event extends JsonBaseModel {
   @JsonProperty("branch")
   public Optional<String> branch() {
     return Optional.ofNullable(branch);
-  }
-
-  /**
-   * Sets the branch for this event.
-   *
-   * <p>Format: agentA.agentB.agentC — shows hierarchy of nested agents.
-   *
-   * @param branch Branch identifier.
-   */
-  public void branch(@Nullable String branch) {
-    this.branch = branch;
   }
 
   /**
@@ -377,6 +344,75 @@ public class Event extends JsonBaseModel {
     this.timestamp = timestamp;
   }
 
+  /** Returns a new builder for creating a {@link Event}. */
+  public static Builder builder() {
+    return new Builder();
+  }
+
+  /** Returns a builder initialized with the values of this {@link Event}. */
+  public Builder toBuilder() {
+    return new Builder()
+        .id(id)
+        .invocationId(invocationId)
+        .author(author)
+        .content(content)
+        .actions(actions)
+        .longRunningToolIds(longRunningToolIds)
+        .partial(partial)
+        .turnComplete(turnComplete)
+        .errorCode(errorCode)
+        .errorMessage(errorMessage)
+        .finishReason(finishReason)
+        .usageMetadata(usageMetadata)
+        .avgLogprobs(avgLogprobs)
+        .interrupted(interrupted)
+        .branch(branch)
+        .isolationScope(isolationScope)
+        .groundingMetadata(groundingMetadata)
+        .customMetadata(customMetadata)
+        .modelVersion(modelVersion)
+        .inputTranscription(inputTranscription)
+        .outputTranscription(outputTranscription)
+        .output(output)
+        .nodeInfo(nodeInfo)
+        .cacheMetadata(cacheMetadata)
+        .timestamp(timestamp);
+  }
+
+  // END_GENERATED_CODE: Event
+
+  /**
+   * Returns a random event id. Agents, tools, and plugins that build events inside an invocation
+   * should use {@code InvocationContext.newUuid()} instead so the id follows its {@link
+   * UuidProvider}.
+   */
+  public static String generateEventId() {
+    return UuidProvider.SYSTEM.newUuid();
+  }
+
+  /**
+   * Sets the finish reason from an {@link Optional}.
+   *
+   * @deprecated Use {@link #setFinishReason(FinishReason)} with {@code finishReason.orElse(null)}
+   *     instead.
+   */
+  @Deprecated
+  @SuppressWarnings("checkstyle:IllegalType")
+  public void setFinishReason(Optional<FinishReason> finishReason) {
+    this.finishReason = finishReason.orElse(null);
+  }
+
+  /**
+   * Sets the branch for this event.
+   *
+   * <p>Format: agentA.agentB.agentC — shows hierarchy of nested agents.
+   *
+   * @param branch Branch identifier.
+   */
+  public void branch(@Nullable String branch) {
+    this.branch = branch;
+  }
+
   /** Returns all function calls from this event. */
   @JsonIgnore
   public final ImmutableList<FunctionCall> functionCalls() {
@@ -471,6 +507,7 @@ public class Event extends JsonBaseModel {
     return sb.toString();
   }
 
+  // BEGIN_GENERATED_CODE: Event.Builder
   /** Builder for {@link Event}. */
   public static class Builder {
 
@@ -500,111 +537,209 @@ public class Event extends JsonBaseModel {
     private @Nullable CacheMetadata cacheMetadata;
     private @Nullable Long timestamp;
 
-    @JsonCreator
-    private static Builder create() {
-      return new Builder();
-    }
-
     @CanIgnoreReturnValue
     @JsonProperty("id")
-    public Builder id(String value) {
-      this.id = value;
+    public Builder id(String id) {
+      this.id = id;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("invocationId")
-    public Builder invocationId(String value) {
-      this.invocationId = value;
+    public Builder invocationId(String invocationId) {
+      this.invocationId = invocationId;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("author")
-    public Builder author(String value) {
-      this.author = value;
+    public Builder author(String author) {
+      this.author = author;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("content")
-    public Builder content(@Nullable Content value) {
-      this.content = value;
+    public Builder content(@Nullable Content content) {
+      this.content = content;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("actions")
-    public Builder actions(@Nullable EventActions value) {
-      this.actions = value;
+    public Builder actions(@Nullable EventActions actions) {
+      this.actions = actions;
       return this;
-    }
-
-    Optional<EventActions> actions() {
-      return Optional.ofNullable(actions);
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("longRunningToolIds")
-    public Builder longRunningToolIds(@Nullable Set<String> value) {
-      this.longRunningToolIds = value;
+    public Builder longRunningToolIds(@Nullable Set<String> longRunningToolIds) {
+      this.longRunningToolIds = longRunningToolIds;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("partial")
-    public Builder partial(@Nullable Boolean value) {
-      this.partial = value;
+    public Builder partial(@Nullable Boolean partial) {
+      this.partial = partial;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("turnComplete")
-    public Builder turnComplete(@Nullable Boolean value) {
-      this.turnComplete = value;
+    public Builder turnComplete(@Nullable Boolean turnComplete) {
+      this.turnComplete = turnComplete;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("errorCode")
-    public Builder errorCode(@Nullable FinishReason value) {
-      this.errorCode = value;
+    public Builder errorCode(@Nullable FinishReason errorCode) {
+      this.errorCode = errorCode;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("errorMessage")
-    public Builder errorMessage(@Nullable String value) {
-      this.errorMessage = value;
+    public Builder errorMessage(@Nullable String errorMessage) {
+      this.errorMessage = errorMessage;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("finishReason")
-    public Builder finishReason(@Nullable FinishReason value) {
-      this.finishReason = value;
+    public Builder finishReason(@Nullable FinishReason finishReason) {
+      this.finishReason = finishReason;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("usageMetadata")
-    public Builder usageMetadata(@Nullable GenerateContentResponseUsageMetadata value) {
-      this.usageMetadata = value;
+    public Builder usageMetadata(@Nullable GenerateContentResponseUsageMetadata usageMetadata) {
+      this.usageMetadata = usageMetadata;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("avgLogprobs")
-    public Builder avgLogprobs(@Nullable Double value) {
-      this.avgLogprobs = value;
+    public Builder avgLogprobs(@Nullable Double avgLogprobs) {
+      this.avgLogprobs = avgLogprobs;
       return this;
     }
 
     @CanIgnoreReturnValue
     @JsonProperty("interrupted")
-    public Builder interrupted(@Nullable Boolean value) {
-      this.interrupted = value;
+    public Builder interrupted(@Nullable Boolean interrupted) {
+      this.interrupted = interrupted;
       return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("branch")
+    public Builder branch(@Nullable String branch) {
+      this.branch = branch;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("isolationScope")
+    public Builder isolationScope(@Nullable String isolationScope) {
+      this.isolationScope = isolationScope;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("groundingMetadata")
+    public Builder groundingMetadata(@Nullable GroundingMetadata groundingMetadata) {
+      this.groundingMetadata = groundingMetadata;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("customMetadata")
+    public Builder customMetadata(@Nullable List<CustomMetadata> customMetadata) {
+      this.customMetadata = customMetadata;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("modelVersion")
+    public Builder modelVersion(@Nullable String modelVersion) {
+      this.modelVersion = modelVersion;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("inputTranscription")
+    public Builder inputTranscription(@Nullable Transcription inputTranscription) {
+      this.inputTranscription = inputTranscription;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("outputTranscription")
+    public Builder outputTranscription(@Nullable Transcription outputTranscription) {
+      this.outputTranscription = outputTranscription;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("output")
+    public Builder output(@Nullable Object output) {
+      this.output = output;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("nodeInfo")
+    public Builder nodeInfo(@Nullable NodeInfo nodeInfo) {
+      this.nodeInfo = nodeInfo;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    @JsonProperty("cacheMetadata")
+    public Builder cacheMetadata(@Nullable CacheMetadata cacheMetadata) {
+      this.cacheMetadata = cacheMetadata;
+      return this;
+    }
+
+    public Event build() {
+      Event built = new Event();
+      built.id = id;
+      built.invocationId = invocationId;
+      built.author = author;
+      built.content = content;
+      built.actions = actions != null ? actions : EventActions.builder().build();
+      built.longRunningToolIds = longRunningToolIds;
+      built.partial = partial;
+      built.turnComplete = turnComplete;
+      built.errorCode = errorCode;
+      built.errorMessage = errorMessage;
+      built.finishReason = finishReason;
+      built.usageMetadata = usageMetadata;
+      built.avgLogprobs = avgLogprobs;
+      built.interrupted = interrupted;
+      built.branch = branch;
+      built.isolationScope = isolationScope;
+      built.groundingMetadata = groundingMetadata;
+      built.customMetadata = customMetadata;
+      built.modelVersion = modelVersion;
+      built.inputTranscription = inputTranscription;
+      built.outputTranscription = outputTranscription;
+      built.output = output;
+      built.nodeInfo = nodeInfo;
+      built.cacheMetadata = cacheMetadata;
+      built.timestamp = timestamp != null ? timestamp : System.currentTimeMillis();
+      return built;
+    }
+
+    // END_GENERATED_CODE: Event.Builder
+
+    @JsonCreator
+    private static Builder create() {
+      return new Builder();
     }
 
     /**
@@ -618,160 +753,11 @@ public class Event extends JsonBaseModel {
       this.timestamp = value;
       return this;
     }
-
-    // Getter for builder's timestamp, used in build()
-    Optional<Long> timestamp() {
-      return Optional.ofNullable(timestamp);
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("branch")
-    public Builder branch(@Nullable String value) {
-      this.branch = value;
-      return this;
-    }
-
-    // Getter for builder's branch, used in build()
-    Optional<String> branch() {
-      return Optional.ofNullable(branch);
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("isolationScope")
-    public Builder isolationScope(@Nullable String value) {
-      this.isolationScope = value;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("groundingMetadata")
-    public Builder groundingMetadata(@Nullable GroundingMetadata value) {
-      this.groundingMetadata = value;
-      return this;
-    }
-
-    Optional<GroundingMetadata> groundingMetadata() {
-      return Optional.ofNullable(groundingMetadata);
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("customMetadata")
-    public Builder customMetadata(@Nullable List<CustomMetadata> value) {
-      this.customMetadata = value;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("modelVersion")
-    public Builder modelVersion(@Nullable String value) {
-      this.modelVersion = value;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("inputTranscription")
-    public Builder inputTranscription(@Nullable Transcription value) {
-      this.inputTranscription = value;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("outputTranscription")
-    public Builder outputTranscription(@Nullable Transcription value) {
-      this.outputTranscription = value;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("output")
-    public Builder output(@Nullable Object value) {
-      this.output = value;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("nodeInfo")
-    public Builder nodeInfo(@Nullable NodeInfo value) {
-      this.nodeInfo = value;
-      return this;
-    }
-
-    @CanIgnoreReturnValue
-    @JsonProperty("cacheMetadata")
-    public Builder cacheMetadata(@Nullable CacheMetadata value) {
-      this.cacheMetadata = value;
-      return this;
-    }
-
-    public Event build() {
-      Event event = new Event();
-      event.setId(id);
-      event.setInvocationId(invocationId);
-      event.setAuthor(author);
-      event.setContent(content);
-      event.setLongRunningToolIds(longRunningToolIds);
-      event.setPartial(partial);
-      event.setTurnComplete(turnComplete);
-      event.setErrorCode(errorCode);
-      event.setErrorMessage(errorMessage);
-      event.setFinishReason(finishReason);
-      event.setUsageMetadata(usageMetadata);
-      event.setAvgLogprobs(avgLogprobs);
-      event.setInterrupted(interrupted);
-      event.branch(branch);
-      event.setIsolationScope(isolationScope);
-      event.setGroundingMetadata(groundingMetadata);
-      event.setCustomMetadata(customMetadata);
-      event.setModelVersion(modelVersion);
-      event.setActions(actions().orElseGet(() -> EventActions.builder().build()));
-      event.setTimestamp(
-          timestamp().orElseGet(() -> InstantSource.system().instant().toEpochMilli()));
-      event.setInputTranscription(inputTranscription);
-      event.setOutputTranscription(outputTranscription);
-      event.setOutput(output);
-      event.setNodeInfo(nodeInfo);
-      event.setCacheMetadata(cacheMetadata);
-      return event;
-    }
-  }
-
-  public static Builder builder() {
-    return new Builder();
   }
 
   /** Parses an event from a JSON string. */
   public static Event fromJson(String json) {
     return fromJsonString(json, Event.class);
-  }
-
-  /** Creates a builder pre-filled with this event's values. */
-  public Builder toBuilder() {
-    return new Builder()
-        .id(this.id)
-        .invocationId(this.invocationId)
-        .author(this.author)
-        .content(this.content)
-        .actions(this.actions)
-        .longRunningToolIds(this.longRunningToolIds)
-        .partial(this.partial)
-        .turnComplete(this.turnComplete)
-        .errorCode(this.errorCode)
-        .errorMessage(this.errorMessage)
-        .finishReason(this.finishReason)
-        .usageMetadata(this.usageMetadata)
-        .avgLogprobs(this.avgLogprobs)
-        .interrupted(this.interrupted)
-        .branch(this.branch)
-        .isolationScope(this.isolationScope)
-        .groundingMetadata(this.groundingMetadata)
-        .customMetadata(this.customMetadata)
-        .modelVersion(this.modelVersion)
-        .inputTranscription(this.inputTranscription)
-        .outputTranscription(this.outputTranscription)
-        .output(this.output)
-        .nodeInfo(this.nodeInfo)
-        .cacheMetadata(this.cacheMetadata)
-        .timestamp(this.timestamp);
   }
 
   @Override
