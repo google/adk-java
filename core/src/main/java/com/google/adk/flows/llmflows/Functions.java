@@ -862,9 +862,9 @@ public final class Functions {
               .flatMapMaybe(finalOptionalResult -> {
                 Map<String, Object> finalFunctionResult = finalOptionalResult.orElse(null);
                 boolean hasNoResult = finalFunctionResult == null || finalFunctionResult.isEmpty();
-                // A pending call answers later, so keep only data deltas; no return maps to {}.
+                // A pending call answers later. Do not synthesize an empty response.
                 if (tool.longRunning() && hasNoResult) {
-                  return Maybe.fromOptional(buildDataDeltaEvent(toolContext, invocationContext));
+                  return Maybe.fromOptional(buildPendingEvent(toolContext, invocationContext));
                 }
                 Event event =
                     buildResponseEvent(tool, finalFunctionResult, toolContext, invocationContext);
@@ -960,7 +960,9 @@ public final class Functions {
     Event baseEvent = functionResponseEvents.get(0);
 
     List<Part> mergedParts = new ArrayList<>();
+    Set<String> pendingIds = new HashSet<>();
     for (Event event : functionResponseEvents) {
+      event.longRunningToolIds().ifPresent(pendingIds::addAll);
       event.content().flatMap(Content::parts).ifPresent(mergedParts::addAll);
     }
 
@@ -979,6 +981,9 @@ public final class Functions {
             .branch(baseEvent.branch().orElse(null))
             .actions(mergedActionsBuilder.build())
             .timestamp(baseEvent.timestamp());
+    if (!pendingIds.isEmpty()) {
+      mergedEventBuilder.longRunningToolIds(pendingIds);
+    }
     if (!mergedParts.isEmpty()) {
       mergedEventBuilder.content(Content.builder().role(Role.USER).parts(mergedParts).build());
     }
@@ -1097,14 +1102,18 @@ public final class Functions {
                     : new RuntimeException("Failed to call tool: " + tool.name(), e)));
   }
 
-  /**
-   * Builds a content-less event carrying data deltas from {@code toolContext} for a deferred
-   * long-running tool, or empty if none were recorded.
-   */
-  private static Optional<Event> buildDataDeltaEvent(
+  /** Preserves data deltas and records an approved call's start without answering the call. */
+  private static Optional<Event> buildPendingEvent(
       ToolContext toolContext, InvocationContext invocationContext) {
     EventActions actions = toolContext.eventActions();
-    if (actions.stateDelta().isEmpty()
+    // Without a marker, a message-less resume would dispatch the same approval again.
+    Optional<String> pendingId =
+        invocationContext.isResumable()
+                && toolContext.toolConfirmation().filter(ToolConfirmation::confirmed).isPresent()
+            ? toolContext.functionCallId()
+            : Optional.empty();
+    if (pendingId.isEmpty()
+        && actions.stateDelta().isEmpty()
         && actions.artifactDelta().isEmpty()
         && actions.deletedArtifactIds().isEmpty()) {
       return Optional.empty();
@@ -1122,6 +1131,7 @@ public final class Functions {
             .invocationId(invocationContext.invocationId())
             .author(invocationContext.agent().name())
             .branch(invocationContext.branch().orElse(null))
+            .longRunningToolIds(pendingId.map(ImmutableSet::of).orElse(null))
             .actions(dataDeltas)
             .build());
   }
