@@ -158,7 +158,7 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
           }
 
           @Override
-          protected BatchProcessor removeProcessor(String invocationId) {
+          protected BatchProcessor removeProcessor(RunHandle run) {
             return null;
           }
         };
@@ -1117,8 +1117,8 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
           }
 
           @Override
-          protected BatchProcessor removeProcessor(String invocationId) {
-            BatchProcessor removed = super.removeProcessor(invocationId);
+          protected BatchProcessor removeProcessor(RunHandle run) {
+            BatchProcessor removed = super.removeProcessor(run);
             if (removed != null) {
               liveProcessor.set(removed);
             }
@@ -1126,8 +1126,8 @@ public final class BigQueryAgentAnalyticsPluginE2ETest {
           }
 
           @Override
-          TraceManager removeTraceManager(String invocationId) {
-            TraceManager removed = super.removeTraceManager(invocationId);
+          TraceManager removeTraceManager(RunHandle run) {
+            TraceManager removed = super.removeTraceManager(run);
             if (removed != null) {
               remainingSpanBeforeClear.set(removed.getCurrentSpanId(rootBranchProbe));
             }
