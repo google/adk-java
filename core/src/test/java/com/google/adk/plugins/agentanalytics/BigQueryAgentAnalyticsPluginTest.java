@@ -118,6 +118,8 @@ import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import org.apache.arrow.memory.ArrowBuf;
+import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.TimeStampMicroTZVector;
 import org.apache.arrow.vector.VectorLoader;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -282,8 +284,9 @@ public class BigQueryAgentAnalyticsPluginTest {
           }
 
           @Override
-          void addPendingTask(String invocationId, CompletableFuture<Void> task) {
-            super.addPendingTask(invocationId, task);
+          void addPendingTask(
+              PluginState.InvocationLifecycle lifecycle, CompletableFuture<Void> task) {
+            super.addPendingTask(lifecycle, task);
             addPendingTaskCalled[0] = true;
           }
         };
@@ -4105,5 +4108,208 @@ public class BigQueryAgentAnalyticsPluginTest {
   private static void assertClosedSpan(Map<String, Object> completedRow, String spanId) {
     assertEquals(spanId, completedRow.get("span_id"));
     assertNotNull("latency_ms should be recorded", completedRow.get("latency_ms"));
+  }
+
+  @Test
+  public void onUserMessageCallback_longRunningToolResumeAfterRunEnd_logsResumedRows()
+      throws Exception {
+    // Roadmap #1745, Milestone 1 section 1.1 item 2 recipe: pause on a long-running tool, end the
+    // first run, then resume with the tool's FunctionResponse under the same invocation id.
+    plugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    plugin.afterRunCallback(mockInvocationContext).blockingAwait();
+    drainRowsByEventType();
+
+    Content resumeMessage =
+        Content.fromParts(
+            Part.builder()
+                .functionResponse(
+                    FunctionResponse.builder()
+                        .name("my_long_tool")
+                        .id("fc-4")
+                        .response(ImmutableMap.of("status", "done"))
+                        .build())
+                .build());
+    plugin.onUserMessageCallback(mockInvocationContext, resumeMessage).blockingSubscribe();
+    plugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    Map<String, Map<String, Object>> rows = drainRowsByEventType();
+
+    assertTrue(
+        "Expected USER_MESSAGE_RECEIVED on resume, got: " + rows.keySet(),
+        rows.containsKey("USER_MESSAGE_RECEIVED"));
+    assertTrue(
+        "Expected TOOL_COMPLETED on resume, got: " + rows.keySet(),
+        rows.containsKey("TOOL_COMPLETED"));
+    assertTrue(
+        "Expected INVOCATION_STARTING on resume, got: " + rows.keySet(),
+        rows.containsKey("INVOCATION_STARTING"));
+  }
+
+  @Test
+  public void onUserMessageCallback_hitlResumeAfterRunEnd_logsCompletedRows() throws Exception {
+    plugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    plugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    Content resumeMessage =
+        Content.fromParts(
+            Part.builder()
+                .functionResponse(
+                    FunctionResponse.builder()
+                        .name("adk_request_confirmation")
+                        .id("fc-5")
+                        .response(ImmutableMap.of("confirmed", true))
+                        .build())
+                .build());
+    plugin.onUserMessageCallback(mockInvocationContext, resumeMessage).blockingSubscribe();
+    plugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    BatchProcessor resumedProcessor = state.getBatchProcessor("invocation_id");
+    // afterRunCallback flushes and closes the run's processor, so capture the rows the resumed
+    // run appends to the writer instead of reading a processor queue after it closed.
+    List<String> resumedTypes = new CopyOnWriteArrayList<>();
+    when(mockWriter.append(any(ArrowRecordBatch.class)))
+        .thenAnswer(
+            invocation -> {
+              ArrowRecordBatch batch = invocation.getArgument(0);
+              try (VectorSchemaRoot root =
+                  VectorSchemaRoot.create(
+                      BigQuerySchema.getArrowSchema(), resumedProcessor.allocator)) {
+                new VectorLoader(root).load(batch);
+                for (int i = 0; i < root.getRowCount(); i++) {
+                  resumedTypes.add(root.getVector("event_type").getObject(i).toString());
+                }
+              }
+              return ApiFutures.immediateFuture(AppendRowsResponse.getDefaultInstance());
+            });
+    plugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    assertTrue(
+        "Expected HITL_CONFIRMATION_REQUEST_COMPLETED on resume, got: " + resumedTypes,
+        resumedTypes.contains("HITL_CONFIRMATION_REQUEST_COMPLETED"));
+    assertTrue(
+        "Expected INVOCATION_COMPLETED for the resumed run, got: " + resumedTypes,
+        resumedTypes.contains("INVOCATION_COMPLETED"));
+    assertTrue(state.getBatchProcessors().isEmpty());
+    assertTrue(state.getTraceManagers().isEmpty());
+  }
+
+  @Test
+  public void callbacks_afterRunEndWithoutResume_areStillDropped() throws Exception {
+    plugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    plugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    // No new run started: a late callback for the finished run must not log or recreate state.
+    CallbackContext lateContext = mock(CallbackContext.class);
+    when(lateContext.invocationContext()).thenReturn(mockInvocationContext);
+    plugin
+        .onModelErrorCallback(
+            lateContext, mock(LlmRequest.Builder.class), new IllegalStateException("late"))
+        .blockingSubscribe();
+
+    assertTrue(state.getBatchProcessors().isEmpty());
+    assertTrue(state.getTraceManagers().isEmpty());
+  }
+
+  @Test
+  public void lateContinuationOfFinishedRun_afterResume_isDroppedAndResumedRunUnaffected()
+      throws Exception {
+    plugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    PluginState.InvocationLifecycle firstRun = state.getLifecycle("invocation_id");
+    plugin.afterRunCallback(mockInvocationContext).blockingAwait();
+    drainRowsByEventType();
+
+    // Resume under the same invocation id starts a fresh run.
+    plugin
+        .onUserMessageCallback(mockInvocationContext, Content.builder().build())
+        .blockingSubscribe();
+    PluginState.InvocationLifecycle resumedRun = state.getLifecycle("invocation_id");
+    assertTrue(firstRun != resumedRun);
+
+    // A parse/offload continuation of the first run completing now must be dropped...
+    state.appendRow(
+        firstRun, "invocation_id", new HashMap<>(ImmutableMap.of("event_type", "LATE")));
+    // ...while the resumed run keeps accepting rows.
+    state.appendRow(
+        resumedRun, "invocation_id", new HashMap<>(ImmutableMap.of("event_type", "RESUMED")));
+
+    List<String> types = new ArrayList<>();
+    Map<String, Object> row;
+    CompletableFuture.allOf(
+            state
+                .getPendingTasksForInvocation("invocation_id")
+                .toArray(new CompletableFuture<?>[0]))
+        .join();
+    while ((row = state.getBatchProcessor("invocation_id").queue.poll()) != null) {
+      types.add((String) row.get("event_type"));
+    }
+    assertFalse(
+        "Late row of the finished run must be dropped, got: " + types, types.contains("LATE"));
+    assertTrue("Resumed run row missing, got: " + types, types.contains("RESUMED"));
+    assertEquals(1L, (long) state.getDropStats().get("late_after_finalize"));
+  }
+
+  @Test
+  public void afterRunCallback_duplicateAfterRunEnd_doesNotResurrectRun() throws Exception {
+    List<String> eventTypes = new CopyOnWriteArrayList<>();
+    plugin.beforeRunCallback(mockInvocationContext).blockingSubscribe();
+    when(mockWriter.append(any(ArrowRecordBatch.class)))
+        .thenAnswer(
+            invocation -> {
+              ArrowRecordBatch batch = invocation.getArgument(0);
+              // Decode with a test-owned allocator: the run's processor (and its allocator) is
+              // closed by the first afterRunCallback, so reusing it would make a resurrected run's
+              // append fail inside this stub and hide the resurrection.
+              try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+                // Arrow only lets a batch be loaded into vectors of an allocator sharing its root,
+                // so copy the batch's buffers into the test-owned allocator before decoding.
+                List<ArrowBuf> copiedBuffers = new ArrayList<>();
+                try {
+                  for (ArrowBuf buffer : batch.getBuffers()) {
+                    ArrowBuf copy = allocator.buffer(buffer.capacity());
+                    copy.setBytes(0, buffer, 0, buffer.capacity());
+                    copy.writerIndex(buffer.capacity());
+                    copiedBuffers.add(copy);
+                  }
+                  try (ArrowRecordBatch copied =
+                          new ArrowRecordBatch(batch.getLength(), batch.getNodes(), copiedBuffers);
+                      VectorSchemaRoot root =
+                          VectorSchemaRoot.create(BigQuerySchema.getArrowSchema(), allocator)) {
+                    new VectorLoader(root).load(copied);
+                    for (int i = 0; i < root.getRowCount(); i++) {
+                      eventTypes.add(root.getVector("event_type").getObject(i).toString());
+                    }
+                  }
+                } finally {
+                  // This ArrowRecordBatch constructor does not take ownership of its buffers.
+                  for (ArrowBuf copy : copiedBuffers) {
+                    copy.close();
+                  }
+                }
+              }
+              return ApiFutures.immediateFuture(AppendRowsResponse.getDefaultInstance());
+            });
+
+    plugin.afterRunCallback(mockInvocationContext).blockingAwait();
+    assertTrue(state.isProcessed("invocation_id"));
+    assertTrue(state.getBatchProcessors().isEmpty());
+    assertTrue(state.getTraceManagers().isEmpty());
+    long completedAfterFirst = eventTypes.stream().filter("INVOCATION_COMPLETED"::equals).count();
+    assertEquals(1L, completedAfterFirst);
+
+    plugin.afterRunCallback(mockInvocationContext).blockingAwait();
+
+    long completedAfterDuplicate =
+        eventTypes.stream().filter("INVOCATION_COMPLETED"::equals).count();
+    assertEquals(
+        "duplicate afterRunCallback must not log another INVOCATION_COMPLETED",
+        1L,
+        completedAfterDuplicate);
+    assertTrue(
+        "duplicate afterRunCallback must not resurrect a processor",
+        state.getBatchProcessors().isEmpty());
+    assertTrue(
+        "duplicate afterRunCallback must not resurrect a trace manager",
+        state.getTraceManagers().isEmpty());
+    assertTrue(state.isProcessed("invocation_id"));
+    verify(mockWriter, times(1)).append(any(ArrowRecordBatch.class));
+    assertEquals(0L, (long) state.getDropStats().get("append_error"));
   }
 }
