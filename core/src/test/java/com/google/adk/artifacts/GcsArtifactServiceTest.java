@@ -175,6 +175,21 @@ public class GcsArtifactServiceTest {
   }
 
   @Test
+  public void load_latestVersion_ignoresVersionsOfNestedArtifacts() {
+    String prefix = String.format("%s/%s/%s/docs/", APP_NAME, USER_ID, SESSION_ID);
+    Blob blobV0 = mockBlob(prefix + "0", "text/plain", new byte[] {1});
+    Blob nestedBlobV5 = mockBlob(prefix + "report.pdf/5", "app/pdf", new byte[] {2});
+    when(mockBlobPage.iterateAll()).thenReturn(Arrays.asList(blobV0, nestedBlobV5));
+    when(mockStorage.get(BlobId.of(BUCKET_NAME, prefix + "0"))).thenReturn(blobV0);
+
+    Optional<Part> loadedArtifact =
+        asOptional(service.loadArtifact(APP_NAME, USER_ID, SESSION_ID, "docs"));
+
+    assertThat(loadedArtifact).isPresent();
+    assertThat(loadedArtifact.get().inlineData().get().data().get()).isEqualTo(new byte[] {1});
+  }
+
+  @Test
   public void load_specificVersion_loadsCorrectly() {
     String blobNameV0 = String.format("%s/%s/%s/%s/0", APP_NAME, USER_ID, SESSION_ID, FILENAME);
     Blob blobV0 = mockBlob(blobNameV0, "text/plain", new byte[] {1});
@@ -292,6 +307,33 @@ public class GcsArtifactServiceTest {
   }
 
   @Test
+  public void list_filenamesWithSlashes_returnsFullFilenames() {
+    String sessionPrefix = String.format("%s/%s/%s/", APP_NAME, USER_ID, SESSION_ID);
+    String userPrefix = String.format("%s/%s/user/", APP_NAME, USER_ID);
+    String sessionFile = "docs/2026/report.pdf";
+    String userFile = "user:settings/config.json";
+    Blob sessionBlob = mockBlob(sessionPrefix + sessionFile + "/0", "app/pdf", new byte[0]);
+    Blob userBlob = mockBlob(userPrefix + userFile + "/0", "app/json", new byte[0]);
+
+    // Mocking generic Page class requires unchecked suppression.
+    @SuppressWarnings("unchecked")
+    Page<Blob> mockSessionPage = mock(Page.class);
+    // Mocking generic Page class requires unchecked suppression.
+    @SuppressWarnings("unchecked")
+    Page<Blob> mockUserPage = mock(Page.class);
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix)))
+        .thenReturn(mockSessionPage);
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(userPrefix))).thenReturn(mockUserPage);
+    when(mockSessionPage.iterateAll()).thenReturn(ImmutableList.of(sessionBlob));
+    when(mockUserPage.iterateAll()).thenReturn(ImmutableList.of(userBlob));
+
+    ListArtifactsResponse response =
+        service.listArtifactKeys(APP_NAME, USER_ID, SESSION_ID).blockingGet();
+
+    assertThat(response.filenames()).containsExactly(sessionFile, userFile);
+  }
+
+  @Test
   public void delete_removesAllVersions() {
     String blobNameV0 = String.format("%s/%s/%s/%s/0", APP_NAME, USER_ID, SESSION_ID, FILENAME);
     String blobNameV1 = String.format("%s/%s/%s/%s/1", APP_NAME, USER_ID, SESSION_ID, FILENAME);
@@ -339,6 +381,19 @@ public class GcsArtifactServiceTest {
         service.listVersions(APP_NAME, USER_ID, SESSION_ID, USER_FILENAME).blockingGet();
 
     assertThat(versions).containsExactly(0, 1).inOrder();
+  }
+
+  @Test
+  public void listVersions_ignoresVersionsOfNestedArtifacts() {
+    String prefix = String.format("%s/%s/%s/docs/", APP_NAME, USER_ID, SESSION_ID);
+    Blob blobV0 = mockBlob(prefix + "0", "text/plain", new byte[] {1});
+    Blob nestedBlobV5 = mockBlob(prefix + "report.pdf/5", "app/pdf", new byte[] {2});
+    when(mockBlobPage.iterateAll()).thenReturn(Arrays.asList(blobV0, nestedBlobV5));
+
+    ImmutableList<Integer> versions =
+        service.listVersions(APP_NAME, USER_ID, SESSION_ID, "docs").blockingGet();
+
+    assertThat(versions).containsExactly(0);
   }
 
   @Test
