@@ -285,7 +285,8 @@ public class PostgresSessionService implements BaseSessionService, AutoCloseable
            * This will handle both insert and update (upsert) logic.
            */
 
-          PostgresDBHelper.getInstance().saveSession(sessionId, updatedSession);
+          PostgresDBHelper.getInstance()
+              .saveSession(sessionId, updatedSession, ImmutableList.of(event));
 
           logger.debug("Event appended successfully to session {} with state updates.", sessionId);
           // Call super implementation to update the in-memory session object as well

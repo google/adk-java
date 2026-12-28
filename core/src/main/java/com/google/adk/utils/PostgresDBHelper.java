@@ -2,11 +2,13 @@ package com.google.adk.utils;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.adk.events.Event;
 import com.google.adk.kafka.repository.CommonHelper;
 import com.google.adk.redis.RedisConnection;
 import com.google.adk.sessions.Session;
 import java.sql.*;
 import java.time.Instant;
+import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -123,6 +125,21 @@ public class PostgresDBHelper {
    */
   public void saveSession(String sessionId, Session session)
       throws SQLException, JsonProcessingException {
+    saveSession(sessionId, session, session.events());
+  }
+
+  /**
+   * Same as {@link #saveSession(String, Session)}, but writes event rows only for {@code newEvents}.
+   * The session row, cache and Kafka payload still carry the whole history.
+   *
+   * @param sessionId The ID of the session.
+   * @param session The session including its full history.
+   * @param newEvents The events that do not have rows yet.
+   * @throws SQLException If a database access error occurs.
+   * @throws JsonProcessingException If there's an error processing JSON.
+   */
+  public void saveSession(String sessionId, Session session, List<Event> newEvents)
+      throws SQLException, JsonProcessingException {
 
     String useRedis = PropertiesHelper.getInstance().getValue("use_redis");
     String useKafka = PropertiesHelper.getInstance().getValue("use_kafka");
@@ -156,7 +173,9 @@ public class PostgresDBHelper {
           /** Execute the upsert statement. */
           pstmt.executeUpdate();
 
-          insertEvents(conn, eventJson, session);
+          JSONObject rowsJson = new JSONObject();
+          rowsJson.put("events", newEvents.toString());
+          insertEvents(conn, rowsJson, session);
 
           logger.debug("Session {} saved/updated successfully.", sessionId);
         }
