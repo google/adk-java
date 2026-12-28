@@ -16,8 +16,11 @@
 
 package com.google.adk.summarizer;
 
+import com.google.adk.events.Event;
 import com.google.auto.value.AutoBuilder;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import java.util.List;
+import java.util.function.ToIntFunction;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -37,13 +40,28 @@ import org.jspecify.annotations.Nullable;
  *     token limit will be enforced. It will trigger compaction within the invocation.
  * @param eventRetentionSize The maximum number of events to retain and preserve from compaction. If
  *     null, no event retention limit will be enforced.
+ * @param tokenEstimator Optional function returning a non-negative token estimate for an immutable
+ *     list of events in chronological order within one scope. It receives the response reporting
+ *     the latest applicable prompt count and any later events. Without a count since compaction, it
+ *     receives the latest summary (if any) and all uncompacted events. By default, four characters
+ *     count as one token.
  */
 public record EventsCompactionConfig(
     @Nullable Integer compactionInterval,
     @Nullable Integer overlapSize,
     @Nullable BaseEventSummarizer summarizer,
     @Nullable Integer tokenThreshold,
-    @Nullable Integer eventRetentionSize) {
+    @Nullable Integer eventRetentionSize,
+    @Nullable ToIntFunction<List<Event>> tokenEstimator) {
+
+  public EventsCompactionConfig(
+      @Nullable Integer compactionInterval,
+      @Nullable Integer overlapSize,
+      @Nullable BaseEventSummarizer summarizer,
+      @Nullable Integer tokenThreshold,
+      @Nullable Integer eventRetentionSize) {
+    this(compactionInterval, overlapSize, summarizer, tokenThreshold, eventRetentionSize, null);
+  }
 
   public static Builder builder() {
     return new AutoBuilder_EventsCompactionConfig_Builder();
@@ -70,6 +88,10 @@ public record EventsCompactionConfig(
 
     @CanIgnoreReturnValue
     public abstract Builder eventRetentionSize(@Nullable Integer eventRetentionSize);
+
+    /** Sets a local estimator for events outside the reported prompt count. */
+    @CanIgnoreReturnValue
+    public abstract Builder tokenEstimator(@Nullable ToIntFunction<List<Event>> tokenEstimator);
 
     public abstract EventsCompactionConfig build();
   }

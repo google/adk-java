@@ -246,6 +246,36 @@ public final class RunnerTest {
   }
 
   @Test
+  public void eventsCompaction_defaultSummarizerPreservesTokenEstimator() {
+    AtomicReference<List<Event>> estimated = new AtomicReference<>();
+    EventsCompactionConfig config =
+        EventsCompactionConfig.builder()
+            .tokenThreshold(300)
+            .eventRetentionSize(1)
+            .tokenEstimator(
+                events -> {
+                  estimated.set(events);
+                  return 10;
+                })
+            .build();
+    TestLlm llm = createTestLlm(createLlmResponse(createContent("reply")));
+    Runner runner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name(this.runner.appName())
+                    .rootAgent(createTestAgent(llm))
+                    .eventsCompactionConfig(config)
+                    .build())
+            .sessionService(this.runner.sessionService())
+            .build();
+
+    runner.runAsync("user", session.id(), createContent("hello")).blockingLast();
+
+    assertThat(simplifyEvents(estimated.get())).containsExactly("user: hello");
+  }
+
+  @Test
   public void eventsCompaction_enabled() {
     TestLlm testLlm =
         createTestLlm(

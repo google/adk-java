@@ -37,6 +37,7 @@ import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.util.List;
+import java.util.function.ToIntFunction;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -53,6 +54,7 @@ public class TailRetentionEventCompactorTest {
   @Rule public final MockitoRule mockito = MockitoJUnit.rule();
   @Mock private BaseSessionService mockSessionService;
   @Mock private BaseEventSummarizer mockSummarizer;
+  @Mock private ToIntFunction<List<Event>> mockEstimator;
   @Captor private ArgumentCaptor<List<Event>> eventListCaptor;
 
   @Test
@@ -229,6 +231,67 @@ public class TailRetentionEventCompactorTest {
 
     verify(mockSummarizer, never()).summarizeEvents(any());
     verify(mockSessionService, never()).appendEvent(any(), any());
+  }
+
+  @Test
+  public void compaction_customEstimatorCountsOnlyTheUnmeasuredEventsInScope() {
+    Event input = createEvent(1, "input");
+    Event reply = withUsage(createEvent(2, "文".repeat(120)), 200);
+    Event other = createEvent(3, "other").toBuilder().isolationScope("other").build();
+    Event result = createToolResponseEvent(4, "done");
+    Session session =
+        Session.builder("id").events(ImmutableList.of(input, reply, other, result)).build();
+    when(mockSummarizer.summarizeEvents(any())).thenReturn(Maybe.empty());
+
+    // The default estimate is below 300. The custom estimate pushes 200 + 120 above it.
+    new TailRetentionEventCompactor(mockSummarizer, 2, 300)
+        .compact(session, mockSessionService)
+        .blockingAwait();
+    verify(mockSummarizer, never()).summarizeEvents(any());
+
+    when(mockEstimator.applyAsInt(ImmutableList.of(reply, result))).thenReturn(120);
+    new TailRetentionEventCompactor(mockSummarizer, 2, 300, null, null, mockEstimator)
+        .compact(session, mockSessionService)
+        .blockingAwait();
+
+    verify(mockSummarizer).summarizeEvents(ImmutableList.of(input));
+  }
+
+  @Test
+  public void compaction_customEstimatorReceivesLatestSummaryAndUncompactedEvents() {
+    Session session =
+        Session.builder("id")
+            .events(
+                ImmutableList.of(
+                    withUsage(createEvent(1, "old"), 1000),
+                    createEvent(2, "retained"),
+                    createCompactedEvent(1, 1, "summary", 3),
+                    createEvent(4, "new")))
+            .build();
+    when(mockEstimator.applyAsInt(any())).thenReturn(300);
+    EventCompactor compactor =
+        new TailRetentionEventCompactor(mockSummarizer, 1, 300, null, null, mockEstimator);
+
+    compactor.compact(session, mockSessionService).blockingAwait();
+
+    verify(mockEstimator).applyAsInt(eventListCaptor.capture());
+    assertThat(
+            eventListCaptor.getValue().stream().map(TailRetentionEventCompactorTest::getPromptText))
+        .containsExactly("summary", "retained", "new")
+        .inOrder();
+    verify(mockSummarizer, never()).summarizeEvents(any());
+  }
+
+  @Test
+  public void compaction_negativeCustomEstimateIsRejected() {
+    Session session =
+        Session.builder("id").events(ImmutableList.of(createEvent(1, "input"))).build();
+    EventCompactor compactor =
+        new TailRetentionEventCompactor(mockSummarizer, 0, 300, null, null, events -> -1);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> compactor.compact(session, mockSessionService).blockingAwait());
   }
 
   @Test
