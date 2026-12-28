@@ -376,7 +376,12 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
         .flatMapMaybe(
             toolsMap ->
                 Functions.handleFunctionCalls(
-                    invocationContext, functionCallEvent, toolsMap, toolConfirmations))
+                    invocationContext,
+                    functionCallEvent,
+                    toolsMap,
+                    toolConfirmations,
+                    // A workflow node fails on a tool error instead.
+                    invocationContext.nodePath().isEmpty()))
         .compose(Tracing.withContext(parentContext));
   }
 
