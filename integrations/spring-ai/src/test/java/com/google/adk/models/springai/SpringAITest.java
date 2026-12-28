@@ -18,11 +18,14 @@ package com.google.adk.models.springai;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.anthropic.core.ObjectMappers;
+import com.anthropic.models.messages.Usage;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
@@ -655,6 +658,62 @@ class SpringAITest {
     LlmResponse aggregated = testObserver.values().get(testObserver.values().size() - 1);
     assertThat(aggregated.turnComplete()).hasValue(true);
     assertThat(aggregated.usageMetadata().get().totalTokenCount()).hasValue(4);
+  }
+
+  @Test
+  void generateContent_nonStreamingRecordsUsageIncludingAnthropicCacheTokens() {
+    Usage nativeUsage =
+        ObjectMappers.jsonMapper()
+            .convertValue(
+                ImmutableMap.of(
+                    "input_tokens", 10,
+                    "output_tokens", 5,
+                    "cache_read_input_tokens", 80,
+                    "cache_creation_input_tokens", 20),
+                Usage.class);
+    // Spring AI 2.0.1 reports cache reads and writes outside the prompt and total.
+    DefaultUsage usage = new DefaultUsage(10, 5, 15, nativeUsage, 80L, 20L);
+    when(mockChatModel.call(any(Prompt.class)))
+        .thenReturn(
+            new ChatResponse(
+                testChatResponse.getResults(),
+                ChatResponseMetadata.builder().usage(usage).build()));
+
+    try (MockedConstruction<SpringAIObservabilityHandler> handlers =
+        mockConstruction(SpringAIObservabilityHandler.class)) {
+      LlmResponse response =
+          new SpringAI(mockChatModel, "fixture")
+              .generateContent(testRequest, false)
+              .blockingSingle();
+      assertThat(response.usageMetadata().orElseThrow().promptTokenCount()).hasValue(110);
+      assertThat(response.usageMetadata().orElseThrow().totalTokenCount()).hasValue(115);
+      verify(handlers.constructed().get(0)).recordSuccess(any(), eq(115), eq(110), eq(5));
+    }
+  }
+
+  @Test
+  void generateContent_streamingRecordsFinalUsageOncePerSubscription() {
+    ChatResponse usageOnly =
+        new ChatResponse(
+            ImmutableList.of(),
+            ChatResponseMetadata.builder().usage(new DefaultUsage(200, 25, 225)).build());
+    when(mockStreamingChatModel.stream(any(Prompt.class)))
+        .thenReturn(
+            Flux.just(createStreamingChatResponse("Hi", new DefaultUsage(200, 1, 201)), usageOnly))
+        .thenReturn(Flux.just(createStreamingChatResponse("No usage")));
+
+    try (MockedConstruction<SpringAIObservabilityHandler> handlers =
+        mockConstruction(SpringAIObservabilityHandler.class)) {
+      Flowable<LlmResponse> stream =
+          new SpringAI(mockStreamingChatModel, "fixture").generateContent(testRequest, true);
+      SpringAIObservabilityHandler handler = handlers.constructed().get(0);
+
+      stream.test().assertComplete().assertNoErrors();
+      verify(handler).recordSuccess(any(), eq(225), eq(200), eq(25));
+
+      stream.test().assertComplete().assertNoErrors();
+      verify(handler).recordSuccess(any(), eq(0), eq(0), eq(0));
+    }
   }
 
   @Test
