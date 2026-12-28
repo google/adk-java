@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -251,19 +252,26 @@ public final class TestLlm extends BaseLlm {
     return ImmutableList.copyOf(liveRequestHistory);
   }
 
+  /** Returns the responses sent to the live connection for calls to {@code toolName}, in order. */
+  public ImmutableList<Map<String, Object>> getFunctionResponses(String toolName) {
+    return getLiveRequestHistory().stream()
+        .flatMap(request -> request.content().stream())
+        .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+        .flatMap(part -> part.functionResponse().stream())
+        .filter(response -> response.name().orElse("").equals(toolName))
+        .flatMap(response -> response.response().stream())
+        .collect(toImmutableList());
+  }
+
   public boolean waitForStreamingToolResults(String toolName, int expectedCount, Duration timeout) {
     Instant deadline = Instant.now().plus(timeout);
-    String prefix = "Function " + toolName + " returned:";
-
     Predicate<LiveRequest> isStreamingToolResult =
         req ->
-            req.content()
-                .filter(
-                    content ->
-                        content.role().orElse("").equals("user")
-                            && content.text() != null
-                            && content.text().startsWith(prefix))
-                .isPresent();
+            req.isPartial()
+                && req.content().stream()
+                    .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+                    .flatMap(part -> part.functionResponse().stream())
+                    .anyMatch(response -> response.name().orElse("").equals(toolName));
 
     long currentCount = 0;
     while (Instant.now().isBefore(deadline)) {
