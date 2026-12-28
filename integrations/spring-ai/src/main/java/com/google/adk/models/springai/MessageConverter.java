@@ -17,6 +17,7 @@ package com.google.adk.models.springai;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
+import com.anthropic.models.messages.MessageDeltaUsage;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -110,9 +111,6 @@ public class MessageConverter {
 
   /** Package of the Spring AI OpenAI provider, which is not a compile-time dependency. */
   private static final String OPENAI_PACKAGE = "org.springframework.ai.openai";
-
-  /** Package prefix of the Anthropic SDK, which this module does not declare as a dependency. */
-  private static final String ANTHROPIC_SDK_PACKAGE_PREFIX = "com.anthropic.";
 
   private final ObjectMapper objectMapper;
   private final ToolConverter toolConverter;
@@ -357,13 +355,7 @@ public class MessageConverter {
       Usage springUsage = chatResponse.getMetadata().getUsage();
       if (springUsage != null && !(springUsage instanceof EmptyUsage)) {
         Long cacheReadTokens = springUsage.getCacheReadInputTokens();
-        // Anthropic counts cache reads and writes outside the prompt; ADK counts them inside.
-        int cacheTokensOutsidePrompt =
-            isAnthropicUsage(springUsage)
-                ? Math.toIntExact(
-                    Objects.requireNonNullElse(cacheReadTokens, 0L)
-                        + Objects.requireNonNullElse(springUsage.getCacheWriteInputTokens(), 0L))
-                : 0;
+        int cacheTokensOutsidePrompt = cacheTokensOutsidePrompt(springUsage);
         GenerateContentResponseUsageMetadata.Builder adkUsageBuilder =
             GenerateContentResponseUsageMetadata.builder()
                 .promptTokenCount(
@@ -718,11 +710,30 @@ public class MessageConverter {
         : metadata.get(OPENAI_CHOICE_INDEX_KEY);
   }
 
-  /** Returns whether the usage comes from Anthropic, possibly through a wrapping chat model. */
-  private static boolean isAnthropicUsage(Usage usage) {
+  /**
+   * Older Spring AI versions report Anthropic's uncached input as the prompt. Newer versions
+   * already include cache reads and writes.
+   */
+  private static int cacheTokensOutsidePrompt(Usage usage) {
+    long cached =
+        Objects.requireNonNullElse(usage.getCacheReadInputTokens(), 0L)
+            + Objects.requireNonNullElse(usage.getCacheWriteInputTokens(), 0L);
+    Integer prompt = usage.getPromptTokens();
+    if (cached == 0 || prompt == null) {
+      return 0;
+    }
     Object nativeUsage = usage.getNativeUsage();
-    return nativeUsage != null
-        && nativeUsage.getClass().getPackageName().startsWith(ANTHROPIC_SDK_PACKAGE_PREFIX);
+    if (nativeUsage instanceof com.anthropic.models.messages.Usage message) {
+      return message.inputTokens() == prompt.longValue() ? Math.toIntExact(cached) : 0;
+    }
+    if (nativeUsage instanceof MessageDeltaUsage delta) {
+      // A delta may omit input_tokens. In that case trust Spring AI unless the prompt is
+      // too small to include the cache tokens.
+      boolean exclusive =
+          delta.inputTokens().map(input -> input == prompt.longValue()).orElse(prompt < cached);
+      return exclusive ? Math.toIntExact(cached) : 0;
+    }
+    return 0;
   }
 
   private int nullSafeInt(@Nullable Integer value) {

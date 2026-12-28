@@ -590,7 +590,25 @@ class MessageConverterTest {
     assertThat(usage.totalTokenCount()).hasValue(5052);
   }
 
-  /** Builds usage the way Spring AI's Anthropic model does, with the SDK usage as native usage. */
+  @Test
+  void toLlmResponse_anthropicUsageWithInclusivePrompt_countsCacheTokensOnce() {
+    Object nativeUsage = anthropicUsage(10, 5, 80L, 20L).getNativeUsage();
+    DefaultUsage inclusiveUsage = new DefaultUsage(110, 5, 115, nativeUsage, 80L, 20L);
+    ChatResponse response =
+        new ChatResponse(
+            List.of(new Generation(new AssistantMessage("hello"))),
+            ChatResponseMetadata.builder().usage(inclusiveUsage).build());
+
+    GenerateContentResponseUsageMetadata usage =
+        messageConverter.toLlmResponse(response).usageMetadata().orElseThrow();
+
+    assertThat(usage.promptTokenCount()).hasValue(110);
+    assertThat(usage.cachedContentTokenCount()).hasValue(80);
+    assertThat(usage.candidatesTokenCount()).hasValue(5);
+    assertThat(usage.totalTokenCount()).hasValue(115);
+  }
+
+  /** Builds Anthropic usage with an exclusive prompt count as in Spring AI 2.0.1. */
   private static DefaultUsage anthropicUsage(
       long inputTokens,
       long outputTokens,
