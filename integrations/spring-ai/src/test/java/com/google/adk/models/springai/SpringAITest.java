@@ -20,6 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -163,6 +165,36 @@ class SpringAITest {
     assertThat(response.content().get().parts().get()).hasSize(1);
     assertThat(response.content().get().parts().get().get(0).text())
         .contains("I'm doing well, thank you!");
+  }
+
+  @Test
+  void generateContent_nonStreamingFallbackIsNotCalledWhenPrimaryEmits() {
+    SpringAI fallback = new SpringAI(mockChatModel, "fallback");
+    LlmResponse primary = LlmResponse.builder().build();
+
+    Flowable.just(primary)
+        .switchIfEmpty(fallback.generateContent(testRequest, false))
+        .test()
+        .assertResult(primary);
+
+    verify(mockChatModel, never()).call(any(Prompt.class));
+  }
+
+  @Test
+  void generateContent_nonStreamingRetryCallsModelAgain() {
+    when(mockChatModel.call(any(Prompt.class)))
+        .thenThrow(new IllegalStateException("temporary failure"))
+        .thenReturn(testChatResponse);
+    SpringAI springAI = new SpringAI(mockChatModel);
+
+    springAI
+        .generateContent(testRequest, false)
+        .retry(1)
+        .test()
+        .assertComplete()
+        .assertValueCount(1);
+
+    verify(mockChatModel, times(2)).call(any(Prompt.class));
   }
 
   @Test

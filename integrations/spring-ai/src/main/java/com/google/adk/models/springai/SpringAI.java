@@ -166,6 +166,7 @@ public class SpringAI extends BaseLlm {
             Objects.requireNonNull(observabilityConfig, "observabilityConfig cannot be null"));
   }
 
+  /** Each subscription starts a new model call, including resubscriptions by {@code retry}. */
   @Override
   public Flowable<LlmResponse> generateContent(LlmRequest llmRequest, boolean stream) {
     if (stream) {
@@ -179,7 +180,7 @@ public class SpringAI extends BaseLlm {
         return Flowable.error(new IllegalStateException("ChatModel is not configured"));
       }
 
-      return generateContent(llmRequest);
+      return Flowable.defer(() -> generateContent(llmRequest));
     }
   }
 
