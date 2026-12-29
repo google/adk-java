@@ -16,6 +16,8 @@
 
 package com.google.adk.tools.streaming;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -26,10 +28,12 @@ import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.StreamingMode;
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.plugins.BasePlugin;
 import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.sessions.Session;
+import com.google.adk.sessions.SessionKey;
 import com.google.adk.testing.TestLlm;
 import com.google.adk.tools.Annotations.Schema;
 import com.google.adk.tools.FunctionTool;
@@ -46,7 +50,12 @@ import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -59,6 +68,15 @@ public final class StreamingToolTest {
 
   private static final RunConfig BIDI_STREAMING_RUN_CONFIG =
       RunConfig.builder().setStreamingMode(StreamingMode.BIDI).build();
+  private static final String CALL_ID = "call-1";
+
+  /** A value that Jackson cannot serialize. */
+  private static final class Door {
+    @Override
+    public String toString() {
+      return "front door";
+    }
+  }
 
   public static final class StreamingTools {
     public static Flowable<ImmutableMap<String, Object>> monitorStockPrice(
@@ -103,6 +121,81 @@ public final class StreamingToolTest {
           .flatMap(request ->
               Flowable.<ImmutableMap<String, Object>>error(
                   new IllegalStateException("Camera disconnected")));
+    }
+
+    public static Flowable<String> countDown() {
+      return Flowable.just("two", "one");
+    }
+
+    public static Flowable<ImmutableMap<Integer, String>> rankCities() {
+      return Flowable.just(ImmutableMap.of(1, "Oslo"));
+    }
+
+    public static Flowable<ImmutableMap<String, Object>> openDoor() {
+      return Flowable.just(ImmutableMap.of("door", new Door()));
+    }
+
+    public static Flowable<Object> analyze() {
+      return Flowable.just(
+          message("Connecting"),
+          ImmutableMap.of("rows", 1),
+          message("Almost done"),
+          ImmutableMap.of("rows", 2));
+    }
+
+    private static Event message(String text) {
+      return Event.builder().content(Content.fromParts(Part.fromText(text))).build();
+    }
+
+    public static Flowable<Event> sendCrowdedEvent() {
+      return Flowable.just(
+          Event.builder()
+              .author("sendCrowdedEvent")
+              .invocationId("not-this-one")
+              .timestamp(1)
+              .branch("somewhere.else")
+              .content(Content.builder().role("model").parts(Part.fromText("Working")).build())
+              .actions(
+                  EventActions.builder()
+                      .stateDelta(new ConcurrentHashMap<>(ImmutableMap.of("stage", "done")))
+                      .build())
+              .output("ten rows")
+              .turnComplete(true)
+              .build());
+    }
+
+    public static Flowable<?> reuseOneEvent() {
+      List<Part> parts = new ArrayList<>(ImmutableList.of(Part.fromText("")));
+      Event event =
+          Event.builder().content(Content.builder().role("user").parts(parts).build()).build();
+      return Flowable.just("Tick", "Tock")
+          .map(text -> {
+            parts.set(0, Part.fromText(text));
+            return event;
+          });
+    }
+
+    public static Flowable<Event> forwardAnotherAgentsEvent() {
+      Part answer = Part.fromFunctionResponse("task_completed", ImmutableMap.of("rows", 1));
+      return Flowable.just(
+          Event.builder()
+              .content(Content.fromParts(answer, Part.fromText("Looked it up")))
+              .build());
+    }
+
+    public static Flowable<Object> sendEmptyEvent() {
+      return Flowable.just(Event.builder().build(), ImmutableMap.of("rows", 1));
+    }
+
+    public static Flowable<Map<String, Object>> reuseOneMap() {
+      List<Integer> steps = new ArrayList<>();
+      Map<String, Object> update = new HashMap<>();
+      update.put("steps", steps);
+      return Flowable.just(1, 2)
+          .map(step -> {
+            steps.add(step);
+            return update;
+          });
     }
 
     public static ImmutableMap<String, Object> stopStreaming(String functionName) {
@@ -316,7 +409,11 @@ public final class StreamingToolTest {
     Part functionCall =
         Part.builder()
             .functionCall(
-                FunctionCall.builder().name("monitorVideoStream").args(ImmutableMap.of()).build())
+                FunctionCall.builder()
+                    .id(CALL_ID)
+                    .name("monitorVideoStream")
+                    .args(ImmutableMap.of())
+                    .build())
             .build();
     LlmResponse response1 =
         LlmResponse.builder()
@@ -375,29 +472,11 @@ public final class StreamingToolTest {
     assertThat(functionCallFound).isTrue();
 
     // Assert that the tool's output was sent back to the LLM.
-    ImmutableList<LiveRequest> liveRequestHistory = testLlm.getLiveRequestHistory();
-    List<String> sentToolOutputsToLlm = new ArrayList<>();
-    for (LiveRequest request : liveRequestHistory) {
-      if (request.content().isPresent()) {
-        Content content = request.content().get();
-        if (content.role().orElse("").equals("user")) {
-          String text = content.text();
-          if (text != null && text.startsWith("Function monitorVideoStream returned:")) {
-            sentToolOutputsToLlm.add(text);
-          }
-        }
-      }
-    }
-
-    assertThat(sentToolOutputsToLlm)
-        .containsExactly(
-            "Function monitorVideoStream returned: {people_count_alert=Processed frame: detected 2"
-                + " people}",
-            "Function monitorVideoStream returned: {people_count_alert=Processed frame: detected 2"
-                + " people}",
-            "Function monitorVideoStream returned: {people_count_alert=Processed frame: detected 2"
-                + " people}")
-        .inOrder();
+    Content frameResult =
+        toolResult(
+            "monitorVideoStream",
+            ImmutableMap.of("people_count_alert", "Processed frame: detected 2 people"));
+    assertThat(partialContentsSent(testLlm)).containsExactly(frameResult, frameResult, frameResult);
   }
 
   @Test
@@ -764,95 +843,352 @@ public final class StreamingToolTest {
   }
 
   @Test
-  public void runLive_streamingTool_responsesAreSentAsUserContentToLlm() throws Exception {
-    Part functionCall =
-        Part.builder()
-            .functionCall(
-                FunctionCall.builder()
-                    .name("monitorStockPrice")
-                    .args(ImmutableMap.of("stockSymbol", "GOOG"))
-                    .build())
-            .build();
+  public void runLive_streamingTool_sendsResultsAsPartialFunctionResponses() throws Exception {
+    ImmutableList<Content> sent =
+        partialContentsSentWhenCalling(
+            "monitorStockPrice", ImmutableMap.of("stockSymbol", "GOOG"), /* resultCount= */ 3);
 
-    LlmResponse response1 =
-        LlmResponse.builder()
-            .content(Content.builder().role("model").parts(ImmutableList.of(functionCall)).build())
-            .turnComplete(false)
-            .build();
-    LlmResponse response2 = LlmResponse.builder().turnComplete(true).build();
+    assertThat(sent)
+        .containsExactly(
+            toolResult(
+                "monitorStockPrice", ImmutableMap.of("price_alert", "Stock GOOG price: $150")),
+            toolResult(
+                "monitorStockPrice", ImmutableMap.of("price_alert", "Stock GOOG price: $155")),
+            toolResult(
+                "monitorStockPrice", ImmutableMap.of("price_alert", "Stock GOOG price: $160")))
+        .inOrder();
+  }
 
+  @Test
+  public void runLive_streamingToolWithNonMapResults_wrapsEachInResult() throws Exception {
+    ImmutableList<Content> sent =
+        partialContentsSentWhenCalling("countDown", ImmutableMap.of(), /* resultCount= */ 2);
+
+    assertThat(sent)
+        .containsExactly(
+            toolResult("countDown", ImmutableMap.of("result", "two")),
+            toolResult("countDown", ImmutableMap.of("result", "one")))
+        .inOrder();
+  }
+
+  @Test
+  public void runLive_streamingToolWithNonStringKeys_sendsKeysAsStrings() throws Exception {
+    ImmutableList<Content> sent =
+        partialContentsSentWhenCalling("rankCities", ImmutableMap.of(), /* resultCount= */ 1);
+
+    assertThat(sent).containsExactly(toolResult("rankCities", ImmutableMap.of("1", "Oslo")));
+  }
+
+  @Test
+  public void runLive_streamingToolWithValueWithoutJsonForm_sendsText() throws Exception {
+    ImmutableList<Content> sent =
+        partialContentsSentWhenCalling("openDoor", ImmutableMap.of(), /* resultCount= */ 1);
+
+    assertThat(sent)
+        .containsExactly(toolResult("openDoor", ImmutableMap.of("result", "{door=front door}")));
+  }
+
+  @Test
+  public void runLive_streamingToolReusingOneMap_sendsEachUpdate() throws Exception {
+    ImmutableList<Content> sent =
+        partialContentsSentWhenCalling("reuseOneMap", ImmutableMap.of(), /* resultCount= */ 2);
+
+    assertThat(sent)
+        .containsExactly(
+            toolResult("reuseOneMap", ImmutableMap.of("steps", ImmutableList.of(1))),
+            toolResult("reuseOneMap", ImmutableMap.of("steps", ImmutableList.of(1, 2))))
+        .inOrder();
+  }
+
+  @Test
+  public void runLive_streamingToolResults_areNotUserInput() throws Exception {
     CompletableSubject modelDone = CompletableSubject.create();
-    TestLlm testLlm = openModelStream(modelDone, response1, response2);
-
-    LlmAgent rootAgent =
-        LlmAgent.builder()
-            .name("root_agent")
-            .model(testLlm)
-            .tools(
-                ImmutableList.of(
-                    FunctionTool.create(StreamingTools.class, "monitorStockPrice"),
-                    FunctionTool.create(StreamingTools.class, "stopStreaming")))
-            .build();
-
-    InMemoryRunner runner = new InMemoryRunner(rootAgent);
+    TestLlm testLlm =
+        modelCallingTool(modelDone, "monitorStockPrice", ImmutableMap.of("stockSymbol", "GOOG"));
     LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
-    liveRequestQueue.send(
-        LiveRequest.builder()
-            .content(Content.fromParts(Part.fromText("Monitor GOOG stock price")))
-            .build());
-
+    liveRequestQueue.content(Content.fromParts(Part.fromText("Monitor GOOG")));
+    List<Content> screened = new CopyOnWriteArrayList<>();
+    InMemoryRunner runner =
+        new InMemoryRunner(
+            LlmAgent.builder()
+                .name("root_agent")
+                .model(testLlm)
+                .tools(FunctionTool.create(StreamingTools.class, "monitorStockPrice"))
+                .beforeModelCallbackSync((context, request) -> {
+                  screened.addAll(request.build().contents());
+                  return Optional.empty();
+                })
+                .build());
     Session session = runner.sessionService().createSession("test-app", "test-user").blockingGet();
 
     TestSubscriber<Event> run =
         runner.runLive(session, liveRequestQueue, BIDI_STREAMING_RUN_CONFIG).test();
+    // The user's message, the pending answer and three results.
+    assertThat(awaitContentsSent(testLlm, 5)).isTrue();
+    List<Event> unused = finishRun(run, liveRequestQueue, modelDone);
+    ImmutableList<Event> saved =
+        runner.sessionService().listEvents(session.sessionKey()).blockingGet().events();
 
-    // Wait for the tool to send its 3 results back to the LLM
-    assertThat(testLlm.waitForStreamingToolResults("monitorStockPrice", 3, Duration.ofSeconds(20)))
-        .isTrue();
-    List<Event> resEvents = finishRun(run, liveRequestQueue, modelDone);
+    assertThat(screened.stream().map(Content::text)).containsExactly("Monitor GOOG");
+    assertThat(
+            saved.stream()
+                .filter(event -> event.author().equals("user"))
+                .map(event -> event.content().get().text()))
+        .containsExactly("Monitor GOOG");
+  }
 
-    assertThat(resEvents).isNotNull();
-    assertThat(resEvents).isNotEmpty();
+  @Test
+  public void runLive_streamingToolYieldsEvents_userGetsThemAndModelDoesNot() throws Exception {
+    ToolRun run = runCalling("analyze", /* resultCount= */ 2, /* messageCount= */ 2);
 
-    boolean functionCallFound = false;
-    for (Event event : resEvents) {
-      if (event.content().isPresent()) {
-        for (Part part : event.content().get().parts().orElse(ImmutableList.of())) {
-          if (part.functionCall().isPresent()) {
-            FunctionCall fc = part.functionCall().get();
-            if (fc.name().get().equals("monitorStockPrice")) {
-              functionCallFound = true;
-              assertThat(fc.args().get().get("stockSymbol")).isEqualTo("GOOG");
-            }
-          }
-        }
-      }
-    }
-
-    assertThat(functionCallFound).isTrue();
-    ImmutableList<LiveRequest> liveRequestHistory = testLlm.getLiveRequestHistory();
-    List<String> sentPriceAlertsToLlm = new ArrayList<>();
-
-    for (LiveRequest request : liveRequestHistory) {
-      if (request.content().isPresent()) {
-        Content content = request.content().get();
-        // The first content sent is the initial user message "Monitor GOOG stock price".
-        // Subsequent contents with role "user" and text are the streaming tool outputs.
-        if (content.role().orElse("").equals("user")) {
-          String text = content.text();
-          // Filter out the initial user message and only collect the tool outputs.
-          if (text.startsWith("Function monitorStockPrice returned:")) {
-            sentPriceAlertsToLlm.add(text);
-          }
-        }
-      }
-    }
-
-    assertThat(sentPriceAlertsToLlm)
-        .containsExactly(
-            "Function monitorStockPrice returned: {price_alert=Stock GOOG price: $150}",
-            "Function monitorStockPrice returned: {price_alert=Stock GOOG price: $155}",
-            "Function monitorStockPrice returned: {price_alert=Stock GOOG price: $160}")
+    assertThat(run.messages().stream().map(event -> event.content().get().text()))
+        .containsExactly("Connecting", "Almost done")
         .inOrder();
+    assertThat(run.contentsSent())
+        .containsExactly(
+            toolResult("analyze", ImmutableMap.of("rows", 1)),
+            toolResult("analyze", ImmutableMap.of("rows", 2)))
+        .inOrder();
+  }
+
+  @Test
+  public void runLive_streamingToolYieldsEvents_savesThemAsTheAgentsUnderTheCall()
+      throws Exception {
+    ToolRun run = runCalling("analyze", /* resultCount= */ 2, /* messageCount= */ 2);
+
+    Event message = run.messages().get(0);
+    assertThat(message.author()).isEqualTo("root_agent");
+    assertThat(message.content().get().role()).hasValue("user");
+    assertThat(message.branch()).hasValue("analyze@" + CALL_ID);
+    assertThat(message.invocationId()).isEqualTo(run.events().get(0).invocationId());
+    assertThat(run.saved()).containsAtLeastElementsIn(run.messages()).inOrder();
+  }
+
+  @Test
+  public void runLive_streamingToolYieldsEventWithOtherFields_deliversOnlyTheContent()
+      throws Exception {
+    ToolRun run = runCalling("sendCrowdedEvent", /* resultCount= */ 0, /* messageCount= */ 1);
+
+    Event message = run.messages().get(0);
+    assertThat(message)
+        .isEqualTo(
+            Event.builder()
+                .id(message.id())
+                .timestamp(message.timestamp())
+                .invocationId(run.events().get(0).invocationId())
+                .author("root_agent")
+                .branch("sendCrowdedEvent@" + CALL_ID)
+                .content(Content.builder().role("user").parts(Part.fromText("Working")).build())
+                .build());
+    assertThat(message.timestamp()).isGreaterThan(1);
+  }
+
+  @Test
+  public void runLive_streamingToolReusesOneEvent_deliversEachAsItWas() throws Exception {
+    ToolRun run = runCalling("reuseOneEvent", /* resultCount= */ 0, /* messageCount= */ 2);
+
+    assertThat(run.messages().stream().map(event -> event.content().get().text()))
+        .containsExactly("Tick", "Tock")
+        .inOrder();
+    assertThat(run.messages().stream().map(Event::id).collect(toImmutableSet())).hasSize(2);
+  }
+
+  @Test
+  public void runLive_streamingToolForwardsAnAnswerInAnEvent_modelDoesNotGetIt() throws Exception {
+    ToolRun run =
+        runCalling("forwardAnotherAgentsEvent", /* resultCount= */ 0, /* messageCount= */ 1);
+
+    assertThat(run.testLlm().getFunctionResponses("task_completed")).isEmpty();
+  }
+
+  @Test
+  public void runLive_streamingToolYieldsEventWithoutContent_dropsItAndGoesOn() throws Exception {
+    ToolRun run = runCalling("sendEmptyEvent", /* resultCount= */ 1, /* messageCount= */ 0);
+
+    assertThat(run.messages()).isEmpty();
+    assertThat(run.contentsSent())
+        .containsExactly(toolResult("sendEmptyEvent", ImmutableMap.of("rows", 1)));
+  }
+
+  @Test
+  public void runLive_afterStreamingToolYieldedEvents_historyLeavesThemOut() throws Exception {
+    ToolRun first = runCalling("analyze", /* resultCount= */ 2, /* messageCount= */ 2);
+
+    Session session =
+        first
+            .runner()
+            .sessionService()
+            .getSession(first.sessionKey(), /* config= */ null)
+            .blockingGet();
+    TestSubscriber<Event> second =
+        first.runner().runLive(session, new LiveRequestQueue(), BIDI_STREAMING_RUN_CONFIG).test();
+    assertThat(second.await(20, TimeUnit.SECONDS)).isTrue();
+    second.assertNoErrors();
+
+    List<Content> history = first.testLlm().getRequests().get(1).contents();
+    assertThat(history.toString()).contains("analyze");
+    assertThat(history.toString()).doesNotContain("Connecting");
+  }
+
+  @Test
+  public void runLive_streamingToolYieldsEvents_outputKeyGetsOnlyTheModelsAnswer()
+      throws Exception {
+    CompletableSubject modelDone = CompletableSubject.create();
+    Part functionCall =
+        Part.builder()
+            .functionCall(
+                FunctionCall.builder().id(CALL_ID).name("analyze").args(ImmutableMap.of()).build())
+            .build();
+    TestLlm testLlm =
+        openModelStream(
+            modelDone,
+            LlmResponse.builder()
+                .content(Content.builder().role("model").parts(functionCall).build())
+                .turnComplete(false)
+                .build(),
+            LlmResponse.builder()
+                // In the user role, as an answer from a model callback can be.
+                .content(Content.fromParts(Part.fromText("Two rows")))
+                .turnComplete(true)
+                .build());
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    InMemoryRunner runner =
+        new InMemoryRunner(
+            LlmAgent.builder()
+                .name("root_agent")
+                .model(testLlm)
+                .tools(FunctionTool.create(StreamingTools.class, "analyze"))
+                .outputKey("answer")
+                .build());
+    Session session = runner.sessionService().createSession("test-app", "test-user").blockingGet();
+    TestSubscriber<Event> run =
+        runner.runLive(session, liveRequestQueue, BIDI_STREAMING_RUN_CONFIG).test();
+    assertThat(awaitMessages(run, /* count= */ 3)).isTrue();
+    List<Event> events = finishRun(run, liveRequestQueue, modelDone);
+
+    assertThat(
+            events.stream()
+                .filter(event -> event.actions().stateDelta().containsKey("answer"))
+                .map(event -> event.actions().stateDelta().get("answer")))
+        .containsExactly("Two rows");
+  }
+
+  /** What a live run did after its model called a streaming tool. */
+  private record ToolRun(
+      InMemoryRunner runner,
+      SessionKey sessionKey,
+      TestLlm testLlm,
+      ImmutableList<Event> events,
+      ImmutableList<Event> saved,
+      ImmutableList<Content> contentsSent) {
+
+    /** Returns the events with text; the model in these tests says nothing itself. */
+    ImmutableList<Event> messages() {
+      return events.stream().filter(StreamingToolTest::hasText).collect(toImmutableList());
+    }
+  }
+
+  private static boolean hasText(Event event) {
+    return event.content().map(Content::text).filter(text -> !text.isEmpty()).isPresent();
+  }
+
+  private static boolean awaitMessages(TestSubscriber<Event> run, int count)
+      throws InterruptedException {
+    Instant deadline = Instant.now().plusSeconds(20);
+    while (run.values().stream().filter(StreamingToolTest::hasText).count() < count) {
+      if (Instant.now().isAfter(deadline)) {
+        return false;
+      }
+      Thread.sleep(10);
+    }
+    return true;
+  }
+
+  private static ToolRun runCalling(String toolName, int resultCount, int messageCount)
+      throws InterruptedException {
+    return runCalling(toolName, ImmutableMap.of(), resultCount, messageCount);
+  }
+
+  /** Runs an agent whose model calls {@code toolName} of {@link StreamingTools}. */
+  private static ToolRun runCalling(
+      String toolName, ImmutableMap<String, Object> args, int resultCount, int messageCount)
+      throws InterruptedException {
+    CompletableSubject modelDone = CompletableSubject.create();
+    TestLlm testLlm = modelCallingTool(modelDone, toolName, args);
+    LiveRequestQueue liveRequestQueue = new LiveRequestQueue();
+    InMemoryRunner runner =
+        new InMemoryRunner(
+            LlmAgent.builder()
+                .name("root_agent")
+                .model(testLlm)
+                .tools(FunctionTool.create(StreamingTools.class, toolName))
+                .build());
+    Session session = runner.sessionService().createSession("test-app", "test-user").blockingGet();
+    TestSubscriber<Event> run =
+        runner.runLive(session, liveRequestQueue, BIDI_STREAMING_RUN_CONFIG).test();
+    // The pending answer comes on top of the results.
+    assertThat(awaitContentsSent(testLlm, resultCount + 1)).isTrue();
+    assertThat(awaitMessages(run, messageCount)).isTrue();
+    List<Event> events = finishRun(run, liveRequestQueue, modelDone);
+    return new ToolRun(
+        runner,
+        session.sessionKey(),
+        testLlm,
+        ImmutableList.copyOf(events),
+        runner.sessionService().listEvents(session.sessionKey()).blockingGet().events(),
+        partialContentsSent(testLlm));
+  }
+
+  /**
+   * Runs an agent whose model calls {@code toolName} of {@link StreamingTools}, and returns the
+   * partial contents the model receives.
+   */
+  private static ImmutableList<Content> partialContentsSentWhenCalling(
+      String toolName, ImmutableMap<String, Object> args, int resultCount)
+      throws InterruptedException {
+    return runCalling(toolName, args, resultCount, /* messageCount= */ 0).contentsSent();
+  }
+
+  /** Returns a model that calls {@code toolName} once and streams until {@code done}. */
+  private static TestLlm modelCallingTool(
+      CompletableSubject done, String toolName, ImmutableMap<String, Object> args) {
+    Part functionCall =
+        Part.builder()
+            .functionCall(FunctionCall.builder().id(CALL_ID).name(toolName).args(args).build())
+            .build();
+    return openModelStream(
+        done,
+        LlmResponse.builder()
+            .content(Content.builder().role("model").parts(functionCall).build())
+            .turnComplete(false)
+            .build(),
+        LlmResponse.builder().turnComplete(true).build());
+  }
+
+  private static boolean awaitContentsSent(TestLlm testLlm, int count) {
+    return testLlm.waitForLiveRequests(
+        request -> request.content().isPresent(), count, Duration.ofSeconds(20));
+  }
+
+  private static ImmutableList<Content> partialContentsSent(TestLlm testLlm) {
+    return testLlm.getLiveRequestHistory().stream()
+        .filter(LiveRequest::isPartial)
+        .flatMap(request -> request.content().stream())
+        .collect(toImmutableList());
+  }
+
+  private static Content toolResult(String toolName, ImmutableMap<String, Object> response) {
+    return Content.builder()
+        .role("user")
+        .parts(
+            Part.builder()
+                .functionResponse(
+                    FunctionResponse.builder()
+                        .id(CALL_ID)
+                        .name(toolName)
+                        .response(response)
+                        .build())
+                .build())
+        .build();
   }
 }

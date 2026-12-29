@@ -441,10 +441,10 @@ public final class AgentTransferTest {
 
   /** A streaming tool whose updates are sent by the test. */
   public static final class StreamingSource {
-    final PublishProcessor<ImmutableMap<String, Object>> updates = PublishProcessor.create();
+    final PublishProcessor<Object> updates = PublishProcessor.create();
     final AtomicBoolean started = new AtomicBoolean();
 
-    public Flowable<ImmutableMap<String, Object>> monitor() {
+    public Flowable<Object> monitor() {
       return updates.doOnSubscribe(unused -> started.set(true));
     }
   }
@@ -482,14 +482,57 @@ public final class AgentTransferTest {
     assertThat(simplifyEvents(testSubscriber.values())).contains("sub_agent_1: response1");
     source.updates.onNext(ImmutableMap.of("update", "after transfer"));
 
-    assertThat(
-            testLlm.getLiveRequestHistory().stream()
-                .flatMap(request -> request.content().stream())
-                .map(Content::text)
-                .anyMatch(text -> text != null && text.startsWith("Function monitor returned:")))
-        .isFalse();
+    assertThat(testLlm.getFunctionResponses("monitor"))
+        .doesNotContain(ImmutableMap.of("update", "after transfer"));
     assertThat(source.started.get()).isTrue();
     assertThat(source.updates.hasSubscribers()).isFalse();
+    testSubscriber.cancel();
+  }
+
+  @Test
+  public void runLive_transferAfterTwoCallsOfOneStreamingTool_deliversNoLaterMessage()
+      throws Exception {
+    StreamingSource source = new StreamingSource();
+    Event message =
+        Event.builder().content(Content.fromParts(Part.fromText("after transfer"))).build();
+    LlmResponse call =
+        createLlmResponse(Content.fromParts(Part.fromFunctionCall("monitor", ImmutableMap.of())));
+    UnicastProcessor<LlmResponse> subAgentResponses = UnicastProcessor.create();
+    TestLlm testLlm =
+        createTestLlm(
+            Flowable.just(
+                call,
+                call,
+                createLlmResponse(Content.fromParts(createTransferCallPart("sub_agent_1")))),
+            subAgentResponses.doOnSubscribe(unused -> source.updates.onNext(message)));
+    LlmAgent subAgent1 =
+        createTestAgentBuilder(testLlm).name("sub_agent_1").executor(Runnable::run).build();
+    LlmAgent rootAgent =
+        createTestAgentBuilder(testLlm)
+            .name("root_agent")
+            .executor(Runnable::run)
+            .tools(FunctionTool.create(source, "monitor"))
+            .subAgents(ImmutableList.of(subAgent1))
+            .build();
+    InvocationContext invocationContext = createInvocationContext(rootAgent);
+    Runner runner = getRunnerAndCreateSession(rootAgent, invocationContext.session());
+
+    TestSubscriber<Event> testSubscriber =
+        runner
+            .runLive(
+                invocationContext.session(),
+                new LiveRequestQueue(),
+                RunConfig.builder().setStreamingMode(StreamingMode.BIDI).build())
+            .test();
+    subAgentResponses.onNext(createTextLlmResponse("response1"));
+    testSubscriber.awaitCount(7);
+    source.updates.onNext(message);
+    subAgentResponses.onNext(createTextLlmResponse("response2"));
+    testSubscriber.awaitCount(8);
+
+    assertThat(simplifyEvents(testSubscriber.values()).subList(6, 8))
+        .containsExactly("sub_agent_1: response1", "sub_agent_1: response2")
+        .inOrder();
     testSubscriber.cancel();
   }
 
@@ -527,12 +570,8 @@ public final class AgentTransferTest {
     assertThat(simplifyEvents(testSubscriber.values())).contains("sub_agent_1: response1");
     source.updates.onNext(ImmutableMap.of("update", "after transfer"));
 
-    assertThat(
-            testLlm.getLiveRequestHistory().stream()
-                .flatMap(request -> request.content().stream())
-                .map(Content::text)
-                .anyMatch(text -> text != null && text.startsWith("Function monitor returned:")))
-        .isFalse();
+    assertThat(testLlm.getFunctionResponses("monitor"))
+        .doesNotContain(ImmutableMap.of("update", "after transfer"));
     assertThat(source.started.get()).isTrue();
     assertThat(source.updates.hasSubscribers()).isFalse();
     testSubscriber.cancel();

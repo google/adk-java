@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.introspect.AnnotatedMember;
 import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
 import com.google.adk.JsonBaseModel;
+import com.google.adk.events.Event;
 import com.google.common.base.Strings;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Schema;
@@ -118,17 +119,32 @@ public final class FunctionCallingUtils {
       builder.response(Schema.builder().type("NULL").build());
     } else {
       Type actualReturnType = returnType;
+      boolean streamsAnyValue = false;
       if (returnType instanceof ParameterizedType parameterizedReturnType) {
         String rawTypeName = ((Class<?>) parameterizedReturnType.getRawType()).getName();
         if (rawTypeName.equals("io.reactivex.rxjava3.core.Maybe")
             || rawTypeName.equals("io.reactivex.rxjava3.core.Single")
             || rawTypeName.equals("io.reactivex.rxjava3.core.Flowable")) {
           actualReturnType = parameterizedReturnType.getActualTypeArguments()[0];
+          streamsAnyValue =
+              rawTypeName.equals("io.reactivex.rxjava3.core.Flowable")
+                  && isAnyValueOrEvent(actualReturnType);
         }
       }
-      builder.response(buildSchemaFromType(actualReturnType));
+      if (!streamsAnyValue) {
+        builder.response(buildSchemaFromType(actualReturnType));
+      }
     }
     return builder.build();
+  }
+
+  /**
+   * Returns whether a stream of {@code itemType} says nothing about the results the model gets: it
+   * may hold any value, or only events, which go to the user.
+   */
+  private static boolean isAnyValueOrEvent(Type itemType) {
+    Class<?> itemClass = defaultObjectMapper.constructType(itemType).getRawClass();
+    return itemClass.equals(Object.class) || itemClass.equals(Event.class);
   }
 
   static FunctionDeclaration buildFunctionDeclaration(JsonBaseModel func, String description) {

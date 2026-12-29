@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
+import com.google.adk.events.Event;
 import com.google.adk.events.ToolConfirmation;
 import com.google.adk.sessions.InMemorySessionService;
 import com.google.adk.sessions.Session;
@@ -32,6 +33,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.FunctionDeclaration;
 import com.google.genai.types.Schema;
 import com.google.protobuf.Timestamp;
+import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.lang.reflect.Method;
@@ -166,6 +168,49 @@ public final class FunctionToolTest {
                         .build())
                 .response(Schema.builder().type("NULL").build())
                 .build());
+  }
+
+  @Test
+  public void create_streamOfObjects_declaresNoResponse() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "streamsObjects");
+
+    assertThat(tool.declaration().get().response()).isEmpty();
+  }
+
+  @Test
+  public void create_streamOfUnknownValues_declaresNoResponse() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "streamsUnknownValues");
+
+    assertThat(tool.declaration().get().response()).isEmpty();
+  }
+
+  @Test
+  public void create_streamOfEvents_declaresNoResponse() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "streamsEvents");
+
+    assertThat(tool.declaration().get().response()).isEmpty();
+  }
+
+  @Test
+  public void create_streamOfStrings_declaresStringResponse() {
+    FunctionTool tool = FunctionTool.create(Functions.class, "streamsStrings");
+
+    assertThat(tool.declaration().get().response())
+        .hasValue(Schema.builder().type("STRING").build());
+  }
+
+  @Test
+  public void create_returningObject_throws() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> FunctionTool.create(Functions.class, "returnsObject"));
+  }
+
+  @Test
+  public void create_returningSingleOfObject_throws() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> FunctionTool.create(Functions.class, "returnsSingleOfObject"));
   }
 
   @Test
@@ -1035,6 +1080,29 @@ public final class FunctionToolTest {
   }
 
   static class Functions {
+    public static Flowable<Object> streamsObjects() {
+      return Flowable.empty();
+    }
+
+    public static Flowable<?> streamsUnknownValues() {
+      return Flowable.empty();
+    }
+
+    public static Flowable<Event> streamsEvents() {
+      return Flowable.empty();
+    }
+
+    public static Flowable<String> streamsStrings() {
+      return Flowable.empty();
+    }
+
+    public static Object returnsObject() {
+      return "value";
+    }
+
+    public static Single<Object> returnsSingleOfObject() {
+      return Single.just("value");
+    }
 
     @Annotations.Schema(
         name = "doThing",

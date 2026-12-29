@@ -748,6 +748,9 @@ public abstract class BaseLlmFlow implements BaseFlow {
           // writes.
           FlowableProcessor<Event> blockedInputTurns =
               UnicastProcessor.<Event>create().toSerialized();
+          // Messages from the connection's streaming tools to the user.
+          FlowableProcessor<Event> toolMessages = UnicastProcessor.<Event>create().toSerialized();
+          Functions.setLiveUserEvents(invocationContext, toolMessages);
           Disposable sendTask =
               startLiveSendLoop(
                   invocationContext,
@@ -823,11 +826,15 @@ public abstract class BaseLlmFlow implements BaseFlow {
                           restartEventIds,
                           closingAnswer,
                           flowAnswers,
+                          toolMessages,
                           closeConnection))
                   .takeUntil(endsConnection)
+                  .doOnComplete(toolMessages::onComplete)
                   .flatMap(event ->
                       followLiveEvent(
                           invocationContext, event, spanContext, closeAfterAnswer, restartEventIds))
+                  // Joined after the steps above, which would send an answer in it to the model.
+                  .mergeWith(toolMessages)
                   // Also closes when the model stream ends, stopping the send loop as in ADK
                   // Python. Unlike doFinally, doOnTerminate runs before downstream sees
                   // termination.
@@ -1036,8 +1043,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
 
   /**
    * Queues the function responses in {@code event} for the model. When the event ends the
-   * connection, stops the connection's streaming tools; a restart also closes the connection at
-   * once.
+   * connection, stops the connection's streaming tools and their messages to the user; a restart
+   * also closes the connection at once.
    */
   private static void onLiveEvent(
       InvocationContext invocationContext,
@@ -1046,12 +1053,15 @@ public abstract class BaseLlmFlow implements BaseFlow {
       Set<String> restartEventIds,
       AtomicReference<Content> closingAnswer,
       Set<Content> flowAnswers,
+      FlowableProcessor<Event> toolMessages,
       Action closeConnection)
       throws Throwable {
     ImmutableList<FunctionResponse> functionResponses = event.functionResponses();
     boolean endsThisConnection = endsConnection.test(event);
     if (endsThisConnection) {
       stopStreamingTools(invocationContext);
+      // A tool left running must not write into the next agent's or connection's run.
+      toolMessages.onComplete();
     }
     if (!functionResponses.isEmpty()) {
       Content answer = event.content().get();

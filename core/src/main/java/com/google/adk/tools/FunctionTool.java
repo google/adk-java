@@ -20,6 +20,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.events.Event;
 import com.google.adk.sessions.StateSchemaException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -41,7 +42,12 @@ import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** FunctionTool implements a customized function calling tool. */
+/**
+ * FunctionTool implements a customized function calling tool.
+ *
+ * <p>In a live run, a function that returns a {@link Flowable} streams its values: the content of
+ * an {@link Event} goes to the user, and any other value to the model.
+ */
 public class FunctionTool extends BaseTool {
 
   private static final Logger logger = LoggerFactory.getLogger(FunctionTool.class);
