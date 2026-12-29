@@ -53,6 +53,7 @@ import dev.langchain4j.data.message.VideoContent;
 import dev.langchain4j.data.pdf.PdfFile;
 import dev.langchain4j.data.video.Video;
 import dev.langchain4j.exception.UnsupportedFeatureException;
+import dev.langchain4j.model.ModelProvider;
 import dev.langchain4j.model.TokenCountEstimator;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.StreamingChatModel;
@@ -68,6 +69,7 @@ import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
 import dev.langchain4j.model.chat.request.json.JsonSchemaElement;
 import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.chat.response.PartialThinking;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import dev.langchain4j.model.output.TokenUsage;
 import io.reactivex.rxjava3.core.BackpressureStrategy;
@@ -211,7 +213,8 @@ public abstract class LangChain4j extends BaseLlm {
         return Flowable.error(new IllegalStateException("StreamingChatModel is not configured"));
       }
 
-      ChatRequest chatRequest = toChatRequest(llmRequest);
+      ModelProvider provider = this.streamingChatModel().provider();
+      ChatRequest chatRequest = toChatRequest(llmRequest, provider);
 
       return Flowable.create(
           emitter -> {
@@ -233,17 +236,34 @@ public abstract class LangChain4j extends BaseLlm {
                       }
 
                       @Override
+                      public void onPartialThinking(PartialThinking partialThinking) {
+                        if (partialThinking == null
+                            || partialThinking.text() == null
+                            || partialThinking.text().isEmpty()) {
+                          return;
+                        }
+                        emitter.onNext(
+                            LlmResponse.builder()
+                                .content(
+                                    Content.builder()
+                                        .role("model")
+                                        .parts(
+                                            Part.builder()
+                                                .text(partialThinking.text())
+                                                .thought(true)
+                                                .build())
+                                        .build())
+                                .partial(true)
+                                .build());
+                      }
+
+                      @Override
                       public void onCompleteResponse(ChatResponse chatResponse) {
                         // Ends every turn, even an empty one, or the flow calls the model again.
                         LlmResponse.Builder response;
                         try {
                           AiMessage aiMessage = chatResponse.aiMessage();
-                          // A streamed turn with no calls and an empty text has no parts.
-                          List<Part> parts =
-                              aiMessage.hasToolExecutionRequests()
-                                      || (aiMessage.text() != null && !aiMessage.text().isEmpty())
-                                  ? toParts(aiMessage)
-                                  : List.of();
+                          List<Part> parts = toParts(aiMessage);
                           response =
                               LlmResponse.builder()
                                   .content(Content.builder().role("model").parts(parts).build());
@@ -270,7 +290,8 @@ public abstract class LangChain4j extends BaseLlm {
         return Flowable.error(new IllegalStateException("ChatModel is not configured"));
       }
 
-      ChatRequest chatRequest = toChatRequest(llmRequest);
+      ModelProvider provider = this.chatModel().provider();
+      ChatRequest chatRequest = toChatRequest(llmRequest, provider);
       ChatResponse chatResponse = chatModel().chat(chatRequest);
       LlmResponse llmResponse = toLlmResponse(chatResponse, chatRequest);
 
@@ -278,7 +299,16 @@ public abstract class LangChain4j extends BaseLlm {
     }
   }
 
-  private ChatRequest toChatRequest(LlmRequest llmRequest) {
+  private static boolean isGoogleAiGeminiProvider(@Nullable ModelProvider provider) {
+    return provider == ModelProvider.GOOGLE_AI_GEMINI;
+  }
+
+  private static boolean isAnthropicProvider(@Nullable ModelProvider provider) {
+    return provider == ModelProvider.ANTHROPIC
+        || provider == ModelProvider.GOOGLE_VERTEX_AI_ANTHROPIC;
+  }
+
+  private ChatRequest toChatRequest(LlmRequest llmRequest, @Nullable ModelProvider provider) {
     ChatRequest.Builder requestBuilder = ChatRequest.builder();
 
     List<ToolSpecification> toolSpecifications = toToolSpecifications(llmRequest);
@@ -346,22 +376,25 @@ public abstract class LangChain4j extends BaseLlm {
       }
     }
 
-    return requestBuilder.messages(toMessages(llmRequest)).build();
+    return requestBuilder.messages(toMessages(llmRequest, provider)).build();
   }
 
-  private List<ChatMessage> toMessages(LlmRequest llmRequest) {
+  private List<ChatMessage> toMessages(LlmRequest llmRequest, @Nullable ModelProvider provider) {
     List<ChatMessage> messages =
         new ArrayList<>(
             llmRequest.getSystemInstructions().stream().map(SystemMessage::from).toList());
-    llmRequest.contents().forEach(content -> messages.addAll(toChatMessage(content)));
+    llmRequest.contents().forEach(content -> messages.addAll(toChatMessage(content, provider)));
     return messages;
   }
 
-  private List<ChatMessage> toChatMessage(Content content) {
+  private List<ChatMessage> toChatMessage(Content content, @Nullable ModelProvider provider) {
     String role = content.role().orElseThrow().toLowerCase();
     return switch (role) {
       case "user" -> toUserOrToolResultMessage(content);
-      case "model", "assistant" -> List.of(toAiMessage(content));
+      case "model", "assistant" -> {
+        AiMessage aiMessage = toAiMessage(content, provider);
+        yield aiMessage == null ? List.of() : List.of(aiMessage);
+      }
       default -> throw new IllegalStateException("Unexpected role: " + role);
     };
   }
@@ -480,36 +513,77 @@ public abstract class LangChain4j extends BaseLlm {
     }
   }
 
-  private AiMessage toAiMessage(Content content) {
+  private @Nullable AiMessage toAiMessage(Content content, @Nullable ModelProvider provider) {
+    boolean geminiProvider = isGoogleAiGeminiProvider(provider);
+    boolean anthropicProvider = isAnthropicProvider(provider);
     List<String> texts = new ArrayList<>();
+    List<String> thinkings = new ArrayList<>();
     List<ToolExecutionRequest> toolExecutionRequests = new ArrayList<>();
 
-    content
-        .parts()
-        .orElse(List.of())
-        .forEach(
-            part -> {
-              if (part.text().isPresent()) {
-                texts.add(part.text().get());
-              } else if (part.functionCall().isPresent()) {
-                FunctionCall functionCall = part.functionCall().get();
-                ToolExecutionRequest toolExecutionRequest =
-                    ToolExecutionRequest.builder()
-                        .id(functionCall.id().orElseThrow())
-                        .name(functionCall.name().orElseThrow())
-                        .arguments(toJson(functionCall.args().orElseThrow()))
-                        .build();
-                toolExecutionRequests.add(toolExecutionRequest);
-              } else {
-                throw new IllegalStateException(
-                    "Either text or functionCall is expected, but was: " + part);
-              }
-            });
+    for (Part part : content.parts().orElse(List.of())) {
+      if (part.thought().orElse(false) && !hasContentFields(part)) {
+        // Anthropic requires signed thinking blocks on replay; skip thought parts so unsigned
+        // blocks do not trigger HTTP 400 errors.
+        if (!anthropicProvider && part.text().isPresent() && !part.text().get().isEmpty()) {
+          thinkings.add(part.text().get());
+        }
+      } else if (part.functionCall().isPresent()) {
+        FunctionCall functionCall = part.functionCall().get();
+        ToolExecutionRequest toolExecutionRequest =
+            ToolExecutionRequest.builder()
+                .id(functionCall.id().orElseThrow())
+                .name(functionCall.name().orElseThrow())
+                .arguments(toJson(functionCall.args().orElse(Map.of())))
+                .build();
+        toolExecutionRequests.add(toolExecutionRequest);
+      } else if (part.text().isPresent()) {
+        if (!part.text().get().isEmpty()) {
+          texts.add(part.text().get());
+        }
+      } else if (!isContentFreeSignature(part)) {
+        // Standalone content-free signature parts cannot be represented independently in
+        // LangChain4j history; ignore them and reject all other unsupported part types.
+        throw new IllegalStateException(
+            "Either text or functionCall is expected, but was: " + part);
+      }
+    }
 
-    return AiMessage.builder()
-        .text(String.join("\n", texts))
-        .toolExecutionRequests(toolExecutionRequests)
-        .build();
+    // Omit turns with nothing replayable (e.g. empty text, standalone signatures, or filtered
+    // Anthropic thoughts). Also omit thought-only turns for Gemini: LangChain4j defaults
+    // sendThinking to false and would serialize them as {"role":"model","parts":[]}.
+    if (texts.isEmpty()
+        && toolExecutionRequests.isEmpty()
+        && (geminiProvider || thinkings.isEmpty())) {
+      return null;
+    }
+
+    AiMessage.Builder builder =
+        AiMessage.builder()
+            .text(texts.isEmpty() ? null : String.join("\n", texts))
+            .toolExecutionRequests(toolExecutionRequests);
+    if (!thinkings.isEmpty()) {
+      builder.thinking(String.join("\n", thinkings));
+    }
+    return builder.build();
+  }
+
+  private static boolean hasContentFields(Part part) {
+    return part.functionCall().isPresent()
+        || part.functionResponse().isPresent()
+        || part.inlineData().isPresent()
+        || part.fileData().isPresent()
+        || part.executableCode().isPresent()
+        || part.codeExecutionResult().isPresent()
+        || part.toolCall().isPresent()
+        || part.toolResponse().isPresent()
+        || part.audioTranscription().isPresent();
+  }
+
+  private static boolean isContentFreeSignature(Part part) {
+    return part.thoughtSignature().map(signature -> signature.length > 0).orElse(false)
+        && !part.thought().orElse(false)
+        && part.text().map(String::isEmpty).orElse(true)
+        && !hasContentFields(part);
   }
 
   private String toJson(Object object) {
@@ -715,8 +789,14 @@ public abstract class LangChain4j extends BaseLlm {
   }
 
   private LlmResponse toLlmResponse(ChatResponse chatResponse, ChatRequest chatRequest) {
-    Content content =
-        Content.builder().role("model").parts(toParts(chatResponse.aiMessage())).build();
+    AiMessage aiMessage = chatResponse.aiMessage();
+    List<Part> parts = toParts(aiMessage);
+    // Preserve non-streaming empty-string responses as an empty text Part so an agent's outputKey
+    // overwrites previous turn state rather than retaining stale values.
+    if (parts.isEmpty() && "".equals(aiMessage.text())) {
+      parts = List.of(Part.fromText(""));
+    }
+    Content content = Content.builder().role("model").parts(parts).build();
 
     LlmResponse.Builder builder = LlmResponse.builder().content(content);
     usageMetadata(chatResponse, chatRequest).ifPresent(builder::usageMetadata);
@@ -760,36 +840,30 @@ public abstract class LangChain4j extends BaseLlm {
   }
 
   private List<Part> toParts(AiMessage aiMessage) {
-    if (aiMessage.hasToolExecutionRequests()) {
-      List<Part> parts = new ArrayList<>();
-      String text = aiMessage.text();
-      if (text != null && !text.isEmpty()) {
-        parts.add(Part.fromText(text));
-      }
-      aiMessage
-          .toolExecutionRequests()
-          .forEach(
-              toolExecutionRequest -> {
-                FunctionCall functionCall =
-                    FunctionCall.builder()
-                        .id(
-                            toolExecutionRequest.id() != null
-                                ? toolExecutionRequest.id()
-                                : UUID.randomUUID().toString())
-                        .name(toolExecutionRequest.name())
-                        .args(toArgs(toolExecutionRequest))
-                        .build();
-                Part part = Part.builder().functionCall(functionCall).build();
-                parts.add(part);
-              });
-      return parts;
-    } else {
-      String text = aiMessage.text();
-      if (text == null) {
-        return List.of();
-      }
-      return List.of(Part.builder().text(text).build());
+    List<Part> parts = new ArrayList<>();
+    String thinking = aiMessage.thinking();
+    if (thinking != null && !thinking.isEmpty()) {
+      parts.add(Part.builder().text(thinking).thought(true).build());
     }
+    String text = aiMessage.text();
+    if (text != null && !text.isEmpty()) {
+      parts.add(Part.fromText(text));
+    }
+    if (aiMessage.hasToolExecutionRequests()) {
+      for (ToolExecutionRequest toolExecutionRequest : aiMessage.toolExecutionRequests()) {
+        FunctionCall functionCall =
+            FunctionCall.builder()
+                .id(
+                    toolExecutionRequest.id() != null
+                        ? toolExecutionRequest.id()
+                        : UUID.randomUUID().toString())
+                .name(toolExecutionRequest.name())
+                .args(toArgs(toolExecutionRequest))
+                .build();
+        parts.add(Part.builder().functionCall(functionCall).build());
+      }
+    }
+    return parts;
   }
 
   private Map<String, Object> toArgs(ToolExecutionRequest toolExecutionRequest) {
