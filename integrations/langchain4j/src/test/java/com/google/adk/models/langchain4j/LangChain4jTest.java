@@ -458,6 +458,22 @@ class LangChain4jTest {
   }
 
   @Test
+  @DisplayName("Should end a streamed turn with empty text and no calls with an empty response")
+  void testGenerateContentWithStreamingChatModel_endsAnEmptyTextTurnWithAResponse() {
+    final StreamedTurn turn = startStreamedTurn();
+
+    turn.handler()
+        .onCompleteResponse(
+            ChatResponse.builder().aiMessage(AiMessage.builder().text("").build()).build());
+
+    turn.subscriber().assertComplete();
+    final List<LlmResponse> responses = turn.subscriber().values();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).partial()).isEmpty();
+    assertThat(responses.get(0).content().orElseThrow().parts().orElseThrow()).isEmpty();
+  }
+
+  @Test
   @DisplayName("Should end a streamed turn with an error when its calls can't be read")
   void testGenerateContentWithStreamingChatModel_endsWithAnErrorForUnreadableCallArguments() {
     final StreamedTurn turn = startStreamedTurn();
@@ -546,6 +562,35 @@ class LangChain4jTest {
     assertThat(parts.get(0).text()).hasValue("Let me check.");
     assertThat(parts.subList(1, 3).stream().map(part -> part.functionCall().orElseThrow().id()))
         .containsExactly(Optional.of("c1"), Optional.of("c2"));
+  }
+
+  @Test
+  @DisplayName("Should keep the text of a non-streamed turn that also has calls")
+  void testGenerateContentWithChatModel_keepsTheTextNextToCalls() {
+    final AiMessage aiMessage =
+        AiMessage.builder()
+            .text("Let me check.")
+            .toolExecutionRequests(
+                List.of(
+                    ToolExecutionRequest.builder()
+                        .id("c1")
+                        .name("getWeather")
+                        .arguments("{\"city\":\"Paris\"}")
+                        .build()))
+            .build();
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(ChatResponse.builder().aiMessage(aiMessage).build());
+    final LlmRequest llmRequest =
+        LlmRequest.builder()
+            .contents(List.of(Content.fromParts(Part.fromText("What's the weather in Paris?"))))
+            .build();
+
+    final LlmResponse response = langChain4j.generateContent(llmRequest, false).blockingFirst();
+
+    final List<Part> parts = response.content().orElseThrow().parts().orElseThrow();
+    assertThat(parts).hasSize(2);
+    assertThat(parts.get(0).text()).hasValue("Let me check.");
+    assertThat(parts.get(1).functionCall().orElseThrow().id()).hasValue("c1");
   }
 
   @Test

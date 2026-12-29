@@ -127,17 +127,12 @@ class LangChain4jIntegrationTest {
     Event eventThree = events.get(2);
 
     // assert the first event is a function call
-    assertTrue(eventOne.content().isPresent());
-    Content contentOne = eventOne.content().get();
-    assertTrue(contentOne.parts().isPresent());
-    List<Part> partsOne = contentOne.parts().get();
-    assertEquals(1, partsOne.size());
-    Optional<FunctionCall> functionCall = partsOne.get(0).functionCall();
-    assertTrue(functionCall.isPresent());
-    assertTrue(functionCall.get().name().isPresent());
-    assertEquals("getWeather", functionCall.get().name().get());
-    assertTrue(functionCall.get().args().isPresent());
-    assertTrue(functionCall.get().args().get().containsKey("city"));
+    assertEquals(1, eventOne.functionCalls().size());
+    FunctionCall functionCall = eventOne.functionCalls().get(0);
+    assertTrue(functionCall.name().isPresent());
+    assertEquals("getWeather", functionCall.name().get());
+    assertTrue(functionCall.args().isPresent());
+    assertTrue(functionCall.args().get().containsKey("city"));
 
     // assert the second event is a function response
     assertTrue(eventTwo.content().isPresent());
