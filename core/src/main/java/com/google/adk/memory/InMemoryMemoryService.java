@@ -17,12 +17,14 @@
 package com.google.adk.memory;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static java.util.Comparator.comparingLong;
 
 import com.google.adk.events.Event;
 import com.google.adk.sessions.Session;
 import com.google.common.base.CharMatcher;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
@@ -39,12 +41,15 @@ import java.util.regex.Pattern;
 /**
  * An in-memory memory service for prototyping purposes only.
  *
- * <p>Uses keyword matching instead of semantic search.
+ * <p>Uses keyword matching instead of semantic search. A search returns at most ten memories, the
+ * ones sharing the most words with the query, and never matches or returns the model's thoughts.
  */
 public final class InMemoryMemoryService implements BaseMemoryService {
 
   // Letters, numbers and _, as Python's \w+ matches them.
   private static final Pattern WORD_PATTERN = Pattern.compile("[\\p{L}\\p{N}_]+");
+
+  private static final int MAX_SEARCH_RESULTS = 10;
 
   /** Keys are "app_name/user_id", values are maps of "session_id" to a list of events. */
   private final Map<String, Map<String, List<Event>>> sessionEvents;
@@ -80,65 +85,81 @@ public final class InMemoryMemoryService implements BaseMemoryService {
 
   @Override
   public Single<SearchMemoryResponse> searchMemory(String appName, String userId, String query) {
-    return Single.fromCallable(
-        () -> {
-          String key = userKey(appName, userId);
+    return Single.fromCallable(() -> {
+      String key = userKey(appName, userId);
 
-          if (!sessionEvents.containsKey(key)) {
-            return SearchMemoryResponse.builder().build();
+      if (!sessionEvents.containsKey(key)) {
+        return SearchMemoryResponse.builder().build();
+      }
+
+      Map<String, List<Event>> userSessions = sessionEvents.get(key);
+
+      ImmutableSet<String> wordsInQuery = extractWordsLower(query);
+
+      List<ScoredMemory> scoredMemories = new ArrayList<>();
+
+      for (List<Event> eventsInSession : userSessions.values()) {
+        for (Event event : eventsInSession) {
+          if (event.content().isEmpty() || event.content().get().parts().isEmpty()) {
+            continue;
           }
 
-          Map<String, List<Event>> userSessions = sessionEvents.get(key);
+          Content content = event.content().get();
+          // As in Python ADK, thoughts are the model's reasoning rather than conversation, so
+          // they are neither matched nor returned.
+          ImmutableList<Part> visibleParts =
+              content.parts().get().stream()
+                  .filter(part -> !part.thought().orElse(false))
+                  .collect(toImmutableList());
+          List<String> eventTexts = new ArrayList<>();
+          for (Part part : visibleParts) {
+            part.text().filter(text -> !text.isEmpty()).ifPresent(eventTexts::add);
+          }
+          String eventText = String.join(" ", eventTexts);
+          ImmutableSet<String> wordsInEvent = extractSearchableWords(eventText);
 
-          ImmutableSet<String> wordsInQuery = extractWordsLower(query);
-
-          List<MemoryEntry> matchingMemories = new ArrayList<>();
-
-          for (List<Event> eventsInSession : userSessions.values()) {
-            for (Event event : eventsInSession) {
-              if (event.content().isEmpty() || event.content().get().parts().isEmpty()) {
-                continue;
-              }
-
-              List<String> eventTexts = new ArrayList<>();
-              for (Part part : event.content().get().parts().get()) {
-                part.text().filter(text -> !text.isEmpty()).ifPresent(eventTexts::add);
-              }
-              String eventText = String.join(" ", eventTexts);
-              ImmutableSet<String> wordsInEvent = extractSearchableWords(eventText);
-
-              if (wordsInEvent.isEmpty()) {
-                continue;
-              }
-
-              // A non-ASCII query word also matches inside the text, as Japanese and Chinese put no
-              // spaces between words.
-              String eventTextLower =
-                  Normalizer.normalize(eventText, Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
-              boolean matches =
-                  wordsInQuery.stream()
-                      .anyMatch(
-                          word ->
-                              wordsInEvent.contains(word)
-                                  || (!CharMatcher.ascii().matchesAllOf(word)
-                                      && eventTextLower.contains(word)));
-              if (matches) {
-                MemoryEntry memory =
-                    MemoryEntry.builder()
-                        .content(event.content().get())
-                        .author(event.author())
-                        .timestamp(formatTimestamp(event.timestamp()))
-                        .build();
-                matchingMemories.add(memory);
-              }
-            }
+          if (wordsInEvent.isEmpty()) {
+            continue;
           }
 
-          return SearchMemoryResponse.builder()
-              .memories(ImmutableList.copyOf(matchingMemories))
-              .build();
-        });
+          // A non-ASCII query word also matches inside the text, as Japanese and Chinese put no
+          // spaces between words.
+          String eventTextLower =
+              Normalizer.normalize(eventText, Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
+          long matchedWords =
+              wordsInQuery.stream()
+                  .filter(word ->
+                      wordsInEvent.contains(word)
+                          || (!CharMatcher.ascii().matchesAllOf(word)
+                              && eventTextLower.contains(word)))
+                  .count();
+          if (matchedWords > 0) {
+            MemoryEntry memory =
+                MemoryEntry.builder()
+                    .content(content.toBuilder().parts(visibleParts).build())
+                    .author(event.author())
+                    .timestamp(formatTimestamp(event.timestamp()))
+                    .build();
+            scoredMemories.add(new ScoredMemory(matchedWords, memory));
+          }
+        }
+      }
+
+      // Almost any two texts share a word, and callers such as LoadMemoryTool hand every result
+      // to the model. Keep the memories matching the most query words; the sort is stable, so
+      // memories matching equally keep the order they were found in.
+      scoredMemories.sort(comparingLong(ScoredMemory::matchedWords).reversed());
+      return SearchMemoryResponse.builder()
+          .memories(
+              scoredMemories.stream()
+                  .limit(MAX_SEARCH_RESULTS)
+                  .map(ScoredMemory::memory)
+                  .collect(toImmutableList()))
+          .build();
+    });
   }
+
+  private record ScoredMemory(long matchedWords, MemoryEntry memory) {}
 
   /** Extracts words from a string and converts them to lowercase. */
   private static ImmutableSet<String> extractWordsLower(String text) {
