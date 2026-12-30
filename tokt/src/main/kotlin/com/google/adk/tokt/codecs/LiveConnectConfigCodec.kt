@@ -16,15 +16,19 @@
 
 package com.google.adk.tokt.codecs
 
+import com.google.adk.kt.types.ActivityHandling as KtActivityHandling
 import com.google.adk.kt.types.AutomaticActivityDetection as KtAutomaticActivityDetection
 import com.google.adk.kt.types.AvatarConfig as KtAvatarConfig
 import com.google.adk.kt.types.ContextWindowCompressionConfig as KtContextWindowCompressionConfig
 import com.google.adk.kt.types.CustomizedAvatar as KtCustomizedAvatar
+import com.google.adk.kt.types.EndSensitivity as KtEndSensitivity
 import com.google.adk.kt.types.LiveConnectConfig as KtLiveConnectConfig
 import com.google.adk.kt.types.ProactivityConfig as KtProactivityConfig
 import com.google.adk.kt.types.RealtimeInputConfig as KtRealtimeInputConfig
 import com.google.adk.kt.types.SessionResumptionConfig as KtSessionResumptionConfig
+import com.google.adk.kt.types.StartSensitivity as KtStartSensitivity
 import com.google.adk.kt.types.TranslationConfig as KtTranslationConfig
+import com.google.adk.kt.types.TurnCoverage as KtTurnCoverage
 import com.google.genai.types.ActivityHandling as GenaiActivityHandling
 import com.google.genai.types.AutomaticActivityDetection as GenaiAutomaticActivityDetection
 import com.google.genai.types.AvatarConfig as GenaiAvatarConfig
@@ -41,6 +45,7 @@ import com.google.genai.types.SlidingWindow as GenaiSlidingWindow
 import com.google.genai.types.StartSensitivity as GenaiStartSensitivity
 import com.google.genai.types.TranslationConfig as GenaiTranslationConfig
 import com.google.genai.types.TurnCoverage as GenaiTurnCoverage
+import kotlin.jvm.optionals.getOrNull
 
 /**
  * Converts the Kotlin [KtLiveConnectConfig] to the genai [GenaiLiveConnectConfig] an ADK Java model
@@ -93,13 +98,37 @@ private fun KtSessionResumptionConfig.toGenai(): GenaiSessionResumptionConfig {
   return builder.build()
 }
 
-private fun KtRealtimeInputConfig.toGenai(): GenaiRealtimeInputConfig {
+internal fun KtRealtimeInputConfig.toGenai(): GenaiRealtimeInputConfig {
   val builder = GenaiRealtimeInputConfig.builder()
   automaticActivityDetection?.let { builder.automaticActivityDetection(it.toGenai()) }
   activityHandling?.let { builder.activityHandling(GenaiActivityHandling(it.name)) }
   turnCoverage?.let { builder.turnCoverage(GenaiTurnCoverage(it.name)) }
   return builder.build()
 }
+
+internal fun GenaiRealtimeInputConfig.toKt(): KtRealtimeInputConfig {
+  require(interimTranscriptTimestampEnabled().isEmpty) {
+    "RunConfig setting not supported by the ADK Kotlin engine: " +
+      "realtimeInputConfig.interimTranscriptTimestampEnabled"
+  }
+  return KtRealtimeInputConfig(
+    automaticActivityDetection = automaticActivityDetection().getOrNull()?.toKt(),
+    activityHandling =
+      activityHandling().getOrNull()?.let { enumValueOf<KtActivityHandling>(it.toString()) },
+    turnCoverage = turnCoverage().getOrNull()?.let { enumValueOf<KtTurnCoverage>(it.toString()) },
+  )
+}
+
+private fun GenaiAutomaticActivityDetection.toKt(): KtAutomaticActivityDetection =
+  KtAutomaticActivityDetection(
+    disabled = disabled().getOrNull(),
+    startOfSpeechSensitivity =
+      startOfSpeechSensitivity().getOrNull()?.let { enumValueOf<KtStartSensitivity>(it.toString()) },
+    endOfSpeechSensitivity =
+      endOfSpeechSensitivity().getOrNull()?.let { enumValueOf<KtEndSensitivity>(it.toString()) },
+    prefixPaddingMs = prefixPaddingMs().getOrNull(),
+    silenceDurationMs = silenceDurationMs().getOrNull(),
+  )
 
 private fun KtAutomaticActivityDetection.toGenai(): GenaiAutomaticActivityDetection {
   val builder = GenaiAutomaticActivityDetection.builder()

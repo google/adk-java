@@ -24,6 +24,7 @@ import com.google.genai.types.AudioTranscriptionConfig;
 import com.google.genai.types.AvatarConfig;
 import com.google.genai.types.CustomizedAvatar;
 import com.google.genai.types.Modality;
+import com.google.genai.types.RealtimeInputConfig;
 import com.google.genai.types.SpeechConfig;
 import java.util.Optional;
 import org.junit.Test;
@@ -70,11 +71,22 @@ public final class RunConfigTest {
     assertThat(runConfig.streamingMode()).isEqualTo(RunConfig.StreamingMode.NONE);
     assertThat(runConfig.outputAudioTranscription()).isNull();
     assertThat(runConfig.inputAudioTranscription()).isNull();
+    assertThat(runConfig.realtimeInputConfig()).isNull();
     assertThat(runConfig.maxLlmCalls()).isEqualTo(500);
     assertThat(runConfig.autoCreateSession()).isFalse();
     assertThat(runConfig.dollarEscapedPlaceholders()).isFalse();
     assertThat(runConfig.groupFunctionResponsesInHistoryOverride()).isEmpty();
     assertThat(runConfig.groupFunctionResponsesInHistory()).isFalse();
+  }
+
+  @Test
+  public void realtimeInputConfig_propagatedByCopy() {
+    RealtimeInputConfig realtimeInputConfig = RealtimeInputConfig.builder().build();
+    RunConfig source = RunConfig.builder().realtimeInputConfig(realtimeInputConfig).build();
+
+    assertThat(RunConfig.builder(source).build().realtimeInputConfig())
+        .isEqualTo(realtimeInputConfig);
+    assertThat(source.toBuilder().build().realtimeInputConfig()).isEqualTo(realtimeInputConfig);
   }
 
   @Test

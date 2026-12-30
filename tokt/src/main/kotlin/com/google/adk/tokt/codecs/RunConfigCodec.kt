@@ -30,7 +30,7 @@ import com.google.genai.types.Modality as GenaiModality
  *
  * Streaming mode, the LLM call budget, custom metadata and tool execution mode cross both ways
  * (Java `NONE` and `PARALLEL_SUBSCRIBE` map to Kotlin `PARALLEL`); [toJava] also shows a BIDI run's
- * live settings (modalities, speech, transcriptions), and [fromJavaLive] reads them for a live run.
+ * live settings, and [fromJavaLive] reads them for a live run.
  * [fromJava] and [fromJavaLive] reject a Java setting the engine cannot honor rather than dropping
  * it silently.
  */
@@ -69,6 +69,7 @@ internal object RunConfigCodec {
         .speechConfig(config.live.speechConfig?.toGenai())
         .outputAudioTranscription(config.live.outputAudioTranscription?.toGenai())
         .inputAudioTranscription(config.live.inputAudioTranscription?.toGenai())
+        .realtimeInputConfig(config.live.realtimeInputConfig?.toGenai())
     }
     return builder.build()
   }
@@ -85,6 +86,7 @@ internal object RunConfigCodec {
       if (config.speechConfig() != null) add("speechConfig")
       if (config.outputAudioTranscription() != null) add("outputAudioTranscription")
       if (config.inputAudioTranscription() != null) add("inputAudioTranscription")
+      if (config.realtimeInputConfig() != null) add("realtimeInputConfig")
     }
     require(unsupported.isEmpty()) {
       "RunConfig settings not supported by the ADK Kotlin engine: $unsupported"
@@ -157,6 +159,7 @@ internal object RunConfigCodec {
             } else {
               KtAudioTranscriptionConfig()
             },
+          realtimeInputConfig = config.realtimeInputConfig()?.toKt(),
         ),
     )
   }
