@@ -200,6 +200,35 @@ public final class LoadArtifactsToolTest {
   }
 
   @Test
+  public void processLlmRequest_loadArtifactsResponseAfterOtherResponse_loadsAndAppends() {
+    ImmutableList<String> availableArtifacts = ImmutableList.of("doc1.txt");
+    // Parallel function calls are answered in one content; load_artifacts is not the first part.
+    Content functionResponses =
+        Content.builder()
+            .role("user")
+            .parts(
+                ImmutableList.of(
+                    Part.fromFunctionResponse("get_time", ImmutableMap.of("time", "10:00")),
+                    Part.fromFunctionResponse(
+                        "load_artifacts", ImmutableMap.of("artifact_names", availableArtifacts))))
+            .build();
+    llmRequestBuilder.contents(ImmutableList.of(functionResponses));
+
+    Part loadedArtifactPart = Part.fromText("This is the content of doc1.txt");
+    ToolContext spiedToolContext = spy(ToolContext.builder(mockInvocationContext).build());
+    doReturn(Single.just(availableArtifacts)).when(spiedToolContext).listArtifacts();
+    doReturn(Maybe.just(loadedArtifactPart)).when(spiedToolContext).loadArtifact("doc1.txt");
+
+    loadArtifactsTool.processLlmRequest(llmRequestBuilder, spiedToolContext).blockingAwait();
+
+    verify(spiedToolContext).loadArtifact("doc1.txt");
+    List<Content> finalContents = llmRequestBuilder.build().contents();
+    assertThat(finalContents).hasSize(2);
+    assertThat(finalContents.get(1).parts().get().get(0).text()).hasValue("Artifact doc1.txt is:");
+    assertThat(finalContents.get(1).parts().get().get(1)).isEqualTo(loadedArtifactPart);
+  }
+
+  @Test
   public void processLlmRequest_artifactsInContext_withOtherFunctionCall_doesNotLoad() {
     ImmutableList<String> availableArtifacts = ImmutableList.of("doc1.txt");
     ListArtifactsResponse listResponse =
