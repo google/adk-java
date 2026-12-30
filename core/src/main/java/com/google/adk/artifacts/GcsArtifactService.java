@@ -25,7 +25,6 @@ import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.Storage.BlobListOption;
 import com.google.cloud.storage.StorageException;
-import com.google.common.base.Splitter;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Streams;
@@ -35,7 +34,6 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import org.jspecify.annotations.Nullable;
@@ -183,8 +181,8 @@ public final class GcsArtifactService implements BaseArtifactService {
           try {
             for (Blob blob :
                 storageClient.list(bucketName, BlobListOption.prefix(sessionPrefix)).iterateAll()) {
-              List<String> parts = Splitter.on('/').splitToList(blob.getName());
-              filenames.add(parts.get(3)); // appName/userId/sessionId/filename/version
+              // appName/userId/sessionId/filename/version
+              parseFilename(blob.getName(), sessionPrefix).ifPresent(filenames::add);
             }
           } catch (StorageException e) {
             throw new VerifyException("Failed to list session artifacts from GCS", e);
@@ -195,8 +193,8 @@ public final class GcsArtifactService implements BaseArtifactService {
           try {
             for (Blob blob :
                 storageClient.list(bucketName, BlobListOption.prefix(userPrefix)).iterateAll()) {
-              List<String> parts = Splitter.on('/').splitToList(blob.getName());
-              filenames.add(parts.get(3)); // appName/userId/user/filename/version
+              // appName/userId/user/filename/version
+              parseFilename(blob.getName(), userPrefix).ifPresent(filenames::add);
             }
           } catch (StorageException e) {
             throw new VerifyException("Failed to list user artifacts from GCS", e);
@@ -344,6 +342,17 @@ public final class GcsArtifactService implements BaseArtifactService {
   }
 
   /**
+   * Returns the filename in a blob name of the form {@code prefix + filename + "/" + version}, or
+   * empty if there is none. The filename itself may contain slashes.
+   */
+  private static Optional<String> parseFilename(String blobName, String prefix) {
+    int versionDelimiterIndex = blobName.lastIndexOf('/');
+    return versionDelimiterIndex > prefix.length()
+        ? Optional.of(blobName.substring(prefix.length(), versionDelimiterIndex))
+        : Optional.empty();
+  }
+
+  /**
    * Reads the versions stored for an artifact, letting a storage failure propagate.
    *
    * <p>An empty result from this method therefore means the artifact has no versions, never that
@@ -364,15 +373,9 @@ public final class GcsArtifactService implements BaseArtifactService {
     String prefix = getBlobPrefix(appName, userId, sessionId, filename);
     return Streams.stream(
             storageClient.list(bucketName, BlobListOption.prefix(prefix)).iterateAll())
-        .map(Blob::getName)
-        .map(
-            name -> {
-              int versionDelimiterIndex = name.lastIndexOf('/');
-              return versionDelimiterIndex != -1 && versionDelimiterIndex < name.length() - 1
-                  ? Optional.of(name.substring(versionDelimiterIndex + 1))
-                  : Optional.<String>empty();
-            })
-        .flatMap(Optional::stream)
+        .map(blob -> blob.getName().substring(prefix.length()))
+        // The prefix of "a" also matches the versions of "a/b", which is a different artifact.
+        .filter(version -> !version.isEmpty() && !version.contains("/"))
         .map(Integer::parseInt)
         .sorted()
         .collect(ImmutableList.toImmutableList());
