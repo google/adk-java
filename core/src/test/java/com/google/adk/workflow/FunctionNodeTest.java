@@ -3523,58 +3523,67 @@ public final class FunctionNodeTest {
     List<String> timeline = Collections.synchronizedList(new ArrayList<>());
     CountDownLatch release = new CountDownLatch(1);
     ExecutorService executor = Executors.newSingleThreadExecutor();
-    Scheduler one = Schedulers.from(executor);
-    FunctionNode<Content, String> sleeper =
-        FunctionNodes.builder(Content.class, String.class)
-            .name("sleeper")
-            .config(NodeConfig.builder().timeout(Duration.ofMillis(200)).build())
-            .scheduler(one)
-            .body((ctx, message) -> {
-              timeline.add("sleeper started");
-              try {
-                Thread.sleep(60_000);
-              } catch (InterruptedException e) {
-                executor.execute(() -> Uninterruptibles.awaitUninterruptibly(release));
-              }
-              return "slept";
-            })
-            .build();
-    FunctionNode<Content, String> busy =
-        FunctionNodes.builder(Content.class, String.class)
-            .name("busy")
-            .config(NodeConfig.builder().timeout(Duration.ofHours(1)).build())
-            .scheduler(one)
-            .body((ctx, message) -> {
-              timeline.add("busy started");
-              release.await();
-              timeline.add("busy finished");
-              return "done";
-            })
-            .build();
-    Workflow workflow =
-        Workflow.builder()
-            .name("wf")
-            .edges(new Edge(Start.INSTANCE, sleeper), new Edge(Start.INSTANCE, busy))
-            .build();
-    Runner runner = runner(workflow, one);
-    Session session = runner.sessionService().createSession(APP, USER).blockingGet();
     TestSubscriber<Event> subscriber = new TestSubscriber<>();
-
     boolean runEnded;
+    // Stop the executor even if the warm-up or the setup below fails.
     try {
-      runner
-          .runAsync(USER, session.id(), Content.fromParts(Part.fromText("go")))
-          .subscribe(subscriber);
-      runEnded = subscriber.await(5, SECONDS);
+      Scheduler one = Schedulers.from(executor);
+      // The timeout counts from before the hops that start "sleeper". In a fresh JVM the first run
+      // through them also loads their classes, which can take seconds on a busy machine, so the
+      // timeout could fire before "sleeper" starts. Run the same shape of workflow once first.
+      warmUpTwoTimedNodes(one);
+      FunctionNode<Content, String> sleeper =
+          FunctionNodes.builder(Content.class, String.class)
+              .name("sleeper")
+              .config(NodeConfig.builder().timeout(Duration.ofSeconds(1)).build())
+              .scheduler(one)
+              .body((ctx, message) -> {
+                timeline.add("sleeper started");
+                try {
+                  Thread.sleep(60_000);
+                } catch (InterruptedException e) {
+                  executor.execute(() -> Uninterruptibles.awaitUninterruptibly(release));
+                }
+                return "slept";
+              })
+              .build();
+      FunctionNode<Content, String> busy =
+          FunctionNodes.builder(Content.class, String.class)
+              .name("busy")
+              .config(NodeConfig.builder().timeout(Duration.ofHours(1)).build())
+              .scheduler(one)
+              .body((ctx, message) -> {
+                timeline.add("busy started");
+                release.await();
+                timeline.add("busy finished");
+                return "done";
+              })
+              .build();
+      Workflow workflow =
+          Workflow.builder()
+              .name("wf")
+              .edges(new Edge(Start.INSTANCE, sleeper), new Edge(Start.INSTANCE, busy))
+              .build();
+      Runner runner = runner(workflow, one);
+      Session session = runner.sessionService().createSession(APP, USER).blockingGet();
+
+      try {
+        runner
+            .runAsync(USER, session.id(), Content.fromParts(Part.fromText("go")))
+            .subscribe(subscriber);
+        // "busy" holds the one thread until release, so the run ends only through the timeout.
+        runEnded = subscriber.await(30, SECONDS);
+      } finally {
+        subscriber.cancel();
+        release.countDown();
+      }
     } finally {
-      subscriber.cancel();
-      release.countDown();
       executor.shutdownNow();
     }
 
     assertThat(timeline).isNotEmpty();
     assertThat(timeline.get(0)).isEqualTo("sleeper started");
-    assertWithMessage("whether the run ended within 5 s").that(runEnded).isTrue();
+    assertWithMessage("whether the run ended within 30 s").that(runEnded).isTrue();
     assertThat(timeline).doesNotContain("busy finished");
     subscriber.assertError(NodeTimeoutException.class);
   }
@@ -10060,6 +10069,48 @@ public final class FunctionNodeTest {
           .subscribe(subscriber);
       return Thread.interrupted();
     });
+  }
+
+  /**
+   * Runs a workflow of two sibling nodes with timeouts on {@code scheduler}, and waits for it. The
+   * nodes give no output, since a workflow allows at most one terminal output.
+   */
+  private static void warmUpTwoTimedNodes(Scheduler scheduler) throws InterruptedException {
+    NodeConfig timed = NodeConfig.builder().timeout(Duration.ofHours(1)).build();
+    FunctionNode<Content, String> first =
+        FunctionNodes.builder(Content.class, String.class)
+            .name("first")
+            .config(timed)
+            .scheduler(scheduler)
+            .body((ctx, message) -> null)
+            .build();
+    FunctionNode<Content, String> second =
+        FunctionNodes.builder(Content.class, String.class)
+            .name("second")
+            .config(timed)
+            .scheduler(scheduler)
+            .body((ctx, message) -> null)
+            .build();
+    Runner runner =
+        runner(
+            Workflow.builder()
+                .name("warm-up")
+                .edges(new Edge(Start.INSTANCE, first), new Edge(Start.INSTANCE, second))
+                .build(),
+            scheduler);
+    Session session = runner.sessionService().createSession(APP, USER).blockingGet();
+    TestSubscriber<Event> subscriber = new TestSubscriber<>();
+    try {
+      runner
+          .runAsync(USER, session.id(), Content.fromParts(Part.fromText("go")))
+          .subscribe(subscriber);
+      assertWithMessage("whether the warm-up run ended")
+          .that(subscriber.await(60, SECONDS))
+          .isTrue();
+      subscriber.assertNoErrors();
+    } finally {
+      subscriber.cancel();
+    }
   }
 
   private static Runner runner(Node root, @Nullable Scheduler scheduler) {
