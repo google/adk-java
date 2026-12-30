@@ -43,6 +43,7 @@ import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.request.ChatRequestParameters;
 import dev.langchain4j.model.chat.request.json.JsonAnyOfSchema;
 import dev.langchain4j.model.chat.request.json.JsonArraySchema;
+import dev.langchain4j.model.chat.request.json.JsonEnumSchema;
 import dev.langchain4j.model.chat.request.json.JsonIntegerSchema;
 import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
 import dev.langchain4j.model.chat.request.json.JsonSchemaElement;
@@ -1154,6 +1155,85 @@ class LangChain4jTest {
     // Then
     assertThat(((JsonObjectSchema) sent.properties().get("address")).description())
         .isEqualTo("Where to deliver");
+  }
+
+  @Test
+  @DisplayName("Should keep string enum values and treat an empty enum as a plain string")
+  void testGenerateContentWithStringEnumParameter() {
+    // Given
+    final Schema parameters =
+        Schema.builder()
+            .type("OBJECT")
+            .properties(
+                Map.of(
+                    "provider",
+                    Schema.builder()
+                        .type("STRING")
+                        .description("The search provider.")
+                        .enum_(List.of("tavily", "brave"))
+                        .build(),
+                    "fallback",
+                    Schema.builder()
+                        .type("STRING")
+                        .description("Any provider.")
+                        .enum_(List.of())
+                        .build(),
+                    "providers",
+                    Schema.builder()
+                        .type("ARRAY")
+                        .items(
+                            Schema.builder()
+                                .type("STRING")
+                                .enum_(List.of("tavily", "brave"))
+                                .build())
+                        .build()))
+            .build();
+
+    // When
+    final JsonObjectSchema sent = sentToolParameters(null, parameters);
+
+    // Then
+    assertThat(sent.properties().get("provider"))
+        .isEqualTo(
+            JsonEnumSchema.builder()
+                .description("The search provider.")
+                .enumValues(List.of("tavily", "brave"))
+                .build());
+    assertThat(sent.properties().get("fallback"))
+        .isEqualTo(JsonStringSchema.builder().description("Any provider.").build());
+    assertThat(((JsonArraySchema) sent.properties().get("providers")).items())
+        .isEqualTo(JsonEnumSchema.builder().enumValues(List.of("tavily", "brave")).build());
+  }
+
+  @Test
+  @DisplayName("Should keep string enum values from a raw JSON schema")
+  void testGenerateContentWithStringEnumFromJsonSchema() {
+    // Given
+    final Map<String, Object> inputSchema =
+        Map.of(
+            "type",
+            "object",
+            "properties",
+            Map.of(
+                "provider",
+                Map.of(
+                    "type",
+                    "string",
+                    "description",
+                    "The search provider.",
+                    "enum",
+                    List.of("tavily", "brave"))));
+
+    // When
+    final JsonObjectSchema sent = sentToolParameters(inputSchema, null);
+
+    // Then
+    assertThat(sent.properties().get("provider"))
+        .isEqualTo(
+            JsonEnumSchema.builder()
+                .description("The search provider.")
+                .enumValues(List.of("tavily", "brave"))
+                .build());
   }
 
   @Test

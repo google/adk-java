@@ -62,6 +62,7 @@ import dev.langchain4j.model.chat.request.ToolChoice;
 import dev.langchain4j.model.chat.request.json.JsonAnyOfSchema;
 import dev.langchain4j.model.chat.request.json.JsonArraySchema;
 import dev.langchain4j.model.chat.request.json.JsonBooleanSchema;
+import dev.langchain4j.model.chat.request.json.JsonEnumSchema;
 import dev.langchain4j.model.chat.request.json.JsonIntegerSchema;
 import dev.langchain4j.model.chat.request.json.JsonNumberSchema;
 import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
@@ -616,7 +617,14 @@ public abstract class LangChain4j extends BaseLlm {
             .map(Type::knownEnum)
             .orElse(declaresKeys(schema) ? Type.Known.OBJECT : Type.Known.ARRAY);
     return switch (type) {
-      case STRING -> JsonStringSchema.builder().description(description).build();
+      case STRING -> {
+        // JsonEnumSchema rejects an empty enum list, so an empty enum stays a plain string
+        // instead of failing the request.
+        List<String> enumValues = schema.enum_().orElse(List.of());
+        yield enumValues.isEmpty()
+            ? JsonStringSchema.builder().description(description).build()
+            : JsonEnumSchema.builder().description(description).enumValues(enumValues).build();
+      }
       case NUMBER -> JsonNumberSchema.builder().description(description).build();
       case INTEGER -> JsonIntegerSchema.builder().description(description).build();
       case BOOLEAN -> JsonBooleanSchema.builder().description(description).build();
