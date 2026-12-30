@@ -997,27 +997,21 @@ public class LlmAgent extends BaseAgent {
           context, context.invocationContext().toBuilder().agentMode(this, AgentMode.CHAT).build());
     }
     InvocationContext invocationContext = context.invocationContext();
-    InvocationContext singleTurnContext =
-        invocationContext.toBuilder().agentMode(this, AgentMode.SINGLE_TURN).build();
-    // A target runs inside this node, as in Python. Any agent's first final reply is the output.
-    Flowable<Event> run = runAsNode(context, singleTurnContext);
-    // Eager disposal removes the input before the run ends, so a successor never sees it.
-    return Flowable.using(
-        () -> injectNodeInput(context, nodeInput),
-        unused -> {
-          // The first final turn with an output is the node's output; later content is not.
-          AtomicBoolean outputMarked = new AtomicBoolean();
-          return run.map(event -> {
-            if (outputMarked.get()) {
-              return event;
-            }
-            Optional<Event> marked = markOutputIfFinalTurn(event);
-            outputMarked.set(marked.isPresent());
-            return marked.orElse(event);
-          });
-        },
-        injected -> injected.ifPresent(event -> removeEvent(invocationContext.session(), event)),
-        /* eager= */ true);
+    // Checked before deferring, so a context that is not a node's fails this call.
+    boolean scoped = context.requireNodeState().isolationScope().isPresent();
+    // Deferred, so a node input that JSON cannot represent fails the run, not this call.
+    return Flowable.defer(() -> {
+      Content inputContent = nodeInput == null ? null : nodeInputToUserContent(nodeInput);
+      // A target runs inside this node, as in Python.
+      Flowable<Event> run =
+          runAsNode(context, singleTurnContext(invocationContext, inputContent, scoped));
+      // Eager disposal removes the input before the run ends, so a successor never sees it.
+      return Flowable.using(
+          () -> injectNodeInput(context, nodeInput, inputContent),
+          unused -> markFirstOutput(run),
+          injected -> injected.ifPresent(event -> removeEvent(invocationContext.session(), event)),
+          /* eager= */ true);
+    });
   }
 
   /**
@@ -1762,6 +1756,21 @@ public class LlmAgent extends BaseAgent {
   }
 
   /**
+   * Marks the first final turn of {@code run} with an output as the node's output, and no other.
+   */
+  private Flowable<Event> markFirstOutput(Flowable<Event> run) {
+    AtomicBoolean outputMarked = new AtomicBoolean();
+    return run.map(event -> {
+      if (outputMarked.get()) {
+        return event;
+      }
+      Optional<Event> marked = markOutputIfFinalTurn(event);
+      outputMarked.set(marked.isPresent());
+      return marked.orElse(event);
+    });
+  }
+
+  /**
    * Returns {@code event} carrying the node output when it is a final model turn with text, this
    * agent's or a transfer target's, or else empty. Without an output schema, the event's message is
    * the output.
@@ -1810,10 +1819,27 @@ public class LlmAgent extends BaseAgent {
   }
 
   /**
-   * Adds the node input to the session as the agent's user turn and returns it. A resuming node
-   * gets none, and the user message the runner already recorded is not added twice.
+   * Returns the context this agent runs in as a single-turn node. As in Python, its user content is
+   * the node input, and a scoped node without an input has none.
    */
-  private static Optional<Event> injectNodeInput(Context context, @Nullable Object nodeInput) {
+  private InvocationContext singleTurnContext(
+      InvocationContext invocationContext, @Nullable Content inputContent, boolean scoped) {
+    InvocationContext.Builder builder =
+        invocationContext.toBuilder().agentMode(this, AgentMode.SINGLE_TURN);
+    if (inputContent != null) {
+      builder.userContent(inputContent);
+    } else if (scoped) {
+      builder.userContent(null);
+    }
+    return builder.build();
+  }
+
+  /**
+   * Adds {@code inputContent}, the node input as a user turn, to the session and returns it. A
+   * resuming node gets none, and the user message the runner already recorded is not added twice.
+   */
+  private static Optional<Event> injectNodeInput(
+      Context context, @Nullable Object nodeInput, @Nullable Content inputContent) {
     InvocationContext invocationContext = context.invocationContext();
     String isolationScope = context.requireNodeState().isolationScope().orElse(null);
     if (nodeInput == null
@@ -1826,7 +1852,7 @@ public class LlmAgent extends BaseAgent {
             .id(invocationContext.newUuid())
             .invocationId(invocationContext.invocationId())
             .author(Role.USER)
-            .content(nodeInputToUserContent(nodeInput))
+            .content(inputContent)
             .branch(invocationContext.branch().orElse(null))
             .nodeInfo(NodeInfo.builder().path(context.requireNodeState().nodePath()).build())
             .isolationScope(isolationScope)
