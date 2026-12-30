@@ -16,6 +16,7 @@
 
 package com.google.adk.memory;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.adk.events.Event;
@@ -38,16 +39,35 @@ public final class InMemoryMemoryServiceTest {
   private static final String APP_NAME = "app";
   private static final String USER_ID = "user";
 
+  // Fixed, so equal matches tie; Event.Builder would otherwise read the wall clock.
   private static Event event(Part... parts) {
-    return Event.builder().author("agent").content(Content.fromParts(parts)).build();
+    return eventAt(1L, parts);
+  }
+
+  private static Event eventAt(long timestamp, Part... parts) {
+    return Event.builder()
+        .author("agent")
+        .timestamp(timestamp)
+        .content(Content.fromParts(parts))
+        .build();
   }
 
   private static Session sessionWith(Event... events) {
-    return Session.builder("session")
+    return session("session", events);
+  }
+
+  private static Session session(String id, Event... events) {
+    return Session.builder(id)
         .appName(APP_NAME)
         .userId(USER_ID)
         .events(ImmutableList.copyOf(events))
         .build();
+  }
+
+  private static ImmutableList<String> texts(SearchMemoryResponse response) {
+    return response.memories().stream()
+        .map(memory -> memory.content().parts().get().get(0).text().get())
+        .collect(toImmutableList());
   }
 
   @Test
@@ -165,13 +185,75 @@ public final class InMemoryMemoryServiceTest {
         service.searchMemory(APP_NAME, USER_ID, "coffee order").blockingGet();
 
     ImmutableList.Builder<String> expected = ImmutableList.<String>builder().add("coffee order");
+    // The rest tie and share a timestamp, so they keep the order they were added in.
     for (int i = 0; i < 9; i++) {
       expected.add("coffee note " + i);
     }
-    assertThat(
-            response.memories().stream()
-                .map(memory -> memory.content().parts().get().get(0).text().get()))
-        .containsExactlyElementsIn(expected.build())
+    assertThat(texts(response)).containsExactlyElementsIn(expected.build()).inOrder();
+  }
+
+  @Test
+  public void searchMemory_equallyGoodMatches_keepsTheNewest() {
+    InMemoryMemoryService service = new InMemoryMemoryService();
+    for (int day = 1; day <= 12; day++) {
+      service
+          .addSessionToMemory(
+              session(
+                  "session-day-" + day,
+                  eventAt(day, Part.fromText("Blood pressure on day " + day + "."))))
+          .blockingAwait();
+    }
+
+    SearchMemoryResponse response =
+        service.searchMemory(APP_NAME, USER_ID, "What is my latest blood pressure?").blockingGet();
+
+    ImmutableList.Builder<String> expected = ImmutableList.builder();
+    for (int day = 12; day > 2; day--) {
+      expected.add("Blood pressure on day " + day + ".");
+    }
+    assertThat(texts(response)).containsExactlyElementsIn(expected.build()).inOrder();
+  }
+
+  @Test
+  public void searchMemory_equallyGoodMatches_rankByEventTimeNotIngestionOrder() {
+    InMemoryMemoryService service = new InMemoryMemoryService();
+    service
+        .addSessionToMemory(
+            session("session-a", eventAt(2000, Part.fromText("The address from day 2."))))
+        .blockingAwait();
+    service
+        .addSessionToMemory(
+            session("session-b", eventAt(1000, Part.fromText("The address from day 1."))))
+        .blockingAwait();
+    service
+        .addSessionToMemory(
+            session("session-c", eventAt(3000, Part.fromText("The address from day 3."))))
+        .blockingAwait();
+
+    SearchMemoryResponse response =
+        service.searchMemory(APP_NAME, USER_ID, "address").blockingGet();
+
+    assertThat(texts(response))
+        .containsExactly(
+            "The address from day 3.", "The address from day 2.", "The address from day 1.")
+        .inOrder();
+  }
+
+  @Test
+  public void searchMemory_betterMatch_ranksAboveANewerOne() {
+    InMemoryMemoryService service = new InMemoryMemoryService();
+    service
+        .addSessionToMemory(
+            sessionWith(
+                eventAt(2000, Part.fromText("The deploy is done.")),
+                eventAt(1000, Part.fromText("The deploy key is rotated."))))
+        .blockingAwait();
+
+    SearchMemoryResponse response =
+        service.searchMemory(APP_NAME, USER_ID, "deploy key").blockingGet();
+
+    assertThat(texts(response))
+        .containsExactly("The deploy key is rotated.", "The deploy is done.")
         .inOrder();
   }
 
