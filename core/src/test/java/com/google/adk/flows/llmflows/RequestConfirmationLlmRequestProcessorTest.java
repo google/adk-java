@@ -43,6 +43,7 @@ import com.google.adk.tools.BaseToolset;
 import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
@@ -495,6 +496,48 @@ public class RequestConfirmationLlmRequestProcessorTest {
             .build();
 
     assertThat(resumedEvents(agent, session)).hasSize(1);
+  }
+
+  @Test
+  public void runAsync_ownMarkerOnlySuppressesTheApprovalItFollows() {
+    Event marker =
+        Event.builder()
+            .author(AGENT_NAME)
+            .longRunningToolIds(ImmutableSet.of(ORIGINAL_FUNCTION_CALL_ID))
+            .build();
+    ImmutableList<Event> started =
+        ImmutableList.<Event>builder().addAll(CONFIRMED_CALL_EVENTS).add(marker).build();
+    assertThat(
+            resumedEvents(
+                createAgentWithEchoTool(), Session.builder("session_id").events(started).build()))
+        .isEmpty();
+    ImmutableList<Event> approvedAgain =
+        ImmutableList.<Event>builder()
+            .addAll(started)
+            .add(REQUEST_CONFIRMATION_EVENT, USER_CONFIRMATION_EVENT)
+            .build();
+    assertThat(
+            resumedEvents(
+                createAgentWithEchoTool(),
+                Session.builder("session_id").events(approvedAgain).build()))
+        .hasSize(1);
+  }
+
+  @Test
+  public void runAsync_modelCallAndPeerMarkerAfterApproval_stillCallsOriginalFunction() {
+    ImmutableSet<String> ids = ImmutableSet.of(ORIGINAL_FUNCTION_CALL_ID);
+    Event modelCall = ORIGINAL_FUNCTION_CALL_EVENT.toBuilder().longRunningToolIds(ids).build();
+    Event peerMarker = Event.builder().author("remote_a2a_agent").longRunningToolIds(ids).build();
+    Session session =
+        Session.builder("session_id")
+            .events(
+                ImmutableList.<Event>builder()
+                    .addAll(CONFIRMED_CALL_EVENTS)
+                    .add(modelCall, peerMarker)
+                    .build())
+            .build();
+
+    assertThat(resumedEvents(createAgentWithEchoTool(), session)).hasSize(1);
   }
 
   @Test

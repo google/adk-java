@@ -297,7 +297,7 @@ public final class RunnerResumabilityTest {
 
     ImmutableList<Event> afterConfirmation = approveConfirmation(runner, session, confirmation);
 
-    assertThat(afterConfirmation).isEmpty();
+    assertPendingMarker(afterConfirmation, "lro_call_id");
     assertThat(llmA.getRequests()).hasSize(1);
     assertThat(llmB.getRequests()).isEmpty();
 
@@ -2874,6 +2874,12 @@ public final class RunnerResumabilityTest {
     assertThat(simplifyEvents(finalTurn)).doesNotContain("agent_a: unexpected agent_a");
   }
 
+  private static void assertPendingMarker(ImmutableList<Event> events, String callId) {
+    Event marker = Iterables.getOnlyElement(events);
+    assertThat(marker.content()).isEmpty();
+    assertThat(marker.longRunningToolIds().orElseThrow()).containsExactly(callId);
+  }
+
   @Test
   public void runAsync_withConfirmingLongRunningCall_pausesAfterApprovalUntilResultArrives() {
     TestLlm llm = pauseThenSay("lro_1", "done");
@@ -2886,7 +2892,7 @@ public final class RunnerResumabilityTest {
     assertThat(llm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
-    assertThat(afterApproval).isEmpty();
+    assertPendingMarker(afterApproval, "lro_1");
     assertThat(llm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterLroResult =
@@ -2930,7 +2936,7 @@ public final class RunnerResumabilityTest {
     assertThat(llm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
-    assertThat(afterApproval).isEmpty();
+    assertPendingMarker(afterApproval, "lro_1");
     assertThat(llm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterLroResult =
@@ -2960,6 +2966,7 @@ public final class RunnerResumabilityTest {
             confirmationCall.name().orElseThrow(),
             ImmutableMap.of("confirmed", false));
     assertThat(llm.getRequests()).hasSize(2);
+    assertThat(afterRejection.stream().anyMatch(Event::hasPendingLongRunningToolCall)).isFalse();
     assertThat(simplifyResumableEvents(afterRejection))
         .containsExactly(
             "agent: FunctionResponse(name=pendingTool, response={error=This tool call is"
@@ -3109,7 +3116,7 @@ public final class RunnerResumabilityTest {
     assertThat(llm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
-    assertThat(afterApproval).isEmpty();
+    assertPendingMarker(afterApproval, "lro_1");
     assertThat(llm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterLroResult =
@@ -3187,7 +3194,10 @@ public final class RunnerResumabilityTest {
             runner.runAsync("user", session.id(), approveBoth).toList().blockingGet());
     assertThat(counter.calls.get()).isEqualTo(1);
     assertThat(llm.getRequests()).hasSize(1);
-    assertThat(simplifyResumableEvents(afterApproval))
+    assertThat(afterApproval).hasSize(2);
+    assertThat(afterApproval.get(0).finalResponse()).isFalse();
+    assertPendingMarker(ImmutableList.of(afterApproval.get(1)), "lro_1");
+    assertThat(simplifyResumableEvents(ImmutableList.of(afterApproval.get(0))))
         .containsExactly("agent: FunctionResponse(name=echoTool, response={message=now})");
 
     ImmutableList<Event> afterLroResult =
@@ -3226,8 +3236,10 @@ public final class RunnerResumabilityTest {
     assertThat(confirmationCalls).hasSize(2);
     assertThat(llm.getRequests()).hasSize(1);
 
-    assertThat(approveConfirmation(runner, session, confirmationCalls.get(0))).isEmpty();
-    assertThat(approveConfirmation(runner, session, confirmationCalls.get(1))).isEmpty();
+    for (FunctionCall call : confirmationCalls) {
+      FunctionCall original = (FunctionCall) call.args().orElseThrow().get("originalFunctionCall");
+      assertPendingMarker(approveConfirmation(runner, session, call), original.id().orElseThrow());
+    }
     assertThat(llm.getRequests()).hasSize(1);
 
     assertThat(
@@ -3260,7 +3272,7 @@ public final class RunnerResumabilityTest {
     assertThat(llm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
-    assertThat(afterApproval).isEmpty();
+    assertPendingMarker(afterApproval, "lro_1");
     assertThat(llm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterLroResult =
@@ -3298,7 +3310,7 @@ public final class RunnerResumabilityTest {
     assertNoEndOfAgent(turn1, "parallel");
 
     ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
-    assertThat(afterApproval).isEmpty();
+    assertPendingMarker(afterApproval, "lro_1");
     assertThat(llmA.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterLroResult =
@@ -3329,7 +3341,7 @@ public final class RunnerResumabilityTest {
     assertThat(subLlm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
-    assertThat(afterApproval).isEmpty();
+    assertPendingMarker(afterApproval, "lro_1");
     assertThat(subLlm.getRequests()).hasSize(1);
 
     ImmutableList<Event> afterLroResult =
@@ -3372,6 +3384,9 @@ public final class RunnerResumabilityTest {
     assertThat(llmSecond.getRequests()).isEmpty();
 
     ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
+    assertPendingMarker(
+        afterApproval.stream().filter(e -> e.author().equals("node1")).collect(toImmutableList()),
+        "lro_1");
     assertNoEndOfAgent(afterApproval, "node1");
     assertNoEndOfAgent(afterApproval, "wf");
     assertThat(llmFirst.getRequests()).hasSize(1);
@@ -3387,8 +3402,16 @@ public final class RunnerResumabilityTest {
   }
 
   @Test
-  public void
-      runAsync_withConfirmingLongRunningCall_messageLessResumeBeforeResultStillPausesAndReinvokesTool() {
+  public void runAsync_withConfirmingLongRunningCall_messageLessResumeDoesNotRestartTool() {
+    assertApprovedToolStartsOnce(/* rootNode= */ false);
+  }
+
+  @Test
+  public void runAsync_rootNodeWithoutResumability_doesNotRestartApprovedTool() {
+    assertApprovedToolStartsOnce(/* rootNode= */ true);
+  }
+
+  private static void assertApprovedToolStartsOnce(boolean rootNode) {
     CountingPendingTool counter = new CountingPendingTool();
     FunctionTool tool =
         FunctionTool.create(
@@ -3402,7 +3425,13 @@ public final class RunnerResumabilityTest {
                 "lro_1", "countingPendingTool", ImmutableMap.of("message", "hello")),
             createTextLlmResponse("done"));
     LlmAgent agent = createTestAgentBuilder(llm).name("agent").tools(tool).build();
-    Runner runner = resumableRunner(agent);
+    Runner runner =
+        rootNode
+            ? Runner.builder()
+                .scheduler(Schedulers.trampoline())
+                .app(App.builder().name("test").rootNode(agent).build())
+                .build()
+            : resumableRunner(agent);
     Session session = newSession(runner);
 
     FunctionCall confirmationCall = runTurnAskingConfirmation(runner, session, "start");
@@ -3410,17 +3439,21 @@ public final class RunnerResumabilityTest {
     assertThat(counter.calls.get()).isEqualTo(0);
 
     ImmutableList<Event> afterApproval = approveConfirmation(runner, session, confirmationCall);
-    assertThat(afterApproval).isEmpty();
+    assertPendingMarker(
+        afterApproval.stream().filter(e -> e.author().equals("agent")).collect(toImmutableList()),
+        "lro_1");
     assertThat(llm.getRequests()).hasSize(1);
     assertThat(counter.calls.get()).isEqualTo(1);
 
-    // Resuming without a message before the long-running result arrives still pauses without
-    // calling the model, but re-dispatches the approved tool because approval emitted no response.
     ImmutableList<Event> afterEmptyResume =
         resume(runner, session, invocationId, /* newMessage= */ null, /* stateDelta= */ null);
-    assertThat(afterEmptyResume).isEmpty();
+    assertThat(
+            afterEmptyResume.stream()
+                .filter(e -> e.author().equals("agent"))
+                .collect(toImmutableList()))
+        .isEmpty();
     assertThat(llm.getRequests()).hasSize(1);
-    assertThat(counter.calls.get()).isEqualTo(2);
+    assertThat(counter.calls.get()).isEqualTo(1);
 
     ImmutableList<Event> afterLroResult =
         answerCall(
@@ -3429,7 +3462,12 @@ public final class RunnerResumabilityTest {
             "lro_1",
             "countingPendingTool",
             ImmutableMap.of("status", "completed"));
+    assertThat(counter.calls.get()).isEqualTo(1);
     assertThat(llm.getRequests()).hasSize(2);
+    if (rootNode) {
+      assertThat(simplifyResumableEvents(afterLroResult)).contains("agent: done");
+      return;
+    }
     assertThat(simplifyResumableEvents(afterLroResult))
         .containsExactly("agent: done", "agent: end_of_agent")
         .inOrder();
@@ -3499,6 +3537,7 @@ public final class RunnerResumabilityTest {
     Session reloadedAfterApproval = reloadSession(runner, session);
     Event persistedDelta =
         Iterables.getOnlyElement(contentlessDataDeltaEvents(reloadedAfterApproval));
+    assertThat(persistedDelta.longRunningToolIds().orElseThrow()).containsExactly("lro_call_id");
     assertThat(persistedDelta.actions().stateDelta()).containsEntry("security_state", "APPROVED");
 
     ImmutableList<Event> afterLroResult =
