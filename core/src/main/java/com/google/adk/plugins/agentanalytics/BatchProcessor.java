@@ -33,8 +33,10 @@ import com.google.common.collect.ImmutableMap;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
@@ -205,59 +207,7 @@ class BatchProcessor implements AutoCloseable {
         return;
       }
       try {
-        root.allocateNew();
-        for (int i = 0; i < batch.size(); i++) {
-          Map<String, Object> row = batch.get(i);
-          for (Field field : arrowSchema.getFields()) {
-            populateVector(root.getVector(field.getName()), i, row.get(field.getName()));
-          }
-        }
-        root.setRowCount(batch.size());
-        try (ArrowRecordBatch recordBatch = new VectorUnloader(root).getRecordBatch()) {
-          // Bound the append so one stuck Storage Write RPC cannot block the flush path (and,
-          // during close(), the final drain) indefinitely.
-          ApiFuture<AppendRowsResponse> appendFuture = writer.append(recordBatch);
-          AppendRowsResponse result;
-          try {
-            result = appendFuture.get(appendTimeoutMillis(), MILLISECONDS);
-          } catch (TimeoutException e) {
-            appendFuture.cancel(false);
-            throw e;
-          }
-          if (result.hasError()) {
-            droppedAppendError.addAndGet(batch.size());
-            logger.severe("BigQuery append error: " + result.getError().getMessage());
-            for (var error : result.getRowErrorsList()) {
-              logger.severe(
-                  String.format("Row error at index %d: %s", error.getIndex(), error.getMessage()));
-            }
-          } else {
-            logger.fine("Successfully wrote " + batch.size() + " rows to BigQuery.");
-          }
-        }
-      } catch (Exception e) {
-        if (e instanceof InterruptedException) {
-          Thread.currentThread().interrupt();
-        }
-        if (e.getCause() instanceof AppendSerializationError ase) {
-          droppedSerializationError.addAndGet(batch.size());
-          logger.log(
-              Level.SEVERE, "Failed to write batch to BigQuery due to serialization error", ase);
-          Map<Integer, String> rowIndexToErrorMessage = ase.getRowIndexToErrorMessage();
-          if (rowIndexToErrorMessage != null && !rowIndexToErrorMessage.isEmpty()) {
-            logger.severe("Row-level errors found:");
-            for (Map.Entry<Integer, String> entry : rowIndexToErrorMessage.entrySet()) {
-              logger.severe(
-                  String.format("Row error at index %d: %s", entry.getKey(), entry.getValue()));
-            }
-          } else {
-            logger.severe(
-                "AppendSerializationError occurred, but no row-specific errors were provided.");
-          }
-        } else {
-          droppedAppendError.addAndGet(batch.size());
-          logger.log(Level.SEVERE, "Failed to write batch to BigQuery", e);
-        }
+        writeBatch(batch, /* allowRowIsolation= */ true);
       } finally {
         // Clear the vectors to release the memory.
         root.clear();
@@ -273,6 +223,109 @@ class BatchProcessor implements AutoCloseable {
         executor.execute(this::flush);
       }
     }
+  }
+
+  /**
+   * Serializes {@code batch} to Arrow and appends it to the writer, accounting for dropped rows.
+   *
+   * <p>When the append fails with an {@link AppendSerializationError} that identifies the rejected
+   * rows, only those rows are dropped as {@code serialization_error} and the remaining valid rows
+   * are re-appended once ({@code allowRowIsolation} is false for that retry, so a retry that fails
+   * again drops its rows without another attempt).
+   */
+  private void writeBatch(List<Map<String, Object>> batch, boolean allowRowIsolation) {
+    try {
+      root.allocateNew();
+      for (int i = 0; i < batch.size(); i++) {
+        Map<String, Object> row = batch.get(i);
+        for (Field field : arrowSchema.getFields()) {
+          populateVector(root.getVector(field.getName()), i, row.get(field.getName()));
+        }
+      }
+      root.setRowCount(batch.size());
+      try (ArrowRecordBatch recordBatch = new VectorUnloader(root).getRecordBatch()) {
+        // Bound the append so one stuck Storage Write RPC cannot block the flush path (and,
+        // during close(), the final drain) indefinitely.
+        ApiFuture<AppendRowsResponse> appendFuture = writer.append(recordBatch);
+        AppendRowsResponse result;
+        try {
+          result = appendFuture.get(appendTimeoutMillis(), MILLISECONDS);
+        } catch (TimeoutException e) {
+          appendFuture.cancel(false);
+          throw e;
+        }
+        if (result.hasError()) {
+          droppedAppendError.addAndGet(batch.size());
+          logger.severe("BigQuery append error: " + result.getError().getMessage());
+          for (var error : result.getRowErrorsList()) {
+            logger.severe(
+                String.format("Row error at index %d: %s", error.getIndex(), error.getMessage()));
+          }
+        } else {
+          logger.fine("Successfully wrote " + batch.size() + " rows to BigQuery.");
+        }
+      }
+    } catch (Exception e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      if (e.getCause() instanceof AppendSerializationError ase) {
+        handleSerializationError(batch, ase, allowRowIsolation);
+      } else {
+        droppedAppendError.addAndGet(batch.size());
+        logger.log(Level.SEVERE, "Failed to write batch to BigQuery", e);
+      }
+    }
+  }
+
+  /**
+   * Handles an {@link AppendSerializationError} for {@code batch}. The Storage Write API rejects
+   * the request atomically and reports the rejected rows in {@code getRowIndexToErrorMessage()},
+   * whose keys map 1:1 to {@code batch} indices, so the valid rows can be re-appended.
+   */
+  private void handleSerializationError(
+      List<Map<String, Object>> batch, AppendSerializationError ase, boolean allowRowIsolation) {
+    logger.log(Level.SEVERE, "Failed to write batch to BigQuery due to serialization error", ase);
+    Map<Integer, String> rowIndexToErrorMessage = ase.getRowIndexToErrorMessage();
+    if (rowIndexToErrorMessage != null && !rowIndexToErrorMessage.isEmpty()) {
+      logger.severe("Row-level errors found:");
+      for (Map.Entry<Integer, String> entry : rowIndexToErrorMessage.entrySet()) {
+        logger.severe(String.format("Row error at index %d: %s", entry.getKey(), entry.getValue()));
+      }
+    } else {
+      logger.severe("AppendSerializationError occurred, but no row-specific errors were provided.");
+    }
+    if (!allowRowIsolation) {
+      // Retry of the valid rows failed again: drop them, no further attempts.
+      droppedSerializationError.addAndGet(batch.size());
+      return;
+    }
+    // Without usable row indices the rejected rows cannot be identified, so drop the whole batch.
+    Set<Integer> rejectedIndices = new HashSet<>();
+    if (rowIndexToErrorMessage != null) {
+      for (Integer index : rowIndexToErrorMessage.keySet()) {
+        if (index != null && index >= 0 && index < batch.size()) {
+          rejectedIndices.add(index);
+        }
+      }
+    }
+    if (rejectedIndices.isEmpty()) {
+      droppedSerializationError.addAndGet(batch.size());
+      return;
+    }
+    droppedSerializationError.addAndGet(rejectedIndices.size());
+    if (rejectedIndices.size() == batch.size()) {
+      return;
+    }
+    List<Map<String, Object>> validRows = new ArrayList<>(batch.size() - rejectedIndices.size());
+    for (int i = 0; i < batch.size(); i++) {
+      if (!rejectedIndices.contains(i)) {
+        validRows.add(batch.get(i));
+      }
+    }
+    // Release the rejected batch's Arrow buffers before rebuilding the valid rows.
+    root.clear();
+    writeBatch(validRows, /* allowRowIsolation= */ false);
   }
 
   /**
