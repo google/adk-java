@@ -54,6 +54,7 @@ import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.metadata.ChatGenerationMetadata;
@@ -546,12 +547,14 @@ class SpringAIIntegrationTest {
     assertEquals(Optional.of(1920), usage.cachedContentTokenCount());
   }
 
-  @Test
-  void testStreamingAgentFinalEventFoldsAnthropicCacheTokensIntoPrompt() {
+  @ParameterizedTest
+  @CsvSource({"86, 86", "2106, 86", "86,", "2106,"})
+  void testStreamingAgentFinalEventCountsAnthropicCacheTokensOnce(
+      int promptTokens, Long deltaInputTokens) {
     // given - chunks shaped like Spring AI's Anthropic stream: usage only on the last one
     MessageDeltaUsage nativeUsage =
         MessageDeltaUsage.builder()
-            .inputTokens(86L)
+            .inputTokens(Optional.ofNullable(deltaInputTokens))
             .outputTokens(300L)
             .cacheReadInputTokens(1920L)
             .cacheCreationInputTokens(100L)
@@ -568,7 +571,9 @@ class SpringAIIntegrationTest {
                     new AssistantMessage(""),
                     ChatGenerationMetadata.builder().finishReason("end_turn").build())),
             ChatResponseMetadata.builder()
-                .usage(new DefaultUsage(86, 300, 386, nativeUsage, 1920L, 100L))
+                .usage(
+                    new DefaultUsage(
+                        promptTokens, 300, promptTokens + 300, nativeUsage, 1920L, 100L))
                 .build());
     StreamingChatModel anthropicLikeModel = prompt -> Flux.just(textChunk, lastChunk);
     LlmAgent agent = scienceAgent(new SpringAI(anthropicLikeModel, "claude-haiku"));
