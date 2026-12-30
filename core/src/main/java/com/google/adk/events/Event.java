@@ -37,6 +37,7 @@ import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Transcription;
+import com.google.genai.types.VoiceActivity;
 import java.time.InstantSource;
 import java.util.List;
 import java.util.Objects;
@@ -69,6 +70,7 @@ public class Event extends JsonBaseModel {
   private @Nullable String modelVersion;
   private @Nullable Transcription inputTranscription;
   private @Nullable Transcription outputTranscription;
+  private @Nullable VoiceActivity voiceActivity;
   private @Nullable Object output;
   private @Nullable NodeInfo nodeInfo;
   private @Nullable CacheMetadata cacheMetadata;
@@ -327,6 +329,16 @@ public class Event extends JsonBaseModel {
     this.outputTranscription = outputTranscription;
   }
 
+  /** A Live server notification that the user has started or stopped speaking. */
+  @JsonProperty("voiceActivity")
+  public Optional<VoiceActivity> voiceActivity() {
+    return Optional.ofNullable(voiceActivity);
+  }
+
+  public void setVoiceActivity(@Nullable VoiceActivity voiceActivity) {
+    this.voiceActivity = voiceActivity;
+  }
+
   /**
    * For a workflow node, returns the value handed to successors, distinct from {@link #content()},
    * or empty when the event carries no node output. Holds any value Jackson can serialize, such as
@@ -496,6 +508,7 @@ public class Event extends JsonBaseModel {
     private @Nullable String modelVersion;
     private @Nullable Transcription inputTranscription;
     private @Nullable Transcription outputTranscription;
+    private @Nullable VoiceActivity voiceActivity;
     private @Nullable Object output;
     private @Nullable NodeInfo nodeInfo;
     private @Nullable CacheMetadata cacheMetadata;
@@ -684,6 +697,13 @@ public class Event extends JsonBaseModel {
     }
 
     @CanIgnoreReturnValue
+    @JsonProperty("voiceActivity")
+    public Builder voiceActivity(@Nullable VoiceActivity value) {
+      this.voiceActivity = value;
+      return this;
+    }
+
+    @CanIgnoreReturnValue
     @JsonProperty("output")
     public Builder output(@Nullable Object value) {
       this.output = value;
@@ -729,6 +749,7 @@ public class Event extends JsonBaseModel {
           timestamp().orElseGet(() -> InstantSource.system().instant().toEpochMilli()));
       event.setInputTranscription(inputTranscription);
       event.setOutputTranscription(outputTranscription);
+      event.setVoiceActivity(voiceActivity);
       event.setOutput(output);
       event.setNodeInfo(nodeInfo);
       event.setCacheMetadata(cacheMetadata);
@@ -769,6 +790,7 @@ public class Event extends JsonBaseModel {
         .modelVersion(this.modelVersion)
         .inputTranscription(this.inputTranscription)
         .outputTranscription(this.outputTranscription)
+        .voiceActivity(this.voiceActivity)
         .output(this.output)
         .nodeInfo(this.nodeInfo)
         .cacheMetadata(this.cacheMetadata)
@@ -805,6 +827,7 @@ public class Event extends JsonBaseModel {
         && Objects.equals(modelVersion, other.modelVersion)
         && Objects.equals(inputTranscription, other.inputTranscription)
         && Objects.equals(outputTranscription, other.outputTranscription)
+        && Objects.equals(voiceActivity, other.voiceActivity)
         && Objects.equals(output, other.output)
         && Objects.equals(nodeInfo, other.nodeInfo)
         && Objects.equals(cacheMetadata, other.cacheMetadata);
@@ -839,6 +862,7 @@ public class Event extends JsonBaseModel {
         modelVersion,
         inputTranscription,
         outputTranscription,
+        voiceActivity,
         output,
         nodeInfo,
         cacheMetadata,

@@ -30,6 +30,9 @@ import com.google.genai.types.FunctionCall;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.Transcription;
+import com.google.genai.types.VoiceActivity;
+import com.google.genai.types.VoiceActivityType;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -61,6 +64,11 @@ public final class EventTest {
           .build();
   private static final NodeInfo NODE_INFO =
       NodeInfo.builder().path("wf@1/a@1").outputFor(ImmutableList.of("wf@1/a@1")).build();
+  private static final VoiceActivity VOICE_ACTIVITY =
+      VoiceActivity.builder()
+          .voiceActivityType(VoiceActivityType.Known.ACTIVITY_END)
+          .audioOffset(Duration.ofMillis(1250))
+          .build();
 
   private static final Event EVENT =
       Event.builder()
@@ -109,6 +117,56 @@ public final class EventTest {
     assertThat(EVENT.timestamp()).isEqualTo(123456789L);
     assertThat(EVENT.actions()).isEqualTo(EVENT_ACTIONS);
     assertThat(EVENT.modelVersion()).hasValue("model_version");
+  }
+
+  @Test
+  public void event_voiceActivity_roundTrip_preservesPayload() {
+    Event event = EVENT.toBuilder().voiceActivity(VOICE_ACTIVITY).build();
+
+    String json = event.toJson();
+    assertThat(json).contains("\"audioOffset\":\"1.25s\"");
+    assertThat(Event.fromJson(json).voiceActivity()).hasValue(VOICE_ACTIVITY);
+  }
+
+  @Test
+  public void event_voiceActivity_readsNumericOffset() {
+    Event event = Event.fromJson("{\"voiceActivity\":{\"audioOffset\":1.25}}");
+
+    assertThat(event.voiceActivity().get().audioOffset()).hasValue(Duration.ofMillis(1250));
+  }
+
+  @Test
+  public void event_voiceActivity_readsIso8601Offset() {
+    Event event = Event.fromJson("{\"voiceActivity\":{\"audioOffset\":\"PT1.25S\"}}");
+
+    assertThat(event.voiceActivity().get().audioOffset()).hasValue(Duration.ofMillis(1250));
+  }
+
+  @Test
+  public void event_voiceActivity_toBuilder_preservesPayload() {
+    Event event = EVENT.toBuilder().voiceActivity(VOICE_ACTIVITY).build();
+
+    assertThat(event.toBuilder().build()).isEqualTo(event);
+  }
+
+  @Test
+  public void event_voiceActivity_missingFromJson_isAbsent() {
+    Event event = Event.fromJson("{}");
+
+    assertThat(event.voiceActivity()).isEmpty();
+  }
+
+  @Test
+  public void event_voiceActivity_explicitNull_isOmittedOnSerialization() {
+    Event event = Event.fromJson("{\"voiceActivity\":null}");
+
+    assertThat(event.toJson()).doesNotContain("\"voiceActivity\"");
+  }
+
+  @Test
+  public void event_equals_distinguishesVoiceActivity() {
+    assertThat(EVENT.toBuilder().voiceActivity(VoiceActivity.builder().build()).build())
+        .isNotEqualTo(EVENT);
   }
 
   @Test
@@ -327,6 +385,22 @@ public final class EventTest {
   }
 
   @Test
+  public void event_outputTranscription_roundTripsProtobufOffsets() {
+    Transcription transcription =
+        Transcription.builder()
+            .startOffset(Duration.ofMillis(1250))
+            .endOffset(Duration.ofMillis(30500))
+            .build();
+    Event event = EVENT.toBuilder().outputTranscription(transcription).build();
+
+    String json = event.toJson();
+
+    assertThat(json).contains("\"startOffset\":\"1.25s\"");
+    assertThat(json).contains("\"endOffset\":\"30.5s\"");
+    assertThat(Event.fromJson(json).outputTranscription()).hasValue(transcription);
+  }
+
+  @Test
   public void event_transcriptions_empty_by_default() {
     Event event =
         Event.builder().id("event_id").invocationId("invocation_id").author("agent").build();
@@ -465,6 +539,17 @@ public final class EventTest {
             .author("agent")
             .content(Content.fromParts(Part.fromText("hello")))
             .build();
+    assertThat(event.finalResponse()).isTrue();
+  }
+
+  @Test
+  public void finalResponse_isTrueForTextWithVoiceActivity() {
+    Event event =
+        Event.builder()
+            .content(Content.fromParts(Part.fromText("hello")))
+            .voiceActivity(VOICE_ACTIVITY)
+            .build();
+
     assertThat(event.finalResponse()).isTrue();
   }
 
