@@ -172,6 +172,25 @@ public final class Functions {
       Event functionCallEvent,
       Map<String, BaseTool> tools,
       Map<String, ToolConfirmation> toolConfirmations) {
+    return handleFunctionCalls(
+        invocationContext,
+        functionCallEvent,
+        tools,
+        toolConfirmations,
+        /* answerFailures= */ false);
+  }
+
+  /**
+   * Like {@link #handleFunctionCalls(InvocationContext, Event, Map, Map)}, but if {@code
+   * answerFailures} is set, a call that fails is answered with an error response, so the other
+   * calls keep their results and no call is left unanswered.
+   */
+  static Maybe<Event> handleFunctionCalls(
+      InvocationContext invocationContext,
+      Event functionCallEvent,
+      Map<String, BaseTool> tools,
+      Map<String, ToolConfirmation> toolConfirmations,
+      boolean answerFailures) {
     ImmutableList<FunctionCall> functionCalls = functionCallEvent.functionCalls();
 
     List<FunctionCall> validFunctionCalls = new ArrayList<>();
@@ -184,8 +203,16 @@ public final class Functions {
     }
 
     Context parentContext = Context.current();
-    Function<FunctionCall, Maybe<Event>> functionCallMapper =
+    Function<FunctionCall, Maybe<Event>> mapper =
         getFunctionCallMapper(invocationContext, tools, toolConfirmations, false, parentContext);
+    Function<FunctionCall, Maybe<Event>> functionCallMapper =
+        answerFailures
+            ? call ->
+                mapper
+                    .apply(call)
+                    .onErrorResumeNext(
+                        error -> answerFailedCall(invocationContext, tools, call, error))
+            : mapper;
 
     // When a call's child node waits, the calls that already finished keep their responses, in
     // call order, as in Python. Other failures keep nothing, as before.
@@ -234,6 +261,28 @@ public final class Functions {
           }
           return Maybe.just(mergedEvent);
         });
+  }
+
+  private static Maybe<Event> answerFailedCall(
+      InvocationContext invocationContext,
+      Map<String, BaseTool> tools,
+      FunctionCall call,
+      Throwable error) {
+    // A waiting child node has not failed, and an Error is not the tool's to report.
+    if (NodeRunner.isWaitSignal(error) || !(error instanceof Exception)) {
+      return Maybe.error(error);
+    }
+    BaseTool tool = tools.get(call.name().get());
+    logger.error("Confirmed call to tool {} failed", tool.name(), error);
+    ToolContext toolContext =
+        ToolContext.builder(invocationContext).functionCallId(call.id().orElse("")).build();
+    // The same response a FunctionTool gives when its method throws.
+    return Maybe.just(
+        buildResponseEvent(
+            tool,
+            ImmutableMap.of("status", "error", "message", "An internal error occurred."),
+            toolContext,
+            invocationContext));
   }
 
   /**

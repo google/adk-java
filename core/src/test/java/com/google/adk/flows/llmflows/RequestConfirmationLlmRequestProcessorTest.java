@@ -50,6 +50,9 @@ import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -66,6 +69,8 @@ public class RequestConfirmationLlmRequestProcessorTest {
   private static final ImmutableMap<String, Object> ORIGINAL_FUNCTION_CALL_ARGS =
       ImmutableMap.of("say", "hello");
   private static final String FUNCTION_CALL_ID = "fc_id";
+  private static final ImmutableMap<String, Object> TOOL_FAILED_RESPONSE =
+      ImmutableMap.of("status", "error", "message", "An internal error occurred.");
   private static final ImmutableMap<String, Object> ARGS =
       ImmutableMap.of(
           "originalFunctionCall",
@@ -712,7 +717,7 @@ public class RequestConfirmationLlmRequestProcessorTest {
   }
 
   @Test
-  public void runAsync_confirmedToolFailsOutsideAWorkflow_resumesWithNoEvents() {
+  public void runAsync_confirmedToolFailsOutsideAWorkflow_answersTheCallWithAnError() {
     LlmAgent agent =
         createTestAgentBuilder(TestLlm.create(ImmutableList.of()))
             .tools(new FailingTool(ECHO_TOOL_NAME))
@@ -721,7 +726,105 @@ public class RequestConfirmationLlmRequestProcessorTest {
 
     ImmutableList<Event> resumed = resumedEvents(agent, session);
 
-    assertThat(resumed).isEmpty();
+    assertThat(resumed).hasSize(1);
+    FunctionResponse response = resumed.get(0).functionResponses().get(0);
+    assertThat(response.id()).hasValue(ORIGINAL_FUNCTION_CALL_ID);
+    assertThat(response.response()).hasValue(TOOL_FAILED_RESPONSE);
+  }
+
+  @Test
+  public void runAsync_oneOfTwoConfirmedToolsFails_keepsTheOtherResult() {
+    for (boolean failingFirst : new boolean[] {false, true}) {
+      String first = failingFirst ? "failing_tool" : ECHO_TOOL_NAME;
+      String second = failingFirst ? ECHO_TOOL_NAME : "failing_tool";
+      LlmAgent agent =
+          createTestAgentBuilder(TestLlm.create(ImmutableList.of()))
+              .tools(new EchoTool(), new FailingTool("failing_tool"))
+              .build();
+      Session session =
+          Session.builder("session_id").events(twoConfirmedCalls(first, second)).build();
+
+      ImmutableList<Event> resumed = resumedEvents(agent, session);
+
+      assertThat(resumed).hasSize(1);
+      ImmutableMap<String, Object> responses =
+          resumed.get(0).functionResponses().stream()
+              .collect(toImmutableMap(r -> r.name().get(), r -> (Object) r.response().get()));
+      assertThat(responses)
+          .containsExactly(
+              ECHO_TOOL_NAME,
+              ImmutableMap.of("result", ORIGINAL_FUNCTION_CALL_ARGS),
+              "failing_tool",
+              TOOL_FAILED_RESPONSE);
+
+      // The next model step sees the same approval and must not run either call again.
+      Session nextStep =
+          Session.builder("session_id")
+              .events(
+                  ImmutableList.<Event>builder().addAll(session.events()).addAll(resumed).build())
+              .build();
+      assertThat(resumedEvents(agent, nextStep)).isEmpty();
+    }
+  }
+
+  /** The lead-up to one approval of two calls, to the tools {@code first} and {@code second}. */
+  private static ImmutableList<Event> twoConfirmedCalls(String first, String second) {
+    ImmutableList<String> names = ImmutableList.of(first, second);
+    List<Part> calls = new ArrayList<>();
+    List<Part> requested = new ArrayList<>();
+    List<Part> confirmations = new ArrayList<>();
+    List<Part> approvals = new ArrayList<>();
+    Map<String, ToolConfirmation> pending = new HashMap<>();
+    for (String name : names) {
+      FunctionCall call =
+          FunctionCall.builder()
+              .id("call_" + name)
+              .name(name)
+              .args(ORIGINAL_FUNCTION_CALL_ARGS)
+              .build();
+      calls.add(Part.builder().functionCall(call).build());
+      requested.add(
+          Part.builder()
+              .functionResponse(
+                  FunctionResponse.builder()
+                      .id("call_" + name)
+                      .name(name)
+                      .response(ImmutableMap.of("error", "requires confirmation")))
+              .build());
+      pending.put("call_" + name, ToolConfirmation.builder().hint("please confirm").build());
+      confirmations.add(
+          Part.builder()
+              .functionCall(
+                  FunctionCall.builder()
+                      .id("confirm_" + name)
+                      .name(REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
+                      .args(ImmutableMap.of("originalFunctionCall", call)))
+              .build());
+      approvals.add(
+          Part.builder()
+              .functionResponse(
+                  FunctionResponse.builder()
+                      .id("confirm_" + name)
+                      .name(REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
+                      .response(ImmutableMap.of("confirmed", true)))
+              .build());
+    }
+    return ImmutableList.of(
+        agentEvent(calls).build(),
+        agentEvent(requested)
+            .actions(EventActions.builder().requestedToolConfirmations(pending).build())
+            .build(),
+        agentEvent(confirmations).build(),
+        Event.builder()
+            .author("user")
+            .content(Content.fromParts(approvals.toArray(new Part[0])))
+            .build());
+  }
+
+  private static Event.Builder agentEvent(List<Part> parts) {
+    return Event.builder()
+        .author(AGENT_NAME)
+        .content(Content.fromParts(parts.toArray(new Part[0])));
   }
 
   private static ImmutableList<Event> resumedEvents(LlmAgent agent, Session session) {
@@ -777,11 +880,10 @@ public class RequestConfirmationLlmRequestProcessorTest {
   private static Session sessionWithApprovalOn(String agentBranch, String approvalBranch) {
     ImmutableList<Event> events =
         CONFIRMED_CALL_EVENTS.stream()
-            .map(
-                event ->
-                    event.toBuilder()
-                        .branch(event.author().equals("user") ? approvalBranch : agentBranch)
-                        .build())
+            .map(event ->
+                event.toBuilder()
+                    .branch(event.author().equals("user") ? approvalBranch : agentBranch)
+                    .build())
             .collect(toImmutableList());
     return Session.builder("session_id").events(events).build();
   }
