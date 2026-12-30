@@ -45,6 +45,7 @@ import com.google.genai.types.Type;
 import io.reactivex.rxjava3.core.Flowable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -130,14 +131,14 @@ public final class LlmClassifierTest {
   public void build_lastModelSetWins() {
     TestLlm direct = answering(FULL_ANSWERS);
     TestLlm registered = answering(FULL_ANSWERS);
-    LlmRegistry.registerLlm("llm-classifier-test-last-wins", name -> registered);
-    LlmClassifier byName =
-        LlmClassifier.builder().model(direct).model("llm-classifier-test-last-wins").build();
-    LlmClassifier byModel =
-        LlmClassifier.builder().model("llm-classifier-test-last-wins").model(direct).build();
+    // A name no earlier run has resolved: LlmRegistry caches the model it creates for a name.
+    String modelName = "llm-classifier-test-last-wins-" + UUID.randomUUID();
+    LlmRegistry.registerLlm(modelName, name -> registered);
+    LlmClassifier byName = LlmClassifier.builder().model(direct).model(modelName).build();
+    LlmClassifier byModel = LlmClassifier.builder().model(modelName).model(direct).build();
 
     var unusedByName = byName.classify(new ClassifierRequest("input", QUESTIONS)).blockingGet();
-    assertThat(byName.name()).isEqualTo("llm-classifier-test-last-wins");
+    assertThat(byName.name()).isEqualTo(modelName);
     assertThat(registered.getRequests()).hasSize(1);
     assertThat(direct.getRequests()).isEmpty();
 
@@ -150,13 +151,16 @@ public final class LlmClassifierTest {
   @Test
   public void classify_modelName_resolvesItThroughTheRegistry() {
     TestLlm llm = answering(FULL_ANSWERS);
-    LlmRegistry.registerLlm("llm-classifier-test-model", name -> llm);
-    LlmClassifier classifier = LlmClassifier.builder().model("llm-classifier-test-model").build();
+    // LlmRegistry caches the model it creates for a name for the life of the JVM, so use a name
+    // that no earlier run has resolved.
+    String modelName = "llm-classifier-test-model-" + UUID.randomUUID();
+    LlmRegistry.registerLlm(modelName, name -> llm);
+    LlmClassifier classifier = LlmClassifier.builder().model(modelName).build();
 
     ClassifierResponse response =
         classifier.classify(new ClassifierRequest("input", QUESTIONS)).blockingGet();
 
-    assertThat(classifier.name()).isEqualTo("llm-classifier-test-model");
+    assertThat(classifier.name()).isEqualTo(modelName);
     assertThat(response.answers().keySet()).containsExactlyElementsIn(QUESTIONS.keySet());
     assertThat(llm.getLastRequest().model()).hasValue("test-llm");
   }
