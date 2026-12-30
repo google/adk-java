@@ -28,6 +28,7 @@ import static com.google.common.truth.Truth.assertThat;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.ReadonlyContext;
+import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
@@ -50,9 +51,14 @@ import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
+import java.time.Instant;
+import java.time.InstantSource;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -173,99 +179,24 @@ public class RequestConfirmationLlmRequestProcessorTest {
   @Test
   public void runAsync_severalConfirmations_runsTheCallsInTheOrderTheyWereConfirmed() {
     LlmAgent agent = createAgentWithEchoTool();
-    ImmutableList<String> callIds = ImmutableList.of("fc_a", "fc_b", "fc_c");
-    Event callEvent =
-        Event.builder()
-            .author(AGENT_NAME)
-            .content(
-                Content.fromParts(
-                    callIds.stream()
-                        .map(id ->
-                            Part.builder()
-                                .functionCall(
-                                    FunctionCall.builder()
-                                        .id(id)
-                                        .name(ECHO_TOOL_NAME)
-                                        .args(ORIGINAL_FUNCTION_CALL_ARGS)
-                                        .build())
-                                .build())
-                        .toArray(Part[]::new)))
-            .build();
-    Event requestedEvent =
-        Event.builder()
-            .author(AGENT_NAME)
-            .content(
-                Content.fromParts(
-                    callIds.stream()
-                        .map(id ->
-                            Part.builder()
-                                .functionResponse(
-                                    FunctionResponse.builder()
-                                        .id(id)
-                                        .name(ECHO_TOOL_NAME)
-                                        .response(ImmutableMap.of("error", "requires confirmation"))
-                                        .build())
-                                .build())
-                        .toArray(Part[]::new)))
-            .actions(
-                EventActions.builder()
-                    .requestedToolConfirmations(
-                        callIds.stream()
-                            .collect(
-                                toImmutableMap(
-                                    id -> id,
-                                    id -> ToolConfirmation.builder().hint("confirm").build())))
-                    .build())
-            .build();
+    ImmutableMap<String, FunctionCall> callsById =
+        ImmutableList.of("fc_a", "fc_b", "fc_c").stream()
+            .collect(
+                toImmutableMap(
+                    id -> id,
+                    id ->
+                        FunctionCall.builder()
+                            .id(id)
+                            .name(ECHO_TOOL_NAME)
+                            .args(ORIGINAL_FUNCTION_CALL_ARGS)
+                            .build()));
     // The confirmations are asked for in another order than the calls were made.
     ImmutableList<String> confirmationOrder = ImmutableList.of("fc_c", "fc_a", "fc_b");
-    Event confirmationCalls =
-        Event.builder()
-            .author(AGENT_NAME)
-            .content(
-                Content.fromParts(
-                    confirmationOrder.stream()
-                        .map(id ->
-                            Part.builder()
-                                .functionCall(
-                                    FunctionCall.builder()
-                                        .id("confirm_" + id)
-                                        .name(REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
-                                        .args(
-                                            ImmutableMap.of(
-                                                "originalFunctionCall",
-                                                ImmutableMap.of(
-                                                    "id",
-                                                    Optional.of(id),
-                                                    "name",
-                                                    Optional.of(ECHO_TOOL_NAME),
-                                                    "args",
-                                                    Optional.of(ORIGINAL_FUNCTION_CALL_ARGS))))
-                                        .build())
-                                .build())
-                        .toArray(Part[]::new)))
-            .build();
-    Event approvals =
-        Event.builder()
-            .author("user")
-            .content(
-                Content.fromParts(
-                    callIds.stream()
-                        .map(id ->
-                            Part.builder()
-                                .functionResponse(
-                                    FunctionResponse.builder()
-                                        .id("confirm_" + id)
-                                        .name(REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
-                                        .response(ImmutableMap.of("confirmed", true))
-                                        .build())
-                                .build())
-                        .toArray(Part[]::new)))
-            .build();
     Session session =
-        Session.builder("session_id")
-            .events(ImmutableList.of(callEvent, requestedEvent, confirmationCalls, approvals))
-            .build();
+        sessionWithConfirmedCalls(
+            /* branch= */ null,
+            callsById.values().asList(),
+            confirmationOrder.stream().map(callsById::get).collect(toImmutableList()));
 
     Event resumed = getOnlyElement(resumedEvents(agent, session));
 
@@ -724,12 +655,229 @@ public class RequestConfirmationLlmRequestProcessorTest {
     assertThat(resumed).isEmpty();
   }
 
-  private static ImmutableList<Event> resumedEvents(LlmAgent agent, Session session) {
+  @Test
+  public void runAsync_mixedImmediateAndDeferredApproval_splitsIntoNonFinalResponseAndMarker() {
+    String pendingToolName = "pending_tool";
+    LlmAgent agent =
+        createTestAgentBuilder(TestLlm.create(ImmutableList.of()))
+            .tools(new EchoTool(), new DeferredLongRunningTool(pendingToolName))
+            .build();
+    FunctionCall echoCall =
+        FunctionCall.builder()
+            .id("echo_call")
+            .name(ECHO_TOOL_NAME)
+            .args(ORIGINAL_FUNCTION_CALL_ARGS)
+            .build();
+    FunctionCall pendingCall =
+        FunctionCall.builder()
+            .id("pending_call")
+            .name(pendingToolName)
+            .args(ImmutableMap.of())
+            .build();
+    Session session = sessionWithConfirmedCalls("agent.sub", echoCall, pendingCall);
+    AtomicInteger nextUuid = new AtomicInteger(1);
+    InvocationContext context =
+        buildInvocationContext(agent, session, "agent.sub").toBuilder()
+            .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+            .uuidProvider(() -> "id-" + nextUuid.getAndIncrement())
+            .build();
+
+    ImmutableList<Event> resumed = resumedEvents(context);
+
+    assertThat(resumed).hasSize(2);
+    Event response = resumed.get(0);
+    assertThat(response.functionResponses()).hasSize(1);
+    FunctionResponse fr = response.functionResponses().get(0);
+    assertThat(fr.id()).hasValue("echo_call");
+    assertThat(fr.name()).hasValue(ECHO_TOOL_NAME);
+    assertThat(fr.response()).hasValue(ImmutableMap.of("result", ORIGINAL_FUNCTION_CALL_ARGS));
+    assertThat(response.longRunningToolIds()).isEmpty();
+    assertThat(response.hasPendingLongRunningToolCall()).isFalse();
+    assertThat(response.finalResponse()).isFalse();
+    assertThat(response.actions().stateDelta()).containsExactly("started", true);
+    assertThat(response.branch()).hasValue("agent.sub");
+
+    Event marker = resumed.get(1);
+    assertThat(response.id()).startsWith("id-");
+    assertThat(marker.id()).startsWith("id-");
+    assertThat(marker.id()).isNotEqualTo(response.id());
+    assertThat(marker.invocationId()).isEqualTo(response.invocationId());
+    assertThat(marker.author()).isEqualTo(AGENT_NAME);
+    assertThat(marker.branch()).hasValue("agent.sub");
+    assertThat(marker.content()).isEmpty();
+    assertThat(marker.functionResponses()).isEmpty();
+    assertThat(marker.longRunningToolIds()).hasValue(ImmutableSet.of("pending_call"));
+    assertThat(marker.hasPendingLongRunningToolCall()).isTrue();
+    assertThat(marker.actions().stateDelta()).isEmpty();
+  }
+
+  @Test
+  public void runAsync_mixedApproval_timestampsPendingMarkerFromInvocationClock() {
+    String pendingToolName = "pending_tool";
+    LlmAgent agent =
+        createTestAgentBuilder(TestLlm.create(ImmutableList.of()))
+            .tools(new EchoTool(), new DeferredLongRunningTool(pendingToolName))
+            .build();
+    Session session =
+        sessionWithConfirmedCalls(
+            /* branch= */ null,
+            FunctionCall.builder()
+                .id("echo_call")
+                .name(ECHO_TOOL_NAME)
+                .args(ORIGINAL_FUNCTION_CALL_ARGS)
+                .build(),
+            FunctionCall.builder()
+                .id("pending_call")
+                .name(pendingToolName)
+                .args(ImmutableMap.of())
+                .build());
+    long fixedMillis = 1234L;
+    InvocationContext context =
+        buildInvocationContext(agent, session).toBuilder()
+            .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+            .instantSource(InstantSource.fixed(Instant.ofEpochMilli(fixedMillis)))
+            .build();
+
+    ImmutableList<Event> resumed = resumedEvents(context);
+
+    assertThat(resumed).hasSize(2);
+    assertThat(resumed.get(0).timestamp()).isEqualTo(fixedMillis);
+    assertThat(resumed.get(1).longRunningToolIds()).hasValue(ImmutableSet.of("pending_call"));
+    assertThat(resumed.get(1).timestamp()).isEqualTo(fixedMillis);
+  }
+
+  @Test
+  public void runAsync_markerOnlyApproval_passesMarkerThroughUnchanged() {
+    LlmAgent agent =
+        createTestAgentBuilder(TestLlm.create(ImmutableList.of()))
+            .tools(new DeferredLongRunningTool(ECHO_TOOL_NAME))
+            .build();
+    Session session = Session.builder("session_id").events(CONFIRMED_CALL_EVENTS).build();
+    InvocationContext context =
+        buildInvocationContext(agent, session).toBuilder()
+            .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+            .build();
+
+    ImmutableList<Event> resumed = resumedEvents(context);
+
+    assertThat(resumed).hasSize(1);
+    Event marker = resumed.get(0);
+    assertThat(marker.author()).isEqualTo(AGENT_NAME);
+    assertThat(marker.content()).isEmpty();
+    assertThat(marker.functionResponses()).isEmpty();
+    assertThat(marker.longRunningToolIds()).hasValue(ImmutableSet.of(ORIGINAL_FUNCTION_CALL_ID));
+    assertThat(marker.hasPendingLongRunningToolCall()).isTrue();
+    assertThat(marker.actions().stateDelta()).containsExactly("started", true);
+  }
+
+  private static Session sessionWithConfirmedCalls(@Nullable String branch, FunctionCall... calls) {
+    ImmutableList<FunctionCall> callList = ImmutableList.copyOf(calls);
+    return sessionWithConfirmedCalls(branch, callList, callList);
+  }
+
+  private static Session sessionWithConfirmedCalls(
+      @Nullable String branch, List<FunctionCall> calls, List<FunctionCall> confirmationOrder) {
+    Event callEvent =
+        Event.builder()
+            .author(AGENT_NAME)
+            .branch(branch)
+            .content(
+                Content.builder()
+                    .parts(parts(calls, fc -> Part.builder().functionCall(fc).build()))
+                    .build())
+            .build();
+    Event requestedEvent =
+        Event.builder()
+            .author(AGENT_NAME)
+            .branch(branch)
+            .content(
+                Content.builder()
+                    .parts(
+                        parts(
+                            calls,
+                            fc ->
+                                Part.builder()
+                                    .functionResponse(
+                                        FunctionResponse.builder()
+                                            .id(fc.id().orElseThrow())
+                                            .name(fc.name().orElseThrow())
+                                            .response(
+                                                ImmutableMap.of("error", "requires confirmation"))
+                                            .build())
+                                    .build()))
+                    .build())
+            .actions(
+                EventActions.builder()
+                    .requestedToolConfirmations(
+                        calls.stream()
+                            .collect(
+                                toImmutableMap(
+                                    fc -> fc.id().orElseThrow(),
+                                    fc -> ToolConfirmation.builder().hint("confirm").build())))
+                    .build())
+            .build();
+    Event confirmationCalls =
+        Event.builder()
+            .author(AGENT_NAME)
+            .branch(branch)
+            .content(
+                Content.builder()
+                    .parts(
+                        parts(
+                            confirmationOrder,
+                            fc ->
+                                Part.builder()
+                                    .functionCall(
+                                        FunctionCall.builder()
+                                            .id("confirm_" + fc.id().orElseThrow())
+                                            .name(REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
+                                            .args(
+                                                ImmutableMap.of(
+                                                    "originalFunctionCall",
+                                                    ImmutableMap.of(
+                                                        "id", fc.id(), "name", fc.name(), "args",
+                                                        fc.args())))
+                                            .build())
+                                    .build()))
+                    .build())
+            .build();
+    Event approvals =
+        Event.builder()
+            .author("user")
+            .branch(branch)
+            .content(
+                Content.builder()
+                    .parts(
+                        parts(
+                            calls,
+                            fc ->
+                                Part.builder()
+                                    .functionResponse(
+                                        FunctionResponse.builder()
+                                            .id("confirm_" + fc.id().orElseThrow())
+                                            .name(REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
+                                            .response(ImmutableMap.of("confirmed", true))
+                                            .build())
+                                    .build()))
+                    .build())
+            .build();
+    return Session.builder("session_id")
+        .events(ImmutableList.of(callEvent, requestedEvent, confirmationCalls, approvals))
+        .build();
+  }
+
+  private static ImmutableList<Part> parts(
+      List<FunctionCall> calls, Function<FunctionCall, Part> mapper) {
+    return calls.stream().map(mapper).collect(toImmutableList());
+  }
+
+  private static ImmutableList<Event> resumedEvents(InvocationContext context) {
     return ImmutableList.copyOf(
-        processor
-            .processRequest(buildInvocationContext(agent, session), LlmRequest.builder().build())
-            .blockingGet()
-            .events());
+        processor.processRequest(context, LlmRequest.builder().build()).blockingGet().events());
+  }
+
+  private static ImmutableList<Event> resumedEvents(LlmAgent agent, Session session) {
+    return resumedEvents(buildInvocationContext(agent, session));
   }
 
   /** Returns {@code events} with its first element swapped for {@code replacement}. */
@@ -788,12 +936,7 @@ public class RequestConfirmationLlmRequestProcessorTest {
 
   private static ImmutableList<Event> resumedEventsOnBranch(
       LlmAgent agent, Session session, String branch) {
-    return ImmutableList.copyOf(
-        processor
-            .processRequest(
-                buildInvocationContext(agent, session, branch), LlmRequest.builder().build())
-            .blockingGet()
-            .events());
+    return resumedEvents(buildInvocationContext(agent, session, branch));
   }
 
   /** A tool that fails every call. */
@@ -805,6 +948,19 @@ public class RequestConfirmationLlmRequestProcessorTest {
     @Override
     public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
       return Single.error(new IllegalStateException("failed after approval"));
+    }
+  }
+
+  /** A long-running tool that records a state delta and defers its result. */
+  private static final class DeferredLongRunningTool extends BaseTool {
+    DeferredLongRunningTool(String name) {
+      super(name, "Defers its result.", /* isLongRunning= */ true);
+    }
+
+    @Override
+    public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
+      toolContext.state().put("started", true);
+      return Single.just(ImmutableMap.of());
     }
   }
 

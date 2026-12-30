@@ -193,6 +193,7 @@ public class RequestConfirmationLlmRequestProcessor implements RequestProcessor 
     Event marker =
         Event.builder()
             .id(context.newUuid())
+            .timestamp(merged.timestamp())
             .invocationId(merged.invocationId())
             .author(merged.author())
             .branch(merged.branch().orElse(null))

@@ -29,9 +29,12 @@ import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.agents.RunConfig.ToolExecutionMode;
+import com.google.adk.apps.App;
+import com.google.adk.apps.ResumabilityConfig;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.ToolConfirmation;
+import com.google.adk.runner.Runner;
 import com.google.adk.sessions.State;
 import com.google.adk.testing.RecordingScheduler;
 import com.google.adk.testing.TestUtils;
@@ -677,6 +680,31 @@ public final class FunctionsTest {
                             .id(callId)
                             .name("tool")
                             .response(ImmutableMap.of())
+                            .build())
+                    .build()))
+        .build();
+  }
+
+  private static Event functionResponseEvent(
+      String id,
+      String invocationId,
+      String author,
+      @Nullable String branch,
+      String callId,
+      String toolName) {
+    return Event.builder()
+        .id(id)
+        .invocationId(invocationId)
+        .author(author)
+        .branch(branch)
+        .content(
+            Content.fromParts(
+                Part.builder()
+                    .functionResponse(
+                        FunctionResponse.builder()
+                            .id(callId)
+                            .name(toolName)
+                            .response(ImmutableMap.of("ok", true))
                             .build())
                     .build()))
         .build();
@@ -1462,31 +1490,6 @@ public final class FunctionsTest {
     assertThat(matched).hasValue(confirmingLro);
   }
 
-  private static Event functionResponseEvent(
-      String id,
-      String invocationId,
-      String author,
-      @Nullable String branch,
-      String callId,
-      String toolName) {
-    return Event.builder()
-        .id(id)
-        .invocationId(invocationId)
-        .author(author)
-        .branch(branch)
-        .content(
-            Content.fromParts(
-                Part.builder()
-                    .functionResponse(
-                        FunctionResponse.builder()
-                            .id(callId)
-                            .name(toolName)
-                            .response(ImmutableMap.of("ok", true))
-                            .build())
-                    .build()))
-        .build();
-  }
-
   @Test
   public void handleFunctionCalls_longRunningEmptyWithNoDeltas_returnsEmpty() {
     InvocationContext invocationContext = providerContext();
@@ -1682,6 +1685,7 @@ public final class FunctionsTest {
     assertThat(mergedEvent).isNotNull();
     assertThat(mergedEvent.content()).isEmpty();
     assertThat(mergedEvent.functionResponses()).isEmpty();
+    assertThat(mergedEvent.longRunningToolIds()).isEmpty();
     assertThat(mergedEvent.actions().stateDelta()).containsExactly("k1", "v1", "k2", "v2");
   }
 
@@ -1783,6 +1787,162 @@ public final class FunctionsTest {
     assertThat(errorDeltaEvent.actions().stateDelta()).containsExactly("error_key", "handled");
   }
 
+  @Test
+  public void handleFunctionCalls_confirmedLongRunningOnResumableInvocation_writesPendingMarker() {
+    InvocationContext invocationContext =
+        resumableProviderContext().toBuilder().branch("sub.branch").build();
+
+    Event markerEvent =
+        handlePendingLro(
+            invocationContext,
+            ImmutableMap.of("call_1", ToolConfirmation.builder().confirmed(true).build()));
+
+    assertThat(markerEvent).isNotNull();
+    assertThat(markerEvent.id()).isEqualTo("fixed-uuid");
+    assertThat(markerEvent.timestamp()).isEqualTo(0L);
+    assertThat(markerEvent.invocationId()).isEqualTo(invocationContext.invocationId());
+    assertThat(markerEvent.author()).isEqualTo(invocationContext.agent().name());
+    assertThat(markerEvent.branch()).hasValue("sub.branch");
+    assertThat(markerEvent.content()).isEmpty();
+    assertThat(markerEvent.functionResponses()).isEmpty();
+    assertThat(markerEvent.longRunningToolIds()).hasValue(ImmutableSet.of("call_1"));
+    assertThat(markerEvent.actions().stateDelta()).isEmpty();
+    assertThat(markerEvent.actions().artifactDelta()).isEmpty();
+    assertThat(markerEvent.actions().deletedArtifactIds()).isEmpty();
+  }
+
+  @Test
+  public void
+      handleFunctionCalls_confirmedLongRunningOnNodeRootWithoutResumability_writesPendingMarker() {
+    Event markerEvent =
+        handlePendingLro(
+            nodeRootContextWithoutResumability(),
+            ImmutableMap.of("call_1", ToolConfirmation.builder().confirmed(true).build()));
+
+    assertThat(markerEvent).isNotNull();
+    assertThat(markerEvent.content()).isEmpty();
+    assertThat(markerEvent.functionResponses()).isEmpty();
+    assertThat(markerEvent.longRunningToolIds()).hasValue(ImmutableSet.of("call_1"));
+  }
+
+  @Test
+  public void handleFunctionCalls_confirmedLongRunningOnNonResumableInvocation_writesNoMarker() {
+    Event responseEvent =
+        handlePendingLro(
+            providerContext(),
+            ImmutableMap.of("call_1", ToolConfirmation.builder().confirmed(true).build()));
+
+    assertThat(responseEvent).isNull();
+  }
+
+  @Test
+  public void handleFunctionCalls_rejectedLongRunningConfirmation_writesNoMarker() {
+    Event responseEvent =
+        handlePendingLro(
+            resumableProviderContext(),
+            ImmutableMap.of("call_1", ToolConfirmation.builder().confirmed(false).build()));
+
+    assertThat(responseEvent).isNull();
+  }
+
+  @Test
+  public void handleFunctionCalls_resumableLongRunningWithoutConfirmationOrDeltas_returnsEmpty() {
+    Event responseEvent = handlePendingLro(resumableProviderContext(), ImmutableMap.of());
+
+    assertThat(responseEvent).isNull();
+  }
+
+  @Test
+  public void
+      handleFunctionCalls_resumableLongRunningWithDeltasAndNoConfirmation_returnsEventWithoutMarker() {
+    InvocationContext invocationContext = resumableProviderContext();
+    BaseTool pendingTool =
+        longRunningTool(
+            "lro_tool",
+            ctx -> {
+              ctx.state().put("status", "started");
+              return Single.just(ImmutableMap.of());
+            });
+
+    Event deltaEvent =
+        Functions.handleFunctionCalls(
+                invocationContext,
+                toolCallsEvent("lro_tool"),
+                ImmutableMap.of("lro_tool", pendingTool),
+                ImmutableMap.of())
+            .blockingGet();
+
+    assertThat(deltaEvent).isNotNull();
+    assertThat(deltaEvent.content()).isEmpty();
+    assertThat(deltaEvent.functionResponses()).isEmpty();
+    assertThat(deltaEvent.longRunningToolIds()).isEmpty();
+    assertThat(deltaEvent.actions().stateDelta()).containsExactly("status", "started");
+  }
+
+  @Test
+  public void
+      handleFunctionCalls_parallelConfirmedLongRunningCalls_mergesPendingIdsInEncounterOrder() {
+    InvocationContext invocationContext =
+        resumableProviderContext().toBuilder()
+            .runConfig(RunConfig.builder().toolExecutionMode(ToolExecutionMode.PARALLEL).build())
+            .build();
+    BaseTool lro1 = longRunningTool("lro_1", ctx -> Single.just(ImmutableMap.of()));
+    BaseTool lro2 = longRunningTool("lro_2", ctx -> Single.just(ImmutableMap.of()));
+    // Encounter order here differs from both sorted and HashSet order.
+    Event callEvent =
+        createEvent("event").toBuilder()
+            .content(
+                Content.builder()
+                    .role("model")
+                    .parts(
+                        Part.builder()
+                            .functionCall(
+                                FunctionCall.builder()
+                                    .id("call_second")
+                                    .name("lro_1")
+                                    .args(ImmutableMap.of())
+                                    .build())
+                            .build(),
+                        Part.builder()
+                            .functionCall(
+                                FunctionCall.builder()
+                                    .id("call_first")
+                                    .name("lro_2")
+                                    .args(ImmutableMap.of())
+                                    .build())
+                            .build())
+                    .build())
+            .build();
+    ToolConfirmation approved = ToolConfirmation.builder().confirmed(true).build();
+
+    Event mergedEvent =
+        Functions.handleFunctionCalls(
+                invocationContext,
+                callEvent,
+                ImmutableMap.of("lro_1", lro1, "lro_2", lro2),
+                ImmutableMap.of("call_second", approved, "call_first", approved))
+            .blockingGet();
+
+    assertThat(mergedEvent).isNotNull();
+    assertThat(mergedEvent.content()).isEmpty();
+    assertThat(mergedEvent.functionResponses()).isEmpty();
+    assertThat(mergedEvent.longRunningToolIds()).isPresent();
+    assertThat(mergedEvent.longRunningToolIds().orElseThrow())
+        .containsExactly("call_second", "call_first")
+        .inOrder();
+  }
+
+  private static @Nullable Event handlePendingLro(
+      InvocationContext invocationContext, Map<String, ToolConfirmation> toolConfirmations) {
+    BaseTool pendingTool = longRunningTool("lro_tool", ctx -> Single.just(ImmutableMap.of()));
+    return Functions.handleFunctionCalls(
+            invocationContext,
+            toolCallsEvent("lro_tool"),
+            ImmutableMap.of("lro_tool", pendingTool),
+            toolConfirmations)
+        .blockingGet();
+  }
+
   private static BaseTool longRunningTool(
       String name, Function<ToolContext, Single<Map<String, Object>>> runner) {
     return new BaseTool(name, "Long-running test tool.", /* isLongRunning= */ true) {
@@ -1805,6 +1965,32 @@ public final class FunctionsTest {
         .instantSource(InstantSource.fixed(Instant.EPOCH))
         .uuidProvider(() -> "fixed-uuid")
         .build();
+  }
+
+  private static InvocationContext resumableProviderContext() {
+    return providerContext().toBuilder()
+        .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build())
+        .build();
+  }
+
+  private static InvocationContext nodeRootContextWithoutResumability() {
+    AtomicReference<InvocationContext> captured = new AtomicReference<>();
+    LlmAgent agent =
+        LlmAgent.builder()
+            .name("root_agent")
+            .beforeAgentCallbackSync(callback -> {
+              captured.set(callback.invocationContext());
+              return Optional.of(Content.fromParts(Part.fromText("done")));
+            })
+            .build();
+    Runner runner = Runner.builder().app(App.builder().name("app").rootNode(agent).build()).build();
+    String sessionId = runner.sessionService().createSession("app", "user").blockingGet().id();
+    runner.runAsync("user", sessionId, Content.fromParts(Part.fromText("go"))).blockingSubscribe();
+    InvocationContext context = captured.get();
+    if (context == null || context.isResumable() || context.nodePath().isEmpty()) {
+      throw new IllegalStateException("Expected non-resumable context with a node path");
+    }
+    return context;
   }
 
   /** A model event calling each named tool once, with model-assigned call ids. */
