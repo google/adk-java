@@ -20,6 +20,7 @@ import com.google.common.annotations.VisibleForTesting;
 import io.modelcontextprotocol.client.McpAsyncClient;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.client.transport.ServerParameters;
 import io.modelcontextprotocol.spec.McpClientTransport;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.McpSchema.ClientCapabilities;
@@ -58,10 +59,6 @@ public class McpSessionManager {
     return initializeSession(this.connectionParams, this.transportBuilder);
   }
 
-  public static McpSyncClient initializeSession(Object connectionParams) {
-    return initializeSession(connectionParams, new DefaultMcpTransportBuilder());
-  }
-
   @VisibleForTesting
   record TransportConfig(
       McpClientTransport transport, Duration initializationTimeout, Duration requestTimeout) {}
@@ -89,6 +86,10 @@ public class McpSessionManager {
         Optional.ofNullable(requestTimeout).orElse(DEFAULT_TIMEOUT));
   }
 
+  public static McpSyncClient initializeSession(Object connectionParams) {
+    return initializeSession(connectionParams, new DefaultMcpTransportBuilder());
+  }
+
   public static McpSyncClient initializeSession(
       Object connectionParams, McpTransportBuilder transportBuilder) {
     TransportConfig config = resolveTransportConfig(connectionParams, transportBuilder);
@@ -100,13 +101,32 @@ public class McpSessionManager {
             .loggingConsumer(new McpServerLogConsumer())
             .capabilities(ClientCapabilities.builder().build())
             .build();
-    InitializeResult initResult = client.initialize();
-    logger.debug("Initialize Client Result: {}", initResult);
-    return client;
+    try {
+      InitializeResult initResult = client.initialize();
+      logger.debug("Initialize Client Result: {}", initResult);
+      return client;
+    } catch (Throwable e) {
+      AbstractMcpTool.closeQuietly(client::close);
+      throw e;
+    }
   }
 
   public McpAsyncClient createAsyncSession() {
     return initializeAsyncSession(this.connectionParams, this.transportBuilder);
+  }
+
+  boolean isStdio() {
+    return connectionParams instanceof ServerParameters
+        || connectionParams instanceof StdioConnectionParameters
+        || connectionParams instanceof StdioServerParameters;
+  }
+
+  /**
+   * Returns whether this manager's transport has no server-side session state, so tools skip
+   * ping-based session replacement.
+   */
+  public boolean isStateless() {
+    return transportBuilder != null && transportBuilder.isStateless();
   }
 
   public static McpAsyncClient initializeAsyncSession(Object connectionParams) {

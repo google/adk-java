@@ -169,4 +169,43 @@ public final class McpSessionManagerTest {
             "DefaultMcpTransportBuilder supports only ServerParameters, SseServerParameters, or"
                 + " StreamableHttpServerParameters");
   }
+
+  @Test
+  public void initializeSession_initializeThrows_closesTransport() {
+    McpTransportBuilder transportBuilder = mock(McpTransportBuilder.class);
+    McpClientTransport transport = mockTransport();
+    when(transport.connect(any())).thenReturn(Mono.error(new RuntimeException("handshake failed")));
+    when(transportBuilder.build(any())).thenReturn(transport);
+    StdioConnectionParameters connectionParams =
+        StdioConnectionParameters.builder()
+            .serverParams(StdioServerParameters.builder().command("echo").build())
+            .timeout(5.0f)
+            .build();
+
+    assertThrows(
+        RuntimeException.class,
+        () -> McpSessionManager.initializeSession(connectionParams, transportBuilder));
+
+    verify(transport).close();
+  }
+
+  @Test
+  public void isStateless_defaultsFalseAndDelegatesToTransportBuilder() {
+    StdioServerParameters params = StdioServerParameters.builder().command("echo").build();
+    McpTransportBuilder statelessBuilder =
+        new McpTransportBuilder() {
+          @Override
+          public McpClientTransport build(Object connectionParams) {
+            return mockTransport();
+          }
+
+          @Override
+          public boolean isStateless() {
+            return true;
+          }
+        };
+
+    assertThat(new McpSessionManager(params).isStateless()).isFalse();
+    assertThat(new McpSessionManager(params, statelessBuilder).isStateless()).isTrue();
+  }
 }
