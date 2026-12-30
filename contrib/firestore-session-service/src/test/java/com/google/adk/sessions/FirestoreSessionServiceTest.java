@@ -25,6 +25,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.adk.events.Event;
@@ -1047,6 +1048,38 @@ public class FirestoreSessionServiceTest {
             ImmutableMap.of(
                 "result",
                 ImmutableList.of(ImmutableMap.of("city", "Seoul", "warning", "Heavy rain"))));
+  }
+
+  /** Tests that appendEvent skips state, timestamp, and Firestore updates for partial events. */
+  @Test
+  void appendEvent_partialEvent_doesNotMutateStateOrPersistToFirestore() {
+    Instant initialTime = Instant.ofEpochMilli(1000L);
+    Session session =
+        Session.builder(SESSION_ID)
+            .appName(APP_NAME)
+            .userId(USER_ID)
+            .state(new ConcurrentHashMap<>())
+            .lastUpdateTime(initialTime)
+            .build();
+    ConcurrentHashMap<String, Object> stateDelta = new ConcurrentHashMap<>();
+    stateDelta.put("sessionKey", "sessionValue");
+    stateDelta.put("_app_appKey", "appValue");
+    stateDelta.put("_user_userKey", "userValue");
+    Event partialEvent =
+        Event.builder()
+            .author("model")
+            .partial(true)
+            .timestamp(9999L)
+            .actions(EventActions.builder().stateDelta(stateDelta).build())
+            .build();
+
+    Event appended = sessionService.appendEvent(session, partialEvent).blockingGet();
+
+    assertThat(appended).isEqualTo(partialEvent);
+    assertThat(session.events()).isEmpty();
+    assertThat(session.state()).isEmpty();
+    assertThat(session.lastUpdateTime()).isEqualTo(initialTime);
+    verifyNoInteractions(mockDb);
   }
 
   /** Tests that appendEvent with only app state deltas updates the correct stores. */
