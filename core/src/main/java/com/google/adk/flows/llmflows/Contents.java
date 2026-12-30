@@ -31,6 +31,7 @@ import com.google.adk.events.Event;
 import com.google.adk.events.EventCompaction;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.workflow.NodeInfo;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -91,18 +92,28 @@ public final class Contents implements RequestProcessor {
     @Nullable String nodePath = context.nodePath().orElse(null);
     @Nullable String isolationScope = context.isolationScope().orElse(null);
     // An agent sees a tool that ran a node on its own branch only through the tool's response.
-    ImmutableSet<String> recordedCallIds =
-        context.session().immutableEvents().stream()
-            .flatMap(event -> callIds(event).stream())
-            .collect(toImmutableSet());
-    ImmutableList<Event> sessionEvents =
-        context.session().immutableEvents().stream()
-            .filter(event -> Objects.equals(event.isolationScope().orElse(null), isolationScope))
-            .filter(event -> !context.isOtherNodeInput(event))
-            .filter(event ->
-                !isOnToolBranch(
-                    event, context.branch().orElse(null), context.agent().name(), recordedCallIds))
-            .collect(toImmutableList());
+    ImmutableList<Event> allSessionEvents = context.session().immutableEvents();
+    ImmutableSet<String> recordedCallIds = null;
+    ImmutableList.Builder<Event> sessionEventsBuilder =
+        ImmutableList.builderWithExpectedSize(allSessionEvents.size());
+    for (Event event : allSessionEvents) {
+      if (!Objects.equals(event.isolationScope().orElse(null), isolationScope)
+          || context.isOtherNodeInput(event)) {
+        continue;
+      }
+      if (!Strings.isNullOrEmpty(event.branch().orElse(null))) {
+        if (recordedCallIds == null) {
+          recordedCallIds =
+              allSessionEvents.stream().flatMap(e -> callIds(e).stream()).collect(toImmutableSet());
+        }
+        if (isOnToolBranch(
+            event, context.branch().orElse(null), context.agent().name(), recordedCallIds)) {
+          continue;
+        }
+      }
+      sessionEventsBuilder.add(event);
+    }
+    ImmutableList<Event> sessionEvents = sessionEventsBuilder.build();
     LlmAgent.IncludeContents includeContents = includeContents(llmAgent, context);
     boolean singleTurn =
         context.agentMode(llmAgent).filter(AgentMode.SINGLE_TURN::equals).isPresent();
@@ -384,7 +395,7 @@ public final class Contents implements RequestProcessor {
       String agentName,
       boolean groupFunctionResponses,
       boolean keepEarlierAnswers) {
-    List<Event> filteredEvents = new ArrayList<>();
+    List<Event> filteredEvents = new ArrayList<>(events.size());
     boolean hasCompactEvent = false;
 
     for (Event event : events) {
@@ -401,10 +412,11 @@ public final class Contents implements RequestProcessor {
 
     // Merge after compaction, which may end mid-run, and before other agents are narrated.
     Set<String> narratedCallIds = new HashSet<>();
-    List<Event> resultEvents = new ArrayList<>();
+    List<Event> resultEvents = new ArrayList<>(filteredEvents.size());
     for (Event event : mergeTranscriptions(filteredEvents)) {
       // The user's answer to another agent's call is narrated with that call.
-      if (isOtherAgentReply(agentName, event) || respondsToAny(event, narratedCallIds)) {
+      if (isOtherAgentReply(agentName, event)
+          || (!narratedCallIds.isEmpty() && respondsToAny(event, narratedCallIds))) {
         narratedCallIds.addAll(callIds(event));
         Event foreignEvent = convertForeignEvent(event);
         if (foreignEvent != null) {
@@ -412,7 +424,9 @@ public final class Contents implements RequestProcessor {
         }
       } else {
         // The agent's own call keeps its answer, even if it reuses another agent's call ID.
-        callIds(event).forEach(narratedCallIds::remove);
+        if (!narratedCallIds.isEmpty()) {
+          callIds(event).forEach(narratedCallIds::remove);
+        }
         resultEvents.add(event);
       }
     }
@@ -421,10 +435,12 @@ public final class Contents implements RequestProcessor {
     resultEvents =
         rearrangeEventsForAsyncFunctionResponsesInHistory(resultEvents, groupFunctionResponses);
 
-    return resultEvents.stream()
-        .map(Event::content)
-        .flatMap(Optional::stream)
-        .collect(toImmutableList());
+    ImmutableList.Builder<Content> contentsBuilder =
+        ImmutableList.builderWithExpectedSize(resultEvents.size());
+    for (Event event : resultEvents) {
+      event.content().ifPresent(contentsBuilder::add);
+    }
+    return contentsBuilder.build();
   }
 
   /**
@@ -459,12 +475,16 @@ public final class Contents implements RequestProcessor {
 
   /** Whether {@code event} has a role and at least one part that is visible in the LLM context. */
   private boolean hasVisibleContent(Event event) {
-    return event
-        .content()
-        .filter(content -> !content.role().orElse("").isEmpty())
-        .flatMap(Content::parts)
-        .map(parts -> parts.stream().anyMatch(part -> !isPartInvisible(part)))
-        .orElse(false);
+    Content content = event.content().orElse(null);
+    if (content == null || content.role().orElse("").isEmpty()) {
+      return false;
+    }
+    for (Part part : content.parts().orElse(ImmutableList.of())) {
+      if (!isPartInvisible(part)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -509,6 +529,9 @@ public final class Contents implements RequestProcessor {
    * transcription text.
    */
   private @Nullable TranscriptionKind transcriptionKind(Event event) {
+    if (event.inputTranscription().isEmpty() && event.outputTranscription().isEmpty()) {
+      return null;
+    }
     if (hasVisibleContent(event)) {
       return null;
     }
@@ -1104,7 +1127,17 @@ public final class Contents implements RequestProcessor {
     return resultEvents;
   }
 
-  private static List<Event> rearrangeEventsForAsyncFunctionResponsesInHistory(
+  @VisibleForTesting
+  static List<Event> rearrangeEventsForAsyncFunctionResponsesInHistory(
+      List<Event> events, boolean groupFunctionResponses) {
+    if (isAlreadyArranged(events, groupFunctionResponses)) {
+      return events;
+    }
+    return rearrangeEventsForAsyncFunctionResponsesInHistoryFull(events, groupFunctionResponses);
+  }
+
+  @VisibleForTesting
+  static List<Event> rearrangeEventsForAsyncFunctionResponsesInHistoryFull(
       List<Event> events, boolean groupFunctionResponses) {
     // Pair each response with the latest preceding call of that ID, keeping the last update.
     Map<String, List<Integer>> callEventIndicesById = new HashMap<>();
@@ -1240,6 +1273,45 @@ public final class Contents implements RequestProcessor {
     return resultEvents;
   }
 
+  /** Returns true only when the full rearrangement pass would return {@code events} unchanged. */
+  @VisibleForTesting
+  static boolean isAlreadyArranged(List<Event> events, boolean groupFunctionResponses) {
+    boolean prevHadResponses = false;
+    for (int i = 0; i < events.size(); i++) {
+      ImmutableList<FunctionResponse> responses = events.get(i).functionResponses();
+      if (responses.isEmpty()) {
+        prevHadResponses = false;
+        continue;
+      }
+      if (i == 0 || prevHadResponses) {
+        return false;
+      }
+      ImmutableList<FunctionCall> prevCalls = events.get(i - 1).functionCalls();
+      for (FunctionResponse response : responses) {
+        String id = response.id().orElse(null);
+        if (id == null || !hasCallId(prevCalls, id)) {
+          return false;
+        }
+      }
+      if (groupFunctionResponses
+          && i + 1 < events.size()
+          && !events.get(i + 1).functionCalls().isEmpty()) {
+        return false;
+      }
+      prevHadResponses = true;
+    }
+    return true;
+  }
+
+  private static boolean hasCallId(List<FunctionCall> calls, String id) {
+    for (FunctionCall call : calls) {
+      if (id.equals(call.id().orElse(null))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Flushes buffered function response events into {@code resultEvents}, merging them into a single
    * event when there is more than one. Used to group function responses after their function calls
@@ -1348,18 +1420,16 @@ public final class Contents implements RequestProcessor {
 
   /** Checks if the event is a request confirmation event. */
   private static boolean isRequestConfirmationEvent(Event event) {
-    return event.content().flatMap(Content::parts).stream()
-        .flatMap(List::stream)
-        // return event.content().flatMap(Content::parts).orElse(ImmutableList.of()).stream()
-        .anyMatch(
-            part ->
-                part.functionCall()
-                        .flatMap(FunctionCall::name)
-                        .map(Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME::equals)
-                        .orElse(false)
-                    || part.functionResponse()
-                        .flatMap(FunctionResponse::name)
-                        .map(Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME::equals)
-                        .orElse(false));
+    for (Part part : event.content().flatMap(Content::parts).orElse(ImmutableList.of())) {
+      if (Objects.equals(
+              part.functionCall().flatMap(FunctionCall::name).orElse(null),
+              Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)
+          || Objects.equals(
+              part.functionResponse().flatMap(FunctionResponse::name).orElse(null),
+              Functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME)) {
+        return true;
+      }
+    }
+    return false;
   }
 }
