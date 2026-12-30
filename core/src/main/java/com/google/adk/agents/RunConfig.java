@@ -123,6 +123,10 @@ public abstract class RunConfig {
     return groupFunctionResponsesInHistoryOverride().orElse(false);
   }
 
+  /**
+   * Application metadata for this run. These entries are separate from session state and do not
+   * automatically become prompt text. See {@link Instruction.Provider} for an example.
+   */
   public abstract ImmutableMap<String, Object> customMetadata();
 
   public abstract Builder toBuilder();
@@ -254,6 +258,7 @@ public abstract class RunConfig {
     @CanIgnoreReturnValue
     public abstract Builder dollarEscapedPlaceholders(boolean dollarEscapedPlaceholders);
 
+    /** Sets per-run values, for example {@code customMetadata(Map.of("mode", "brief"))}. */
     @CanIgnoreReturnValue
     public abstract Builder customMetadata(Map<String, Object> customMetadata);
 

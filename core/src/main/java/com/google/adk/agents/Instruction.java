@@ -37,14 +37,29 @@ import java.util.function.Function;
  * <p>Instructions can also be dynamically constructed using {@link Instruction.Provider}. This
  * allows for more complex logic where the instruction text is generated based on the current {@link
  * ReadonlyContext}. Additionally, an instruction could be built to include specific information
- * based on based on some external factors fetched during the Provider call like the current time,
+ * based on some external factors fetched during the Provider call like the current time,
  * the result of some API call, etc.
  */
 public sealed interface Instruction permits Instruction.Static, Instruction.Provider {
   /** Plain instruction directly provided to the agent. */
   record Static(String instruction) implements Instruction {}
 
-  /** Returns an instruction dynamically constructed from the given context. */
+  /**
+   * Returns an instruction dynamically constructed from the given context. The result is used
+   * verbatim. To expand a trusted template, call {@link
+   * com.google.adk.utils.InstructionUtils#injectSessionState} explicitly.
+   *
+   * <p>For example, choose a template using per-run metadata and expand only session placeholders:
+   *
+   * <pre>{@code
+   * new Instruction.Provider(ctx -> {
+   *   var invocation = ctx.invocationContext();
+   *   var mode = invocation.runConfig().customMetadata().get("mode");
+   *   String template = "brief".equals(mode) ? "Summarize {topic}." : "Explain {topic}.";
+   *   return InstructionUtils.injectSessionState(invocation, template);
+   * });
+   * }</pre>
+   */
   record Provider(Function<ReadonlyContext, Single<String>> getInstruction)
       implements Instruction {}
 }
