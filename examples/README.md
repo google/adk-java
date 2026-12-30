@@ -8,8 +8,8 @@ These examples differ from the
 [google/adk-samples](https://github.com/google/adk-samples) repository, which
 contains more complete end-to-end samples for customers to use or modify.
 
-The examples call Gemini on Vertex AI with Application Default Credentials
-(`gcloud auth application-default login`). Each one sets its Google Cloud
+Most examples call Gemini on Vertex AI with Application Default Credentials
+(`gcloud auth application-default login`). Each of those sets its Google Cloud
 project in code, or in `application.properties` for the Spring Boot samples:
 replace `your-project-id` with your own project ID before you run it.
 
@@ -22,6 +22,8 @@ replace `your-project-id` with your own project ID before you run it.
     reuses and refreshes a cache across turns.
 -   [`helloworld`](helloworld/README.md): a minimal agent with dice-rolling and
     prime-checking tools.
+-   [`litellm`](litellm/README.md): a tool-calling agent that streams replies
+    through a LiteLLM proxy. It only needs the proxy settings.
 -   [`mcpfilesystem`](mcpfilesystem/README.md): an agent that uses the MCP
     filesystem server as a toolset.
 -   [`mcpfullresult`](mcpfullresult/README.md): MCP tools that return the whole
