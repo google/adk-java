@@ -211,46 +211,39 @@ public class VertexAiRagRetrieval extends BaseRetrievalTool {
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
     String query = (String) args.get("query");
-    logger.info("VertexAiRagRetrieval.runAsync called with query: {}", query);
-    return Single.fromCallable(
-        () -> {
-          logger.info("Retrieving context for query: {}", query);
+    return Single.fromCallable(() -> {
+      // The query and the retrieved contexts can quote the user, so they are not logged.
+      logger.info("Retrieving context from Vertex AI RAG");
 
-          RagQuery.Builder queryBuilder = RagQuery.newBuilder().setText(query);
+      RagQuery.Builder queryBuilder = RagQuery.newBuilder().setText(query);
 
-          if (similarityTopK != null) {
-            queryBuilder.setRagRetrievalConfig(
-                RagRetrievalConfig.newBuilder().setTopK(similarityTopK).build());
-          }
+      if (similarityTopK != null) {
+        queryBuilder.setRagRetrievalConfig(
+            RagRetrievalConfig.newBuilder().setTopK(similarityTopK).build());
+      }
 
-          RetrieveContextsRequest retrieveContextsRequest =
-              RetrieveContextsRequest.newBuilder()
-                  .setParent(this.parent)
-                  .setQuery(queryBuilder.build())
-                  .setVertexRagStore(this.apiVertexRagStore)
-                  .build();
-          logger.info("Request to VertexRagService: {}", retrieveContextsRequest);
-          RetrieveContextsResponse response =
-              this.vertexRagServiceClient.retrieveContexts(retrieveContextsRequest);
-          logger.info("Response from VertexRagService: {}", response);
-          if (response.getContexts().getContextsList().isEmpty()) {
-            logger.warn("No matching result found for query: {}", query);
-            return ImmutableMap.of(
-                "response",
-                String.format(
-                    "No matching result found with the config: resources: %s", this.ragResources));
-          } else {
-            logger.info(
-                "Found {} matching results for query: {}",
-                response.getContexts().getContextsCount(),
-                query);
-            ImmutableList<String> contexts =
-                response.getContexts().getContextsList().stream()
-                    .map(RagContexts.Context::getText)
-                    .collect(toImmutableList());
-            logger.info("Returning contexts: {}", contexts);
-            return ImmutableMap.of("response", contexts);
-          }
-        });
+      RetrieveContextsRequest retrieveContextsRequest =
+          RetrieveContextsRequest.newBuilder()
+              .setParent(this.parent)
+              .setQuery(queryBuilder.build())
+              .setVertexRagStore(this.apiVertexRagStore)
+              .build();
+      RetrieveContextsResponse response =
+          this.vertexRagServiceClient.retrieveContexts(retrieveContextsRequest);
+      if (response.getContexts().getContextsList().isEmpty()) {
+        logger.warn("No matching result found");
+        return ImmutableMap.of(
+            "response",
+            String.format(
+                "No matching result found with the config: resources: %s", this.ragResources));
+      } else {
+        logger.info("Found {} matching results", response.getContexts().getContextsCount());
+        ImmutableList<String> contexts =
+            response.getContexts().getContextsList().stream()
+                .map(RagContexts.Context::getText)
+                .collect(toImmutableList());
+        return ImmutableMap.of("response", contexts);
+      }
+    });
   }
 }

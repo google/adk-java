@@ -25,12 +25,14 @@ import com.google.adk.models.LlmResponse;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.genai.types.Content;
 import com.google.genai.types.HttpOptions;
 import io.reactivex.rxjava3.core.BackpressureStrategy;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.FlowableEmitter;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
@@ -199,36 +201,36 @@ public final class ChatCompletionsHttpClient implements ChatCompletionsClient {
 
   @Override
   public Flowable<LlmResponse> complete(LlmRequest llmRequest, boolean stream) {
-    return Flowable.defer(
-        () -> {
-          String effectiveModelName = llmRequest.model().orElse("?");
-          logger.trace("Chat Completion Request Contents: {}", llmRequest.contents());
-          llmRequest.config().ifPresent(c -> logger.trace("Chat Completion Request Config: {}", c));
+    return Flowable.defer(() -> {
+      String effectiveModelName = llmRequest.model().orElse("?");
+      // Payloads can quote the user, so only their sizes are logged, as Gemini does.
+      logger.trace(
+          "Chat Completion Request: {} contents, config present: {}",
+          llmRequest.contents().size(),
+          llmRequest.config().isPresent());
 
-          ChatCompletionsRequest dtoRequest =
-              ChatCompletionsRequest.fromLlmRequest(llmRequest, stream);
-          String jsonPayload = objectMapper.writeValueAsString(dtoRequest);
-          logger.trace("Chat Completion Request JSON: {}", jsonPayload);
+      ChatCompletionsRequest dtoRequest = ChatCompletionsRequest.fromLlmRequest(llmRequest, stream);
+      String jsonPayload = objectMapper.writeValueAsString(dtoRequest);
+      logger.trace("Chat Completion Request JSON: {} characters", jsonPayload.length());
 
-          if (stream) {
-            logger.debug(
-                "Sending streaming chat-completion request to model {}", effectiveModelName);
-          } else {
-            logger.debug("Sending chat-completion request to model {}", effectiveModelName);
-          }
+      if (stream) {
+        logger.debug("Sending streaming chat-completion request to model {}", effectiveModelName);
+      } else {
+        logger.debug("Sending chat-completion request to model {}", effectiveModelName);
+      }
 
-          Request.Builder requestBuilder =
-              new Request.Builder().url(completionsUrl).post(RequestBody.create(jsonPayload, JSON));
+      Request.Builder requestBuilder =
+          new Request.Builder().url(completionsUrl).post(RequestBody.create(jsonPayload, JSON));
 
-          for (Map.Entry<String, String> entry : headers.entrySet()) {
-            requestBuilder.addHeader(entry.getKey(), entry.getValue());
-          }
-          // Defensively force Content-Type to JSON by replacing instead of appending.
-          requestBuilder.header("Content-Type", JSON.toString());
+      for (Map.Entry<String, String> entry : headers.entrySet()) {
+        requestBuilder.addHeader(entry.getKey(), entry.getValue());
+      }
+      // Defensively force Content-Type to JSON by replacing instead of appending.
+      requestBuilder.header("Content-Type", JSON.toString());
 
-          Request request = requestBuilder.build();
-          return stream ? createStreamingFlowable(request) : createNonStreamingFlowable(request);
-        });
+      Request request = requestBuilder.build();
+      return stream ? createStreamingFlowable(request) : createNonStreamingFlowable(request);
+    });
   }
 
   private Flowable<LlmResponse> createStreamingFlowable(Request request) {
@@ -273,7 +275,8 @@ public final class ChatCompletionsHttpClient implements ChatCompletionsClient {
                       // See
                       // https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
                       if (!line.startsWith(SSE_DATA_PREFIX)) {
-                        logger.debug("Ignoring SSE line without data prefix: {}", line);
+                        logger.debug(
+                            "Ignoring SSE line without data prefix ({} characters)", line.length());
                         continue;
                       }
                       // The SSE spec allows whitespace after the prefix,
@@ -285,19 +288,22 @@ public final class ChatCompletionsHttpClient implements ChatCompletionsClient {
                       // A single malformed chunk must not abort the entire stream. Log a
                       // warning and continue.
                       try {
-                        logger.trace("Raw streaming chat-completion chunk: {}", data);
+                        logger.trace(
+                            "Raw streaming chat-completion chunk: {} characters", data.length());
                         ChatCompletionsResponse.ChatCompletionChunk chunk =
                             objectMapper.readValue(
                                 data, ChatCompletionsResponse.ChatCompletionChunk.class);
                         ImmutableList<LlmResponse> responses = collection.processChunk(chunk);
                         if (!responses.isEmpty()) {
-                          logger.trace("Responses to emit: {}", responses);
+                          logger.trace("{} responses to emit", responses.size());
                         }
                         for (LlmResponse resp : responses) {
                           emitter.onNext(resp);
                         }
                       } catch (JsonProcessingException e) {
-                        logger.warn("Failed to parse JSON chunk: {}", data, e);
+                        // The exception's message can quote the chunk, so only its type is logged.
+                        logger.warn(
+                            "Failed to parse JSON chunk ({})", e.getClass().getSimpleName());
                       }
                     }
                     if (!emitter.isCancelled()) {
@@ -358,11 +364,14 @@ public final class ChatCompletionsHttpClient implements ChatCompletionsClient {
         }
 
         String jsonResponse = body.string();
-        logger.trace("Raw non-streaming chat-completion response: {}", jsonResponse);
+        logger.trace(
+            "Raw non-streaming chat-completion response: {} characters", jsonResponse.length());
         ChatCompletionsResponse.ChatCompletion completion =
             objectMapper.readValue(jsonResponse, ChatCompletionsResponse.ChatCompletion.class);
         LlmResponse llmResponse = completion.toLlmResponse();
-        logger.trace("Response to emit: {}", llmResponse);
+        logger.trace(
+            "Response to emit: {} parts",
+            llmResponse.content().flatMap(Content::parts).map(List::size).orElse(0));
         emitter.onNext(llmResponse);
         emitter.onComplete();
       } catch (Exception e) {
