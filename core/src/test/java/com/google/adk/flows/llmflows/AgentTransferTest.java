@@ -482,12 +482,8 @@ public final class AgentTransferTest {
     assertThat(simplifyEvents(testSubscriber.values())).contains("sub_agent_1: response1");
     source.updates.onNext(ImmutableMap.of("update", "after transfer"));
 
-    assertThat(
-            testLlm.getLiveRequestHistory().stream()
-                .flatMap(request -> request.content().stream())
-                .map(Content::text)
-                .anyMatch(text -> text != null && text.startsWith("Function monitor returned:")))
-        .isFalse();
+    assertThat(testLlm.getFunctionResponses("monitor"))
+        .doesNotContain(ImmutableMap.of("update", "after transfer"));
     assertThat(source.started.get()).isTrue();
     assertThat(source.updates.hasSubscribers()).isFalse();
     testSubscriber.cancel();
@@ -527,12 +523,8 @@ public final class AgentTransferTest {
     assertThat(simplifyEvents(testSubscriber.values())).contains("sub_agent_1: response1");
     source.updates.onNext(ImmutableMap.of("update", "after transfer"));
 
-    assertThat(
-            testLlm.getLiveRequestHistory().stream()
-                .flatMap(request -> request.content().stream())
-                .map(Content::text)
-                .anyMatch(text -> text != null && text.startsWith("Function monitor returned:")))
-        .isFalse();
+    assertThat(testLlm.getFunctionResponses("monitor"))
+        .doesNotContain(ImmutableMap.of("update", "after transfer"));
     assertThat(source.started.get()).isTrue();
     assertThat(source.updates.hasSubscribers()).isFalse();
     testSubscriber.cancel();

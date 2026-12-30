@@ -20,6 +20,8 @@ import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.ActiveStreamingTool;
 import com.google.adk.agents.Callbacks.AfterToolCallback;
 import com.google.adk.agents.Callbacks.BeforeToolCallback;
@@ -426,7 +428,8 @@ public final class Functions {
       if (functionTool.isStreaming()) {
         SerialDisposable task = new SerialDisposable();
         try {
-          Flowable<Map<String, Object>> toolOutputStream =
+          // The tool may stream values that are not maps, whatever callLive's type says.
+          Flowable<?> toolOutputStream =
               functionTool.callLive(args, toolContext, invocationContext);
 
           // Set before subscribing so the send loop copies requests sent while the tool is
@@ -439,12 +442,13 @@ public final class Functions {
           // Subscribe to the tool's output to process results in the background.
           task.set(
               toolOutputStream.subscribe(
-                  result -> {
-                    String resultText = "Function " + tool.name() + " returned: " + result;
-                    Content updateContent =
-                        Content.builder().role(Role.USER).parts(Part.fromText(resultText)).build();
-                    invocationContext.liveRequestQueue().get().content(updateContent);
-                  },
+                  result ->
+                      invocationContext
+                          .liveRequestQueue()
+                          .get()
+                          .content(
+                              buildStreamedResultContent(tool, result, toolContext),
+                              /* partial= */ true),
                   error -> {
                     logger.error("Error in streaming tool " + tool.name(), error);
                     // Marks the call as stopped so the send loop no longer copies requests into
@@ -473,6 +477,35 @@ public final class Functions {
 
     // Case 3: Fallback for regular, non-streaming tools
     return callTool(tool, args, toolContext);
+  }
+
+  /**
+   * Builds the function response that answers the tool's call with one streamed result. A result
+   * that is not a map is wrapped as {@code {"result": value}}, as in ADK Python.
+   */
+  private static Content buildStreamedResultContent(
+      BaseTool tool, Object result, ToolContext toolContext) {
+    Object payload = result instanceof Map ? result : ImmutableMap.of("result", result);
+    Map<String, Object> response;
+    try {
+      // Converted now because the tool may change its result before the response is sent.
+      response =
+          JsonBaseModel.getMapper()
+              .convertValue(payload, new TypeReference<Map<String, Object>>() {});
+    } catch (IllegalArgumentException e) {
+      // Sending a value without a JSON form would close the live connection.
+      response = ImmutableMap.of("result", String.valueOf(result));
+    }
+    FunctionResponse functionResponse =
+        FunctionResponse.builder()
+            .id(toolContext.functionCallId().orElse(""))
+            .name(tool.name())
+            .response(response)
+            .build();
+    return Content.builder()
+        .role(Role.USER)
+        .parts(Part.builder().functionResponse(functionResponse).build())
+        .build();
   }
 
   public static Set<String> getLongRunningFunctionCalls(
