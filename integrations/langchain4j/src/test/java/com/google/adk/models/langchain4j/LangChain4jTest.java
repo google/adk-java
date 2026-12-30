@@ -25,6 +25,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
+import com.google.adk.events.Event;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.InMemoryRunner;
@@ -37,6 +38,7 @@ import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.TokenCountEstimator;
+import dev.langchain4j.model.anthropic.AnthropicChatModel;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
@@ -48,18 +50,24 @@ import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
 import dev.langchain4j.model.chat.request.json.JsonSchemaElement;
 import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.chat.response.PartialThinking;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import dev.langchain4j.model.googleai.GoogleAiGeminiChatModel;
+import dev.langchain4j.model.openai.OpenAiChatModel;
 import dev.langchain4j.model.output.TokenUsage;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
+import java.io.IOException;
 import java.io.OutputStream;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -1911,6 +1919,482 @@ class LangChain4jTest {
                 .streamingChatModel(streamingChatModel)
                 .build());
     assertThrows(IllegalStateException.class, () -> LangChain4j.builder().build());
+  }
+
+  @Test
+  @DisplayName("Should preserve thinking, visible text, and tool calls as separate parts")
+  void testGenerateContentWithChatModel_preservesThinkingTextAndToolCalls() {
+    final AiMessage aiMessage =
+        AiMessage.builder()
+            .thinking("Need to check Paris weather.")
+            .text("Checking weather.")
+            .toolExecutionRequests(
+                List.of(
+                    ToolExecutionRequest.builder()
+                        .id("c1")
+                        .name("getWeather")
+                        .arguments("{\"city\":\"Paris\"}")
+                        .build()))
+            .build();
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(ChatResponse.builder().aiMessage(aiMessage).build());
+    final LlmRequest llmRequest =
+        LlmRequest.builder()
+            .contents(List.of(Content.fromParts(Part.fromText("Weather in Paris?"))))
+            .build();
+
+    final LlmResponse response = langChain4j.generateContent(llmRequest, false).blockingFirst();
+
+    final List<Part> parts = response.content().orElseThrow().parts().orElseThrow();
+    assertThat(parts).hasSize(3);
+    assertThat(parts.get(0).thought()).hasValue(true);
+    assertThat(parts.get(0).text()).hasValue("Need to check Paris weather.");
+    assertThat(parts.get(1).thought()).isEmpty();
+    assertThat(parts.get(1).text()).hasValue("Checking weather.");
+    assertThat(parts.get(2).functionCall().orElseThrow().id()).hasValue("c1");
+  }
+
+  @Test
+  @DisplayName("Should emit partial thinking responses and final thought parts when streaming")
+  void testGenerateContentWithStreamingChatModel_emitsPartialThinkingAndFinalThoughtParts() {
+    final StreamedTurn turn = startStreamedTurn();
+
+    turn.handler().onPartialThinking(new PartialThinking("Step 1. "));
+    turn.handler().onPartialThinking(new PartialThinking("Step 2."));
+    turn.handler().onPartialResponse("Answer");
+    turn.handler()
+        .onCompleteResponse(
+            ChatResponse.builder()
+                .aiMessage(AiMessage.builder().thinking("Step 1. Step 2.").text("Answer").build())
+                .build());
+
+    turn.subscriber().assertComplete();
+    final List<LlmResponse> responses = turn.subscriber().values();
+    assertThat(responses).hasSize(4);
+    assertThat(responses.get(0).partial()).hasValue(true);
+    final Part thoughtChunk1 =
+        responses.get(0).content().orElseThrow().parts().orElseThrow().get(0);
+    assertThat(thoughtChunk1.thought()).hasValue(true);
+    assertThat(thoughtChunk1.text()).hasValue("Step 1. ");
+    assertThat(responses.get(1).partial()).hasValue(true);
+    final Part thoughtChunk2 =
+        responses.get(1).content().orElseThrow().parts().orElseThrow().get(0);
+    assertThat(thoughtChunk2.thought()).hasValue(true);
+    assertThat(thoughtChunk2.text()).hasValue("Step 2.");
+    assertThat(responses.get(2).partial()).hasValue(true);
+    assertThat(responses.get(2).content().orElseThrow().text()).isEqualTo("Answer");
+
+    final LlmResponse complete = responses.get(3);
+    assertThat(complete.partial()).isEmpty();
+    final List<Part> finalParts = complete.content().orElseThrow().parts().orElseThrow();
+    assertThat(finalParts).hasSize(2);
+    assertThat(finalParts.get(0).thought()).hasValue(true);
+    assertThat(finalParts.get(0).text()).hasValue("Step 1. Step 2.");
+    assertThat(finalParts.get(1).thought()).isEmpty();
+    assertThat(finalParts.get(1).text()).hasValue("Answer");
+  }
+
+  @Test
+  @DisplayName("Should end a streamed thinking-only turn with its thought parts")
+  void testGenerateContentWithStreamingChatModel_endsAThinkingOnlyTurnWithItsThoughtParts() {
+    final StreamedTurn turn = startStreamedTurn();
+
+    turn.handler().onPartialThinking(new PartialThinking("Only thoughts"));
+    turn.handler()
+        .onCompleteResponse(
+            ChatResponse.builder()
+                .aiMessage(AiMessage.builder().thinking("Only thoughts").build())
+                .build());
+
+    turn.subscriber().assertComplete();
+    final List<LlmResponse> responses = turn.subscriber().values();
+    assertThat(responses).hasSize(2);
+    final List<Part> finalParts = responses.get(1).content().orElseThrow().parts().orElseThrow();
+    assertThat(finalParts).hasSize(1);
+    assertThat(finalParts.get(0).thought()).hasValue(true);
+    assertThat(finalParts.get(0).text()).hasValue("Only thoughts");
+  }
+
+  @Test
+  @DisplayName("Should exclude streamed thinking from the agent's outputKey")
+  void testStreamingAgentRun_excludesThinkingFromOutputKey() {
+    doAnswer(
+            invocation -> {
+              StreamingChatResponseHandler handler = invocation.getArgument(1);
+              handler.onPartialThinking(new PartialThinking("Private reasoning"));
+              handler.onPartialResponse("Paris");
+              handler.onCompleteResponse(
+                  ChatResponse.builder()
+                      .aiMessage(
+                          AiMessage.builder().thinking("Private reasoning").text("Paris").build())
+                      .build());
+              return null;
+            })
+        .when(streamingChatModel)
+        .chat(any(ChatRequest.class), any(StreamingChatResponseHandler.class));
+    final LlmAgent agent =
+        LlmAgent.builder().name("agent").model(streamingLangChain4j).outputKey("answer").build();
+    final InMemoryRunner runner = new InMemoryRunner(agent);
+    final Session session =
+        runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    runner
+        .runAsync(
+            "user",
+            session.id(),
+            Content.fromParts(Part.fromText("What is the capital of France?")),
+            RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build())
+        .blockingSubscribe();
+
+    final Session updated =
+        runner
+            .sessionService()
+            .getSession(runner.appName(), "user", session.id(), Optional.empty())
+            .blockingGet();
+    assertThat(updated.state()).containsEntry("answer", "Paris");
+  }
+
+  @Test
+  @DisplayName(
+      "Should replay thinking, text, and tool calls into AiMessage history while ignoring"
+          + " signature-only parts")
+  void testGenerateContent_replaysThinkingTextAndToolCallsInAiMessage() {
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(ChatResponse.builder().aiMessage(AiMessage.from("Sunny.")).build());
+    final byte[] foreignSignature = new byte[] {(byte) 0xFF, (byte) 0xFE};
+    final Content modelTurn =
+        Content.builder()
+            .role("model")
+            .parts(
+                Part.builder().text("Plan step.").thought(true).build(),
+                Part.builder().thought(true).thoughtSignature(foreignSignature).build(),
+                Part.builder().thoughtSignature(foreignSignature).build(),
+                Part.fromText("Calling weather."),
+                Part.builder()
+                    .functionCall(
+                        FunctionCall.builder()
+                            .id("c1")
+                            .name("getWeather")
+                            .args(Map.of("city", "Paris"))
+                            .build())
+                    .build())
+            .build();
+    final Content signatureOnlyTurn =
+        Content.builder()
+            .role("model")
+            .parts(Part.builder().thoughtSignature(foreignSignature).build())
+            .build();
+    final LlmRequest llmRequest =
+        LlmRequest.builder()
+            .contents(
+                List.of(
+                    Content.fromParts(Part.fromText("Weather in Paris?")),
+                    modelTurn,
+                    Content.builder()
+                        .role("user")
+                        .parts(
+                            Part.builder()
+                                .functionResponse(
+                                    FunctionResponse.builder()
+                                        .id("c1")
+                                        .name("getWeather")
+                                        .response(Map.of("forecast", "sunny"))
+                                        .build())
+                                .build())
+                        .build(),
+                    signatureOnlyTurn,
+                    Content.fromParts(Part.fromText("Thanks"))))
+            .build();
+
+    langChain4j.generateContent(llmRequest, false).blockingFirst();
+
+    final ArgumentCaptor<ChatRequest> requestCaptor = ArgumentCaptor.forClass(ChatRequest.class);
+    verify(chatModel).chat(requestCaptor.capture());
+    assertThat(requestCaptor.getValue().messages()).hasSize(4);
+    final AiMessage replayed = (AiMessage) requestCaptor.getValue().messages().get(1);
+    assertThat(replayed.thinking()).isEqualTo("Plan step.");
+    assertThat(replayed.text()).isEqualTo("Calling weather.");
+    assertThat(replayed.toolExecutionRequests()).hasSize(1);
+    assertThat(replayed.toolExecutionRequests().get(0).id()).isEqualTo("c1");
+  }
+
+  @Test
+  @DisplayName("Should round-trip reasoning_content across an OpenAI-compatible tool call loop")
+  void testToolLoopWithOpenAiProvider_replaysReasoningContent() throws Exception {
+    final String turn1 =
+        "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":1,"
+            + "\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,"
+            + "\"message\":{\"role\":\"assistant\","
+            + "\"reasoning_content\":\"Need weather first.\","
+            + "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+            + "\"function\":{\"name\":\"getWeather\","
+            + "\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]},"
+            + "\"finish_reason\":\"tool_calls\"}]}";
+    final String turn2 =
+        "{\"id\":\"chatcmpl-2\",\"object\":\"chat.completion\",\"created\":2,"
+            + "\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,"
+            + "\"message\":{\"role\":\"assistant\",\"content\":\"Sunny in Paris.\"},"
+            + "\"finish_reason\":\"stop\"}]}";
+
+    try (MockHttpServer server = new MockHttpServer(turn1, turn2)) {
+      final OpenAiChatModel openAiModel =
+          OpenAiChatModel.builder()
+              .apiKey("test-key")
+              .modelName("deepseek-reasoner")
+              .baseUrl(server.baseUrl() + "/v1")
+              .returnThinking(true)
+              .sendThinking(true)
+              .maxRetries(0)
+              .build();
+      final LlmAgent agent =
+          LlmAgent.builder()
+              .name("openai-weather-agent")
+              .model(LangChain4j.builder().chatModel(openAiModel).build())
+              .tools(FunctionTool.create(ToolExample.class, "getWeather"))
+              .build();
+
+      final List<Event> events = RunLoop.askAgent(agent, "What's the weather in Paris?");
+
+      assertThat(events).hasSize(3);
+      assertThat(events.get(2).content().orElseThrow().text()).isEqualTo("Sunny in Paris.");
+      assertThat(server.requestBodies()).hasSize(2);
+      JsonNode assistantMessage = null;
+      for (JsonNode message : server.requestJson(1).path("messages")) {
+        if ("assistant".equals(message.path("role").asText())) {
+          assistantMessage = message;
+          break;
+        }
+      }
+      assertThat(assistantMessage).isNotNull();
+      assertThat(assistantMessage.path("reasoning_content").asText())
+          .isEqualTo("Need weather first.");
+      assertThat(assistantMessage.at("/tool_calls/0/id").asText()).isEqualTo("call_1");
+    }
+  }
+
+  @Test
+  @DisplayName(
+      "Should skip unsigned thoughts for Anthropic while preserving normal text and tool calls")
+  void testAnthropicProvider_skipsUnsignedThoughtsAndPreservesNormalTextAndToolCalls()
+      throws Exception {
+    final String reply =
+        "{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\","
+            + "\"model\":\"claude-sonnet-4-6\",\"content\":["
+            + "{\"type\":\"text\",\"text\":\"Sunny in Paris.\"}"
+            + "],\"stop_reason\":\"end_turn\","
+            + "\"usage\":{\"input_tokens\":30,\"output_tokens\":10}}";
+    final LlmRequest llmRequest =
+        LlmRequest.builder()
+            .contents(
+                List.of(
+                    Content.fromParts(Part.fromText("First question")),
+                    Content.builder()
+                        .role("model")
+                        .parts(Part.builder().text("Thought-only turn").thought(true).build())
+                        .build(),
+                    Content.fromParts(Part.fromText("Weather in Paris?")),
+                    Content.builder()
+                        .role("model")
+                        .parts(
+                            Part.builder().text("Unsigned reasoning").thought(true).build(),
+                            Part.fromText("Calling weather."),
+                            Part.builder()
+                                .functionCall(
+                                    FunctionCall.builder()
+                                        .id("toolu_1")
+                                        .name("getWeather")
+                                        .args(Map.of("city", "Paris"))
+                                        .build())
+                                .build())
+                        .build(),
+                    Content.builder()
+                        .role("user")
+                        .parts(
+                            Part.builder()
+                                .functionResponse(
+                                    FunctionResponse.builder()
+                                        .id("toolu_1")
+                                        .name("getWeather")
+                                        .response(Map.of("forecast", "sunny"))
+                                        .build())
+                                .build())
+                        .build()))
+            .build();
+
+    try (MockHttpServer server = new MockHttpServer(reply)) {
+      final AnthropicChatModel anthropicModel =
+          AnthropicChatModel.builder()
+              .apiKey("test-key")
+              .modelName("claude-sonnet-4-6")
+              .baseUrl(server.baseUrl() + "/")
+              .returnThinking(true)
+              .sendThinking(true)
+              .maxRetries(0)
+              .build();
+      final LangChain4j lc4jAnthropic = LangChain4j.builder().chatModel(anthropicModel).build();
+
+      final LlmResponse response = lc4jAnthropic.generateContent(llmRequest, false).blockingFirst();
+
+      assertThat(response.content().orElseThrow().text()).isEqualTo("Sunny in Paris.");
+      final List<JsonNode> assistantMessages = new ArrayList<>();
+      for (JsonNode message : server.requestJson(0).path("messages")) {
+        if ("assistant".equals(message.path("role").asText())) {
+          assistantMessages.add(message);
+        }
+      }
+      assertThat(assistantMessages).hasSize(1);
+      final JsonNode assistantContent = assistantMessages.get(0).path("content");
+      assertThat(assistantContent.size()).isEqualTo(2);
+      assertThat(assistantContent.get(0).path("type").asText()).isEqualTo("text");
+      assertThat(assistantContent.get(0).path("text").asText()).isEqualTo("Calling weather.");
+      assertThat(assistantContent.get(1).path("type").asText()).isEqualTo("tool_use");
+      assertThat(assistantContent.get(1).path("id").asText()).isEqualTo("toolu_1");
+    }
+  }
+
+  @Test
+  @DisplayName(
+      "Should omit a thought-only Gemini turn on replay instead of sending empty model parts")
+  void testGeminiProvider_omitsThoughtOnlyTurnWhenSendThinkingIsDefaultFalse() throws Exception {
+    final String reply =
+        "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Recovered.\"}]},"
+            + "\"finishReason\":\"STOP\"}],"
+            + "\"usageMetadata\":{\"promptTokenCount\":1,"
+            + "\"candidatesTokenCount\":1,\"totalTokenCount\":2}}";
+    final LlmRequest llmRequest =
+        LlmRequest.builder()
+            .contents(
+                List.of(
+                    Content.fromParts(Part.fromText("First prompt")),
+                    Content.builder()
+                        .role("model")
+                        .parts(Part.builder().text("Private thought").thought(true).build())
+                        .build(),
+                    Content.fromParts(Part.fromText("Second prompt"))))
+            .build();
+
+    try (MockHttpServer server = new MockHttpServer(reply)) {
+      final GoogleAiGeminiChatModel geminiModel =
+          GoogleAiGeminiChatModel.builder()
+              .apiKey("test-key")
+              .modelName("gemini-3.5-flash-lite")
+              .baseUrl(server.baseUrl())
+              .returnThinking(true)
+              .maxRetries(0)
+              .build();
+      final LangChain4j lc4jGemini = LangChain4j.builder().chatModel(geminiModel).build();
+
+      final LlmResponse response = lc4jGemini.generateContent(llmRequest, false).blockingFirst();
+
+      assertThat(response.content().orElseThrow().text()).isEqualTo("Recovered.");
+      assertThat(server.requestBodies()).hasSize(1);
+      final JsonNode contents = server.requestJson(0).path("contents");
+      assertThat(contents.isArray()).isTrue();
+      assertThat(contents.size()).isEqualTo(2);
+      for (JsonNode contentNode : contents) {
+        assertThat(contentNode.path("role").asText()).isEqualTo("user");
+        assertThat(contentNode.path("parts").size()).isGreaterThan(0);
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("Should preserve non-streaming empty string responses so outputKey is overwritten")
+  void testNonStreamingAgentRun_emptyTextOverwritesOutputKey() {
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(
+            ChatResponse.builder().aiMessage(AiMessage.from("Paris")).build(),
+            ChatResponse.builder().aiMessage(AiMessage.from("")).build());
+    final LlmAgent agent =
+        LlmAgent.builder().name("agent").model(langChain4j).outputKey("answer").build();
+    final InMemoryRunner runner = new InMemoryRunner(agent);
+    final Session session =
+        runner.sessionService().createSession(runner.appName(), "user").blockingGet();
+
+    runner
+        .runAsync("user", session.id(), Content.fromParts(Part.fromText("Turn 1")))
+        .blockingSubscribe();
+    runner
+        .runAsync("user", session.id(), Content.fromParts(Part.fromText("Turn 2")))
+        .blockingSubscribe();
+
+    final Session updated =
+        runner
+            .sessionService()
+            .getSession(runner.appName(), "user", session.id(), Optional.empty())
+            .blockingGet();
+    assertThat(updated.state()).containsEntry("answer", "");
+  }
+
+  @Test
+  @DisplayName(
+      "Should still reject unsupported model parts even when carrying a thoughtSignature or thought"
+          + " flag")
+  void testGenerateContent_rejectsUnsupportedPartEvenWithThoughtSignature() {
+    final Blob imageBlob = Blob.builder().mimeType("image/png").data(new byte[] {1, 2, 3}).build();
+    final Part signedImagePart =
+        Part.builder().inlineData(imageBlob).thoughtSignature(new byte[] {4, 5}).build();
+    final Part thoughtImagePart = Part.builder().thought(true).inlineData(imageBlob).build();
+
+    for (Part unsupportedPart : List.of(signedImagePart, thoughtImagePart)) {
+      final LlmRequest llmRequest =
+          LlmRequest.builder()
+              .contents(
+                  List.of(
+                      Content.fromParts(Part.fromText("Hi")),
+                      Content.builder().role("model").parts(unsupportedPart).build()))
+              .build();
+
+      assertThatThrownBy(() -> langChain4j.generateContent(llmRequest, false).blockingFirst())
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("Either text or functionCall is expected");
+    }
+  }
+
+  /** Local loopback HTTP server that records JSON request bodies and serves queued responses. */
+  private static final class MockHttpServer implements AutoCloseable {
+    private final HttpServer server;
+    private final List<String> requestBodies = new CopyOnWriteArrayList<>();
+
+    MockHttpServer(String... responses) throws IOException {
+      AtomicInteger turn = new AtomicInteger();
+      server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+      server.createContext(
+          "/",
+          exchange -> {
+            requestBodies.add(new String(exchange.getRequestBody().readAllBytes(), UTF_8));
+            int index = Math.min(turn.getAndIncrement(), responses.length - 1);
+            byte[] reply = responses[index].getBytes(UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, reply.length);
+            try (OutputStream body = exchange.getResponseBody()) {
+              body.write(reply);
+            }
+          });
+      server.start();
+    }
+
+    String baseUrl() {
+      InetAddress address = server.getAddress().getAddress();
+      String host =
+          address instanceof Inet6Address
+              ? "[" + address.getHostAddress() + "]"
+              : address.getHostAddress();
+      return "http://" + host + ":" + server.getAddress().getPort();
+    }
+
+    List<String> requestBodies() {
+      return requestBodies;
+    }
+
+    JsonNode requestJson(int index) throws IOException {
+      return new ObjectMapper().readTree(requestBodies.get(index));
+    }
+
+    @Override
+    public void close() {
+      server.stop(0);
+    }
   }
 
   /** A streamed turn: its subscriber and the handler the test drives, as the model would. */
