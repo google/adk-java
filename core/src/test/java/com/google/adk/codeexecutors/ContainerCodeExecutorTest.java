@@ -32,6 +32,8 @@ import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.ExecCreateCmd;
 import com.github.dockerjava.api.command.ExecCreateCmdResponse;
 import com.github.dockerjava.api.command.ExecStartCmd;
+import com.github.dockerjava.api.command.InspectExecCmd;
+import com.github.dockerjava.api.command.InspectExecResponse;
 import com.github.dockerjava.api.command.RemoveContainerCmd;
 import com.github.dockerjava.api.command.StartContainerCmd;
 import com.github.dockerjava.api.model.Capability;
@@ -167,6 +169,59 @@ public final class ContainerCodeExecutorTest {
     // Partial output tells the model how far the execution got before it was killed.
     assertThat(result.stdout()).contains("step 1 done");
     assertThat(result.stderr()).contains("timed out");
+  }
+
+  @Test
+  public void executeCode_nonzeroExitWithoutStderr_reportsFailure() {
+    DockerClient client = mockDockerClient(StreamType.STDOUT, "step 1 done\n", /* exitCode= */ 137);
+    ContainerCodeExecutor executor = new ContainerCodeExecutor(client, IMAGE);
+
+    CodeExecutionResult result =
+        executor.executeCode(
+            /* invocationContext= */ null, CodeExecutionInput.builder().code("...").build());
+
+    assertThat(result.stdout()).isEqualTo("step 1 done\n");
+    assertThat(result.stderr()).isEqualTo("Code execution exited with status 137.");
+  }
+
+  @Test
+  public void executeCode_strictSandboxDisabled_nonzeroExitWithoutStderr_reportsFailure() {
+    DockerClient client = mockDockerClient(StreamType.STDOUT, "step 1 done\n", /* exitCode= */ 7);
+    ContainerCodeExecutor executor =
+        new ContainerCodeExecutor(client, IMAGE).setStrictSandbox(false);
+
+    CodeExecutionResult result =
+        executor.executeCode(
+            /* invocationContext= */ null, CodeExecutionInput.builder().code("...").build());
+
+    assertThat(result.stderr()).isEqualTo("Code execution exited with status 7.");
+  }
+
+  @Test
+  public void executeCode_nonzeroExitWithStderr_keepsStderr() {
+    DockerClient client =
+        mockDockerClient(StreamType.STDERR, "ValueError: bad\n", /* exitCode= */ 1);
+    ContainerCodeExecutor executor = new ContainerCodeExecutor(client, IMAGE);
+
+    CodeExecutionResult result =
+        executor.executeCode(
+            /* invocationContext= */ null, CodeExecutionInput.builder().code("...").build());
+
+    assertThat(result.stderr()).isEqualTo("ValueError: bad\n");
+  }
+
+  @Test
+  public void executeCode_exitCodeUnavailable_returnsOutput() {
+    DockerClient client = mockDockerClient(StreamType.STDOUT, "hi\n", /* exitCode= */ 0);
+    when(client.inspectExecCmd(EXEC_ID).exec()).thenThrow(new IllegalStateException("gone"));
+    ContainerCodeExecutor executor = new ContainerCodeExecutor(client, IMAGE);
+
+    CodeExecutionResult result =
+        executor.executeCode(
+            /* invocationContext= */ null, CodeExecutionInput.builder().code("...").build());
+
+    assertThat(result.stdout()).isEqualTo("hi\n");
+    assertThat(result.stderr()).isEmpty();
   }
 
   @Test
@@ -490,10 +545,36 @@ public final class ContainerCodeExecutorTest {
               return callback;
             });
 
+    InspectExecCmd inspectExecCmd = mock(InspectExecCmd.class);
+    when(client.inspectExecCmd(EXEC_ID)).thenReturn(inspectExecCmd);
+    InspectExecResponse inspectExecResponse = mock(InspectExecResponse.class);
+    when(inspectExecResponse.getExitCodeLong()).thenReturn(0L);
+    when(inspectExecCmd.exec()).thenReturn(inspectExecResponse);
+
     RemoveContainerCmd removeCmd = mock(RemoveContainerCmd.class);
     when(client.removeContainerCmd(CONTAINER_ID)).thenReturn(removeCmd);
     when(removeCmd.withForce(any())).thenReturn(removeCmd);
 
+    return client;
+  }
+
+  /**
+   * Builds a mock {@link DockerClient} whose execution writes {@code output} to {@code stream},
+   * then exits with {@code exitCode}.
+   */
+  private static DockerClient mockDockerClient(StreamType stream, String output, long exitCode) {
+    // Left pending, because stubbing exec(any()) again calls the existing answer with null.
+    DockerClient client = mockDockerClient(/* driveCompletion= */ false);
+    when(client.execStartCmd(EXEC_ID).exec(any()))
+        .thenAnswer(
+            invocation -> {
+              ExecStartResultCallback callback = invocation.getArgument(0);
+              callback.onNext(new Frame(stream, output.getBytes(StandardCharsets.UTF_8)));
+              callback.onComplete();
+              return callback;
+            });
+    InspectExecResponse response = client.inspectExecCmd(EXEC_ID).exec();
+    when(response.getExitCodeLong()).thenReturn(exitCode);
     return client;
   }
 }
