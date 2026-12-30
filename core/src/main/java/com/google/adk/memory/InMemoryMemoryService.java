@@ -42,7 +42,8 @@ import java.util.regex.Pattern;
  * An in-memory memory service for prototyping purposes only.
  *
  * <p>Uses keyword matching instead of semantic search. A search returns at most ten memories, the
- * ones sharing the most words with the query, and never matches or returns the model's thoughts.
+ * ones sharing the most words with the query, newest first when they tie, and never matches or
+ * returns the model's thoughts.
  */
 public final class InMemoryMemoryService implements BaseMemoryService {
 
@@ -140,15 +141,16 @@ public final class InMemoryMemoryService implements BaseMemoryService {
                     .author(event.author())
                     .timestamp(formatTimestamp(event.timestamp()))
                     .build();
-            scoredMemories.add(new ScoredMemory(matchedWords, memory));
+            scoredMemories.add(new ScoredMemory(matchedWords, event.timestamp(), memory));
           }
         }
       }
 
-      // Almost any two texts share a word, and callers such as LoadMemoryTool hand every result
-      // to the model. Keep the memories matching the most query words; the sort is stable, so
-      // memories matching equally keep the order they were found in.
-      scoredMemories.sort(comparingLong(ScoredMemory::matchedWords).reversed());
+      // Best matches first and, on ties, the newest, so old memories cannot hide later ones.
+      scoredMemories.sort(
+          comparingLong(ScoredMemory::matchedWords)
+              .thenComparingLong(ScoredMemory::timestampMillis)
+              .reversed());
       return SearchMemoryResponse.builder()
           .memories(
               scoredMemories.stream()
@@ -159,7 +161,7 @@ public final class InMemoryMemoryService implements BaseMemoryService {
     });
   }
 
-  private record ScoredMemory(long matchedWords, MemoryEntry memory) {}
+  private record ScoredMemory(long matchedWords, long timestampMillis, MemoryEntry memory) {}
 
   /** Extracts words from a string and converts them to lowercase. */
   private static ImmutableSet<String> extractWordsLower(String text) {
