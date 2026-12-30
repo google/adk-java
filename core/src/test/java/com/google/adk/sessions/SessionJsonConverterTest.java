@@ -17,6 +17,7 @@
 package com.google.adk.sessions;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -804,6 +805,106 @@ public final class SessionJsonConverterTest {
     assertThat(reloaded.displayName()).hasValue("cat.png");
   }
 
+  // Python and Go ADK read the typed content, so it must hold the bytes as Python ADK writes them.
+  @Test
+  public void convertEventToJson_inlineData_storesBytesOnceWithMimeType()
+      throws JsonProcessingException {
+    Event event =
+        Event.builder()
+            .author("user")
+            .invocationId("inv-1")
+            .timestamp(1L)
+            .content(
+                Content.fromParts(
+                    Part.fromBytes(new byte[] {(byte) 0xfb, (byte) 0xff, 0x01}, "image/png")))
+            .build();
+
+    JsonNode inlineData =
+        objectMapper
+            .readTree(SessionJsonConverter.convertEventToJson(event))
+            .get("content")
+            .get("parts")
+            .get(0)
+            .get("inlineData");
+
+    assertThat(inlineData.get("data").asText()).isEqualTo("+/8B");
+    assertThat(inlineData.get("mimeType").asText()).isEqualTo("image/png");
+  }
+
+  // The API rejects partMetadata in content; Python ADK drops it from rawEvent too.
+  @Test
+  public void convertEventToJson_partMetadata_isLeftOut() throws JsonProcessingException {
+    Event event =
+        Event.builder()
+            .author("user")
+            .invocationId("inv-1")
+            .timestamp(1L)
+            .content(
+                Content.fromParts(
+                    Part.builder().text("hi").partMetadata(ImmutableMap.of("k", "v")).build()))
+            .build();
+
+    JsonNode json = objectMapper.readTree(SessionJsonConverter.convertEventToJson(event));
+
+    JsonNode typedPart = json.get("content").get("parts").get(0);
+    JsonNode rawPart = json.get("rawEvent").get("content").get("parts").get(0);
+    assertThat(typedPart.get("text").asText()).isEqualTo("hi");
+    assertThat(typedPart.has("partMetadata")).isFalse();
+    assertThat(rawPart.get("text").asText()).isEqualTo("hi");
+    assertThat(rawPart.has("partMetadata")).isFalse();
+  }
+
+  @Test
+  public void fromApiEvent_pythonInlineDataWithoutRawEvent_readsStoredBytes() {
+    Blob blob =
+        firstInlineData(
+            typedInlineDataEvent(ImmutableMap.of("mimeType", "image/png", "data", "+/8B")));
+
+    assertThat(blob.data().get()).isEqualTo(new byte[] {(byte) 0xfb, (byte) 0xff, 0x01});
+    assertThat(blob.mimeType()).hasValue("image/png");
+  }
+
+  // Older ADK Java stored the base64 text "+/8B" as the bytes, without the MIME type.
+  @Test
+  public void fromApiEvent_legacyJavaInlineDataWithoutRawEvent_decodesExtraBase64() {
+    Blob blob = firstInlineData(typedInlineDataEvent(ImmutableMap.of("data", "Ky84Qg==")));
+
+    assertThat(blob.data().get()).isEqualTo(new byte[] {(byte) 0xfb, (byte) 0xff, 0x01});
+  }
+
+  // The stored bytes fb ff 01 02 are not base64 text, so they cannot be legacy double-encoded data.
+  @Test
+  public void fromApiEvent_inlineDataWithoutMimeTypeNotBase64_keepsStoredBytes() {
+    Blob blob = firstInlineData(typedInlineDataEvent(ImmutableMap.of("data", "+/8BAg==")));
+
+    assertThat(blob.data().get()).isEqualTo(new byte[] {(byte) 0xfb, (byte) 0xff, 0x01, 0x02});
+  }
+
+  // "cat" is base64 text but not padded, which the old encoder always did.
+  @Test
+  public void fromApiEvent_inlineDataWithoutMimeTypeUnpadded_keepsStoredBytes() {
+    Blob blob = firstInlineData(typedInlineDataEvent(ImmutableMap.of("data", "Y2F0")));
+
+    assertThat(blob.data().get()).isEqualTo("cat".getBytes(UTF_8));
+  }
+
+  // The API omits empty bytes, so an empty blob arrives without data.
+  @Test
+  public void fromApiEvent_inlineDataWithoutData_keepsEmptyBlob() {
+    Blob blob = firstInlineData(typedInlineDataEvent(ImmutableMap.of()));
+
+    assertThat(blob.data()).isEmpty();
+  }
+
+  @Test
+  public void fromApiEvent_inlineDataWithMimeType_keepsBase64TextBytes() {
+    Blob blob =
+        firstInlineData(
+            typedInlineDataEvent(ImmutableMap.of("mimeType", "text/plain", "data", "dGVzdA==")));
+
+    assertThat(blob.data().get()).isEqualTo("test".getBytes(UTF_8));
+  }
+
   @Test
   public void fromApiEvent_pythonWrittenRawEvent_readsFieldsJavaModels() {
     // As Python ADK dumps it: float seconds, URL-safe base64 and keys Java does not model.
@@ -1293,6 +1394,30 @@ public final class SessionJsonConverterTest {
             .build();
 
     assertThrows(UncheckedIOException.class, () -> SessionJsonConverter.convertEventToJson(event));
+  }
+
+  /** Returns an event as the API stores it without rawEvent, with one part of this inline data. */
+  private static Map<String, Object> typedInlineDataEvent(Map<String, Object> inlineData) {
+    Map<String, Object> apiEvent = new HashMap<>();
+    apiEvent.put("name", "sessions/123/events/456");
+    apiEvent.put("invocationId", "inv-1");
+    apiEvent.put("author", "user");
+    apiEvent.put("timestamp", "2023-01-01T00:00:00Z");
+    apiEvent.put(
+        "content",
+        ImmutableMap.of("parts", ImmutableList.of(ImmutableMap.of("inlineData", inlineData))));
+    return apiEvent;
+  }
+
+  private static Blob firstInlineData(Map<String, Object> apiEvent) {
+    return SessionJsonConverter.fromApiEvent(apiEvent)
+        .content()
+        .get()
+        .parts()
+        .get()
+        .get(0)
+        .inlineData()
+        .get();
   }
 
   /** Returns the event as the API stores it, under a server-assigned name. */

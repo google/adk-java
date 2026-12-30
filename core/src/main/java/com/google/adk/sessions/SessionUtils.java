@@ -26,7 +26,13 @@ import java.util.List;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
-/** Utility functions for session service. */
+/**
+ * Utility functions for session service.
+ *
+ * @deprecated Jackson already base64-encodes {@code byte[]}, so content passed through {@link
+ *     #encodeContent} is stored encoded twice. Serialize {@link Content} directly instead.
+ */
+@Deprecated
 public final class SessionUtils {
 
   public SessionUtils() {}

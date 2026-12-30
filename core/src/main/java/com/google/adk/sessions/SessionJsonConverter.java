@@ -40,11 +40,13 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
+import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
 import com.google.genai.types.CustomMetadata;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.GroundingMetadata;
+import com.google.genai.types.Part;
 import com.google.genai.types.StringList;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -176,8 +178,11 @@ final class SessionJsonConverter {
       putIfNotEmpty(actionsJson, "requestedAuthConfigs", actions.requestedAuthConfigs());
       eventJson.put("actions", actionsJson);
     }
-    event.content().ifPresent(c -> eventJson.put("content", SessionUtils.encodeContent(c)));
     try {
+      Content content = event.content().orElse(null);
+      if (content != null) {
+        eventJson.put("content", contentToJson(content));
+      }
       eventJson.put("rawEvent", rawEventToJson(event));
       return objectMapper.writeValueAsString(eventJson);
     } catch (JsonProcessingException e) {
@@ -192,6 +197,7 @@ final class SessionJsonConverter {
             storedJsonMapper.writeValueAsString(event),
             new TypeReference<Map<String, Object>>() {});
     rawEvent.put("timestamp", millisToSeconds(event.timestamp()));
+    dropPartMetadata(rawEvent.get("content"));
     event.customMetadata().ifPresent(v -> rawEvent.put("customMetadata", customMetadataToJson(v)));
     EventActions actions = event.actions();
     if (rawEvent.get("actions") instanceof Map<?, ?> rawActions) {
@@ -202,6 +208,28 @@ final class SessionJsonConverter {
       actions.compaction().ifPresent(v -> actionsJson.put("compaction", compactionToJson(v)));
     }
     return rawEvent;
+  }
+
+  private static Map<String, Object> contentToJson(Content content) throws JsonProcessingException {
+    Map<String, Object> json =
+        objectMapper.readValue(
+            objectMapper.writeValueAsString(content), new TypeReference<Map<String, Object>>() {});
+    dropPartMetadata(json);
+    return json;
+  }
+
+  /**
+   * Drops {@code partMetadata}, which the API rejects in {@code content}; Python ADK drops it from
+   * {@code rawEvent} too.
+   */
+  private static void dropPartMetadata(@Nullable Object contentJson) {
+    if (contentJson instanceof Map<?, ?> content && content.get("parts") instanceof List<?> parts) {
+      for (Object part : parts) {
+        if (part instanceof Map<?, ?> partJson) {
+          partJson.remove("partMetadata");
+        }
+      }
+    }
   }
 
   /** Maps {@code customMetadata} entries to the key-value object Python ADK stores. */
@@ -492,7 +520,7 @@ final class SessionJsonConverter {
             .content(
                 Optional.ofNullable(apiEvent.get("content"))
                     .map(SessionJsonConverter::convertMapToContent)
-                    .map(SessionUtils::decodeContent)
+                    .map(SessionJsonConverter::decodeLegacyInlineData)
                     .orElse(null))
             .timestamp(convertToInstant(apiEvent.get("timestamp")).toEpochMilli())
             .errorCode(
@@ -538,6 +566,42 @@ final class SessionJsonConverter {
               .build();
     }
     return event;
+  }
+
+  /**
+   * Decodes inline data that older ADK Java base64-encoded twice, recognized by its missing MIME
+   * type. Data that is not padded base64 text is kept as stored.
+   */
+  private static Content decodeLegacyInlineData(Content content) {
+    return content
+        .parts()
+        .map(parts ->
+            content.toBuilder()
+                .parts(
+                    parts.stream()
+                        .map(SessionJsonConverter::decodeLegacyInlineData)
+                        .collect(toImmutableList()))
+                .build())
+        .orElse(content);
+  }
+
+  private static Part decodeLegacyInlineData(Part part) {
+    Blob blob = part.inlineData().orElse(null);
+    if (blob == null || blob.mimeType().isPresent()) {
+      return part;
+    }
+    byte[] data = blob.data().orElse(null);
+    // The old encoder always padded, so data of any other length is not its output.
+    if (data == null || data.length % 4 != 0) {
+      return part;
+    }
+    try {
+      byte[] decoded = Base64.getDecoder().decode(data);
+      return part.toBuilder().inlineData(blob.toBuilder().data(decoded).build()).build();
+    } catch (IllegalArgumentException e) {
+      // Not base64 text, so not encoded twice.
+      return part;
+    }
   }
 
   @SuppressWarnings("unchecked") // stateDeltaFromMap is a Map<String, Object> from JSON.
