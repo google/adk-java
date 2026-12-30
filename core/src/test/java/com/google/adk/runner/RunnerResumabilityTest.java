@@ -2898,16 +2898,44 @@ public final class RunnerResumabilityTest {
     ImmutableList<Event> afterLroResult =
         answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "completed"));
     assertThat(llm.getRequests()).hasSize(2);
-    ImmutableList<Map<String, Object>> sentResponses =
-        llm.getRequests().get(1).contents().stream()
-            .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
-            .flatMap(part -> part.functionResponse().stream())
-            .map(response -> response.response().orElse(ImmutableMap.of()))
-            .collect(toImmutableList());
-    assertThat(sentResponses).containsExactly(ImmutableMap.of("status", "completed"));
+    assertThat(toolResponses(llm, 1)).containsExactly(ImmutableMap.of("status", "completed"));
     assertThat(simplifyResumableEvents(afterLroResult))
         .containsExactly("agent: done", "agent: end_of_agent")
         .inOrder();
+  }
+
+  @Test
+  public void runAsync_newTurnWhileApprovedToolRuns_reportsPendingInsteadOfAskingAgain() {
+    TestLlm llm =
+        createTestLlm(
+            createFunctionCallLlmResponse(
+                "lro_1", "pendingTool", ImmutableMap.of("message", "hello")),
+            createTextLlmResponse("still running"),
+            createTextLlmResponse("done"));
+    LlmAgent agent =
+        createTestAgentBuilder(llm).name("agent").tools(confirmingPendingFunctionTool()).build();
+    Runner runner = resumableRunner(agent);
+    Session session = newSession(runner);
+
+    FunctionCall confirmation = runTurnAskingConfirmation(runner, session, "start");
+    approveConfirmation(runner, session, confirmation);
+    runTurn(runner, session, "How is it going?");
+
+    assertThat(llm.getRequests()).hasSize(2);
+    assertThat(toolResponses(llm, 1)).containsExactly(ImmutableMap.of("status", "pending"));
+
+    ImmutableList<Event> completed =
+        answerCall(runner, session, "lro_1", "pendingTool", ImmutableMap.of("status", "completed"));
+    assertThat(simplifyEvents(completed)).contains("agent: done");
+    assertThat(toolResponses(llm, 2)).containsExactly(ImmutableMap.of("status", "completed"));
+  }
+
+  private static ImmutableList<Map<String, Object>> toolResponses(TestLlm llm, int requestIndex) {
+    return llm.getRequests().get(requestIndex).contents().stream()
+        .flatMap(content -> content.parts().orElse(ImmutableList.of()).stream())
+        .flatMap(part -> part.functionResponse().stream())
+        .map(response -> response.response().orElseThrow())
+        .collect(toImmutableList());
   }
 
   @Test
