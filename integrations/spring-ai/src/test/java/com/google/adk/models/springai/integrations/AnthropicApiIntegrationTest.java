@@ -44,7 +44,7 @@ import org.springframework.ai.anthropic.AnthropicChatOptions;
 @EnabledIfEnvironmentVariable(named = "ANTHROPIC_API_KEY", matches = "\\S+")
 class AnthropicApiIntegrationTest {
 
-  private static final String CLAUDE_MODEL = "claude-sonnet-4-5";
+  private static final String CLAUDE_MODEL = "claude-sonnet-4-6";
 
   @Test
   void testSimpleAgentWithRealAnthropicApi() throws InterruptedException {
