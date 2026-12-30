@@ -46,6 +46,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -277,9 +278,18 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
             .stderr(partialStderr.isEmpty() ? timedOut : partialStderr + "\n" + timedOut)
             .build();
       }
+      String error = stderr.toString(StandardCharsets.UTF_8);
+      if (error.isEmpty()) {
+        // A process killed for using too much memory writes nothing to stderr. Without this message
+        // its result would count as a success.
+        Long exitCode = getExitCode(execCreateCmdResponse.getId());
+        if (exitCode != null && exitCode != 0) {
+          error = String.format("Code execution exited with status %d.", exitCode);
+        }
+      }
       return CodeExecutionResult.builder()
           .stdout(stdout.toString(StandardCharsets.UTF_8))
-          .stderr(stderr.toString(StandardCharsets.UTF_8))
+          .stderr(error)
           .build();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
@@ -288,6 +298,17 @@ public class ContainerCodeExecutor extends BaseCodeExecutor implements AutoClose
       if (perExecutionContainer) {
         removeActiveContainerQuietly(containerId);
       }
+    }
+  }
+
+  /** Returns the exit code of a finished exec, or null if Docker cannot report it. */
+  private @Nullable Long getExitCode(String execId) {
+    try {
+      return dockerClient.inspectExecCmd(execId).exec().getExitCodeLong();
+    } catch (RuntimeException e) {
+      // The output has already been read, and close() may have removed the container by now.
+      logger.warn("Failed to get the exit code of the code execution", e);
+      return null;
     }
   }
 
