@@ -55,7 +55,8 @@ public class Compaction implements RequestProcessor {
             retentionSize,
             tokenThreshold,
             isolationScope,
-            isolationScope == null ? null : context.agent().name());
+            isolationScope == null ? null : context.agent().name(),
+            config.tokenEstimator());
 
     return compactor
         .compact(context.session(), context.sessionService())

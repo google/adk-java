@@ -2467,12 +2467,7 @@ public class Runner {
                     baseLlm, /* promptTemplate= */ null, instantSource, uuidProvider))
             .orElseThrow(() ->
                 new IllegalArgumentException("No BaseLlm model available for event compaction"));
-    return new EventsCompactionConfig(
-        config.compactionInterval(),
-        config.overlapSize(),
-        summarizer,
-        config.tokenThreshold(),
-        config.eventRetentionSize());
+    return config.toBuilder().summarizer(summarizer).build();
   }
 
   /**
