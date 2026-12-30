@@ -413,7 +413,7 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
 
     // Capture the durable lifecycle token NOW, while the invocation is active: the continuation
     // below may complete arbitrarily late (e.g. after a parse/offload timeout), and the captured
-    // token — unlike the bounded processed-invocations cache — cannot be evicted, so a late
+    // token — unlike a per-invocation marker — cannot be evicted, so a late
     // completion can never resurrect a processor for a finalized invocation.
     PluginState.InvocationLifecycle lifecycle =
         state.getLifecycle(invocationContext.invocationId());
@@ -422,7 +422,7 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
             // appendRow enforces the invocation lifecycle gate and accounts for writer
             // construction failures instead of losing the row silently.
             () -> state.appendRow(lifecycle, invocationContext.invocationId(), row));
-    state.addPendingTask(invocationContext.invocationId(), appendFuture);
+    state.addPendingTask(lifecycle, appendFuture);
     return Completable.complete();
   }
 
@@ -637,7 +637,13 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
   @Override
   public Maybe<Content> onUserMessageCallback(
       InvocationContext invocationContext, Content userMessage) {
-    if (!config.enabled() || state.isProcessed(invocationContext.invocationId())) {
+    if (!config.enabled()) {
+      return Maybe.empty();
+    }
+    // A run starts here (before beforeRunCallback); a resume after a HITL or long-running tool
+    // pause reuses the invocation ID and gets a fresh run handle.
+    state.startRun(invocationContext.invocationId());
+    if (state.isProcessed(invocationContext.invocationId())) {
       return Maybe.empty();
     }
     state.getTraceManager(invocationContext.invocationId()).ensureInvocationSpan(invocationContext);
@@ -970,7 +976,12 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
 
   @Override
   public Maybe<Content> beforeRunCallback(InvocationContext invocationContext) {
-    if (!config.enabled() || state.isProcessed(invocationContext.invocationId())) {
+    if (!config.enabled()) {
+      return Maybe.empty();
+    }
+    // Idempotent with onUserMessageCallback when that ran first for the same run.
+    state.startRun(invocationContext.invocationId());
+    if (state.isProcessed(invocationContext.invocationId())) {
       return Maybe.empty();
     }
     state.getTraceManager(invocationContext.invocationId()).ensureInvocationSpan(invocationContext);
@@ -980,7 +991,7 @@ public class BigQueryAgentAnalyticsPlugin extends BasePlugin {
 
   @Override
   public Completable afterRunCallback(InvocationContext invocationContext) {
-    if (!config.enabled()) {
+    if (!config.enabled() || state.isProcessed(invocationContext.invocationId())) {
       return Completable.complete();
     }
     return logEvent(

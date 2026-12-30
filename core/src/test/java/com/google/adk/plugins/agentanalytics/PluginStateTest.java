@@ -34,7 +34,6 @@ import com.google.api.core.SettableApiFuture;
 import com.google.cloud.bigquery.storage.v1.AppendRowsResponse;
 import com.google.cloud.bigquery.storage.v1.BigQueryWriteClient;
 import com.google.cloud.bigquery.storage.v1.StreamWriter;
-import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -185,11 +184,15 @@ public final class PluginStateTest {
     TestPluginState stateWithClosedProcessor =
         new TestPluginState(config) {
           @Override
-          protected BatchProcessor removeProcessor(String id) {
-            return id.equals(invocationId) ? closedProcessor : super.removeProcessor(id);
+          protected BatchProcessor removeProcessor(RunHandle run) {
+            return run.invocationId().equals(invocationId)
+                ? closedProcessor
+                : super.removeProcessor(run);
           }
         };
 
+    // Finalization removes the pinned run's processor, so the invocation needs a current run.
+    stateWithClosedProcessor.startRun(invocationId);
     stateWithClosedProcessor.ensureInvocationCompleted(invocationId).blockingAwait();
 
     ImmutableMap<String, Long> stats = stateWithClosedProcessor.getDropStats();
@@ -412,7 +415,7 @@ public final class PluginStateTest {
   }
 
   @Test
-  public void appendRow_finalizedToken_dropsEvenAfterTombstoneEviction() throws Exception {
+  public void appendRow_finalizedToken_dropsEvenAfterResumedRunStarts() throws Exception {
     String invocationId = "inv-evicted";
     // The continuation captures its lifecycle token at logEvent time, while the invocation is
     // active.
@@ -420,11 +423,9 @@ public final class PluginStateTest {
 
     pluginState.ensureInvocationCompleted(invocationId).blockingAwait();
 
-    // Simulate processed-cache eviction (size/TTL): invalidate the tombstone entirely, so the
-    // bounded cache can no longer gate the late continuation.
-    Field cacheField = PluginState.class.getDeclaredField("processedInvocations");
-    cacheField.setAccessible(true);
-    ((Cache<?, ?>) cacheField.get(pluginState)).invalidateAll();
+    // A resumed run reuses the invocation ID and starts a fresh run handle, so the invocation no
+    // longer looks finalized.
+    pluginState.startRun(invocationId);
     assertTrue(!pluginState.isProcessed(invocationId));
 
     // The captured token is durable: the late continuation must still be dropped and must not
@@ -599,8 +600,10 @@ public final class PluginStateTest {
     TestPluginState orderedState =
         new TestPluginState(config) {
           @Override
-          protected BatchProcessor removeProcessor(String id) {
-            return id.equals(invocationId) ? blockingProcessor : super.removeProcessor(id);
+          protected BatchProcessor removeProcessor(RunHandle run) {
+            return run.invocationId().equals(invocationId)
+                ? blockingProcessor
+                : super.removeProcessor(run);
           }
         };
     CompletableFuture<Void> pending = new CompletableFuture<>();
@@ -999,5 +1002,211 @@ public final class PluginStateTest {
         };
 
     assertTrue(disabledState.close().blockingAwait(5, SECONDS));
+  }
+
+  @Test
+  public void startRun_whileFinalizationWaitsForPendingTasks_startsFreshRun() throws Exception {
+    // A resume that arrives while run1's finalization is still waiting for pending tasks must get
+    // a fresh run: run1's cleanup must not finalize run2, and run1's captured continuations must
+    // still complete while run1 is draining.
+    String invocationId = "inv-resume-during-drain";
+    // Keep the background flush from draining the queues before the polls below.
+    config = config.toBuilder().batchSize(10).batchFlushInterval(Duration.ofSeconds(60)).build();
+    pluginState = new TestPluginState(config);
+    pluginState.startRun(invocationId);
+    PluginState.InvocationLifecycle run1 = pluginState.getLifecycle(invocationId);
+    BatchProcessor processor1 = pluginState.getBatchProcessor(invocationId);
+    TraceManager traceManager1 = pluginState.getTraceManager(invocationId);
+    CompletableFuture<Void> pending = new CompletableFuture<>();
+    pluginState.addPendingTask(run1, pending);
+
+    var unused = pluginState.ensureInvocationCompleted(invocationId).test();
+    // run1 is ending but not finalized yet: new callbacks are dropped, continuations stay open.
+    assertTrue(pluginState.isProcessed(invocationId));
+    assertFalse(run1.isFinalized());
+
+    pluginState.startRun(invocationId);
+    PluginState.InvocationLifecycle run2 = pluginState.getLifecycle(invocationId);
+    assertTrue("resume during the pending-task wait must start a fresh run", run1 != run2);
+    assertFalse(pluginState.isProcessed(invocationId));
+    BatchProcessor processor2 = pluginState.getBatchProcessor(invocationId);
+    TraceManager traceManager2 = pluginState.getTraceManager(invocationId);
+    assertTrue(processor1 != processor2);
+
+    // run1's in-flight continuation still completes cleanly while run1 drains.
+    pluginState.appendRow(
+        run1, invocationId, new HashMap<>(ImmutableMap.of("event_type", "RUN1_CONTINUATION")));
+    Map<String, Object> continued = processor1.queue.poll();
+    assertTrue(
+        "run1 continuation should still be appended while run1 drains",
+        continued != null && "RUN1_CONTINUATION".equals(continued.get("event_type")));
+
+    pending.complete(null);
+    long deadline = Instant.now().plusSeconds(5).toEpochMilli();
+    while (pluginState.getBatchProcessors().contains(processor1)
+        && Instant.now().toEpochMilli() < deadline) {
+      Thread.sleep(10);
+    }
+
+    assertFalse(
+        "run1 processor should be removed", pluginState.getBatchProcessors().contains(processor1));
+    assertFalse(
+        "run1 trace manager should be removed",
+        pluginState.getTraceManagers().contains(traceManager1));
+    assertTrue(
+        "run2 processor must stay open", pluginState.getBatchProcessors().contains(processor2));
+    assertTrue(
+        "run2 trace manager must stay", pluginState.getTraceManagers().contains(traceManager2));
+    assertFalse("run2 must not be finalized by run1 cleanup", run2.isFinalized());
+    assertFalse(pluginState.isProcessed(invocationId));
+
+    pluginState.appendRow(run2, invocationId, new HashMap<>(ImmutableMap.of("event_type", "RUN2")));
+    Map<String, Object> resumed = processor2.queue.poll();
+    assertTrue(
+        "run2 should still accept rows",
+        resumed != null && "RUN2".equals(resumed.get("event_type")));
+  }
+
+  @Test
+  public void finalizeInvocation_resumeDuringCleanup_keepsResumedRunState() throws Exception {
+    // Once run1 is marked finalized, a concurrent resume can swap in run2 before run1's cleanup
+    // removes the processor and trace manager. Cleanup must remove only run1's state.
+    String invocationId = "inv-resume-during-cleanup";
+    CountDownLatch cleanupStarted = new CountDownLatch(1);
+    CountDownLatch cleanupRelease = new CountDownLatch(1);
+    TestPluginState racingState =
+        new TestPluginState(config) {
+          @Override
+          protected BatchProcessor removeProcessor(RunHandle run) {
+            cleanupStarted.countDown();
+            try {
+              cleanupRelease.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            return super.removeProcessor(run);
+          }
+        };
+    racingState.startRun(invocationId);
+    PluginState.InvocationLifecycle run1 = racingState.getLifecycle(invocationId);
+    BatchProcessor processor1 = racingState.getBatchProcessor(invocationId);
+    TraceManager traceManager1 = racingState.getTraceManager(invocationId);
+
+    // Subscribe off the test thread: with no pending tasks, cleanup runs synchronously on the
+    // subscribing thread and blocks inside removeProcessor until the test releases it.
+    Thread finalizer =
+        new Thread(() -> racingState.ensureInvocationCompleted(invocationId).blockingAwait());
+    finalizer.start();
+    assertTrue(cleanupStarted.await(2, TimeUnit.SECONDS));
+    assertTrue(run1.isFinalized());
+
+    // Resume while run1's cleanup is paused between finalization and removal.
+    racingState.startRun(invocationId);
+    PluginState.InvocationLifecycle run2 = racingState.getLifecycle(invocationId);
+    assertTrue(run1 != run2);
+    BatchProcessor processor2 = racingState.getBatchProcessor(invocationId);
+    TraceManager traceManager2 = racingState.getTraceManager(invocationId);
+    assertTrue(processor1 != processor2);
+
+    cleanupRelease.countDown();
+    finalizer.join(5000);
+    long deadline = Instant.now().plusSeconds(5).toEpochMilli();
+    while (racingState.getBatchProcessors().contains(processor1)
+        && Instant.now().toEpochMilli() < deadline) {
+      Thread.sleep(10);
+    }
+
+    assertFalse(racingState.getBatchProcessors().contains(processor1));
+    assertFalse(racingState.getTraceManagers().contains(traceManager1));
+    assertTrue(
+        "run2 processor must not be removed by run1 cleanup",
+        racingState.getBatchProcessors().contains(processor2));
+    assertTrue(
+        "run2 trace manager must not be removed by run1 cleanup",
+        racingState.getTraceManagers().contains(traceManager2));
+    assertFalse(run2.isFinalized());
+    assertFalse(racingState.isProcessed(invocationId));
+  }
+
+  @Test
+  public void close_endingRunEvictedByResume_finalizesEvictedRun() throws Exception {
+    // run1 is ending and still waiting for its pending tasks when a resume starts run2, which
+    // replaces run1 in currentRuns. If the plugin closes before run1's own finalization runs,
+    // close must still finalize run1, so run1's continuations cannot append into or recreate a
+    // processor after close.
+    config = config.toBuilder().shutdownTimeout(Duration.ofSeconds(5)).build();
+    AtomicInteger writersCreated = new AtomicInteger();
+    TestPluginState closingState =
+        new TestPluginState(config) {
+          @Override
+          protected StreamWriter createWriter() {
+            writersCreated.incrementAndGet();
+            return super.createWriter();
+          }
+        };
+    String invocationId = "inv-close-evicted-ending-run";
+    closingState.startRun(invocationId);
+    PluginState.InvocationLifecycle run1 = closingState.getLifecycle(invocationId);
+    BatchProcessor processor1 = closingState.getBatchProcessor(invocationId);
+    CompletableFuture<Void> closeGate = new CompletableFuture<>();
+    closingState.addPendingTask(run1, closeGate);
+
+    // Subscribe close() first so closeInternal snapshots only closeGate, then enter run1
+    // finalization waiting on run1Pending and evict run1 via resume before completing closeGate.
+    var closeObserver = closingState.close().test();
+    CompletableFuture<Void> run1Pending = new CompletableFuture<>();
+    closingState.addPendingTask(run1, run1Pending);
+    var finalizeObserver = closingState.ensureInvocationCompleted(invocationId).test();
+    assertFalse(run1.isFinalized());
+
+    closingState.startRun(invocationId);
+    PluginState.InvocationLifecycle run2 = closingState.getLifecycle(invocationId);
+    assertTrue("resume during the pending-task wait must start a fresh run", run1 != run2);
+    BatchProcessor processor2 = closingState.getBatchProcessor(invocationId);
+    assertTrue(processor1 != processor2);
+    int writersBeforeClose = writersCreated.get();
+
+    try {
+      closeGate.complete(null);
+      closeObserver.awaitDone(5, SECONDS).assertComplete();
+      // run1's own finalization is still waiting on run1Pending, so only close can have
+      // finalized run1.
+      finalizeObserver.assertNotComplete();
+
+      assertTrue("evicted ending run must be finalized by close", run1.isFinalized());
+      assertTrue("current run must be finalized by close", run2.isFinalized());
+      assertTrue(closingState.getBatchProcessors().isEmpty());
+
+      // A continuation of run1 that already fetched processor1 must not be admitted after close.
+      AtomicBoolean appended = new AtomicBoolean(false);
+      assertFalse(run1.runIfActive(() -> appended.set(true)));
+      assertFalse(appended.get());
+
+      // A continuation of run1 arriving after its processor was removed must not recreate one.
+      closingState.appendRow(
+          run1, invocationId, new HashMap<>(ImmutableMap.of("event_type", "RUN1_LATE")));
+      closingState.appendRow(
+          run2, invocationId, new HashMap<>(ImmutableMap.of("event_type", "RUN2_LATE")));
+      assertTrue(
+          "no processor may be recreated after close", closingState.getBatchProcessors().isEmpty());
+      assertEquals(writersBeforeClose, writersCreated.get());
+
+      // A run started after close is not finalized, so only the closing gate can refuse it.
+      closingState.startRun("inv-started-after-close");
+      PluginState.InvocationLifecycle postCloseRun =
+          closingState.getLifecycle("inv-started-after-close");
+      assertFalse(postCloseRun.isFinalized());
+      closingState.appendRow(
+          postCloseRun,
+          "inv-started-after-close",
+          new HashMap<>(ImmutableMap.of("event_type", "POST_CLOSE_RUN")));
+      assertTrue(
+          "no processor may be recreated after close", closingState.getBatchProcessors().isEmpty());
+      assertEquals(writersBeforeClose, writersCreated.get());
+    } finally {
+      run1Pending.complete(null);
+      finalizeObserver.dispose();
+      closeObserver.dispose();
+    }
   }
 }

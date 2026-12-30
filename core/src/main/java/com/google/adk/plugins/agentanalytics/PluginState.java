@@ -89,27 +89,59 @@ class PluginState {
   private final ThreadPoolExecutor writerCloseExecutor;
   private final @Nullable BigQueryWriteClient writeClient;
   private static final AtomicLong threadCounter = new AtomicLong(0);
-  // Map of invocation ID to BatchProcessor.
-  private final ConcurrentHashMap<String, BatchProcessor> batchProcessors =
+  // Map of run handle to BatchProcessor.
+  private final ConcurrentHashMap<RunHandle, BatchProcessor> batchProcessors =
       new ConcurrentHashMap<>();
-  // Map of invocation ID to TraceManager.
-  private final ConcurrentHashMap<String, TraceManager> traceManagers = new ConcurrentHashMap<>();
-  // Cache of invocation ID to Boolean indicating invocation ID has been processed.
-  private final Cache<String, Boolean> processedInvocations;
+  // Map of run handle to TraceManager.
+  private final ConcurrentHashMap<RunHandle, TraceManager> traceManagers =
+      new ConcurrentHashMap<>();
   private final @Nullable GcsOffloader offloader;
   private final Parser parser;
-  private final ConcurrentHashMap<String, Set<CompletableFuture<Void>>> pendingTasks =
+  private final ConcurrentHashMap<RunHandle, Set<CompletableFuture<Void>>> pendingTasks =
       new ConcurrentHashMap<>();
-  // Durable per-invocation lifecycle tokens. Unlike the bounded processedInvocations cache (whose
-  // entries can be evicted by size or TTL), a token is captured by every append continuation at
-  // logEvent time and stays reachable through that reference even after removal from this map, so
-  // a continuation completing arbitrarily late still observes the invocation's terminal state and
-  // cannot resurrect a processor.
-  private final ConcurrentHashMap<String, InvocationLifecycle> lifecycles =
-      new ConcurrentHashMap<>();
+  // Active run of each invocation ID. A HITL or long-running tool pause ends a run normally, and
+  // the resume reuses the same invocation ID, so the resume starts a new run handle instead of
+  // being rejected by an invocation-level tombstone. A finished handle is removed when its run is
+  // finalized; callbacks arriving after a run ended, with no new run started, are dropped based on
+  // recentlyFinishedInvocations.
+  private final ConcurrentHashMap<String, RunHandle> currentRuns = new ConcurrentHashMap<>();
+  // Invocation IDs whose latest run has ended, kept only in a bounded cache (same bounds as the
+  // former processed-invocations tombstone) so finished runs do not accumulate forever. It only
+  // answers "did this invocation's last run end, with no new run started since" for callbacks that
+  // carry no lifecycle token; late continuations are gated by their captured token instead. Once an
+  // entry expires, such a late callback is treated like a fresh invocation, as it was after the old
+  // tombstone expired.
+  private static final int FINISHED_INVOCATIONS_MAX_SIZE = 10000;
+  private static final java.time.Duration FINISHED_INVOCATIONS_TTL =
+      java.time.Duration.ofMinutes(10);
+  private final Cache<String, Boolean> recentlyFinishedInvocations =
+      CacheBuilder.newBuilder()
+          .maximumSize(FINISHED_INVOCATIONS_MAX_SIZE)
+          .expireAfterWrite(FINISHED_INVOCATIONS_TTL)
+          .build();
 
   /**
-   * Terminal-state token for one invocation; see {@link #lifecycles}.
+   * Plugin-allocated identity of one run of an invocation, {@code (invocationId, runId)}. Per-run
+   * state (lifecycle token, trace manager, batch processor, pending tasks) is keyed by this handle,
+   * so a resumed run under the same invocation ID gets fresh state while continuations of the
+   * finished run keep referring to the old handle through their captured lifecycle token.
+   */
+  static final class RunHandle {
+    private final String invocationId;
+    private final InvocationLifecycle lifecycle = new InvocationLifecycle();
+
+    RunHandle(String invocationId) {
+      this.invocationId = invocationId;
+      this.lifecycle.attach(this);
+    }
+
+    String invocationId() {
+      return invocationId;
+    }
+  }
+
+  /**
+   * Terminal-state token for one run; see {@link #currentRuns}.
    *
    * <p>Admission and finalization share this token's monitor: {@link #runIfActive} executes an
    * append admission atomically against {@link #markFinalized}, so a continuation cannot pass the
@@ -119,7 +151,20 @@ class PluginState {
    * queue offer.
    */
   static final class InvocationLifecycle {
+    private @Nullable RunHandle run;
     private boolean finalized;
+    // Set when finalization of this run has begun (before pending tasks are awaited), so a resume
+    // under the same invocation ID starts a fresh run instead of reusing this ending one.
+    private boolean ending;
+
+    private void attach(RunHandle run) {
+      this.run = run;
+    }
+
+    /** The run this token belongs to. */
+    RunHandle run() {
+      return java.util.Objects.requireNonNull(run);
+    }
 
     /**
      * Runs {@code action} iff the invocation is not finalized, atomically with {@link
@@ -139,6 +184,15 @@ class PluginState {
 
     synchronized boolean isFinalized() {
       return finalized;
+    }
+
+    synchronized void markEnding() {
+      ending = true;
+    }
+
+    /** Whether this run is ending or already finalized, i.e. must not be reused by a new start. */
+    synchronized boolean isEndingOrFinalized() {
+      return ending || finalized;
     }
   }
 
@@ -232,11 +286,6 @@ class PluginState {
     this.writerCloseExecutor.allowCoreThreadTimeOut(true);
     // One write client per plugin instance, shared by all invocations.
     this.writeClient = config.enabled() ? createWriteClient(config) : null;
-    this.processedInvocations =
-        CacheBuilder.newBuilder()
-            .maximumSize(10000)
-            .expireAfterWrite(java.time.Duration.ofMinutes(10))
-            .build();
     this.offloader = config.enabled() ? getGcsOffloader(config) : null;
     this.parser =
         new Parser(
@@ -262,16 +311,56 @@ class PluginState {
     return executor;
   }
 
+  private RunHandle newRun(String invocationId) {
+    return new RunHandle(invocationId);
+  }
+
+  /**
+   * Starts a run for the invocation, called from the callbacks that begin a run ({@code
+   * onUserMessageCallback}, {@code beforeRunCallback}). If the invocation has no run yet, or its
+   * current run has already ended or begun ending, a fresh run handle is allocated; otherwise (both
+   * start callbacks fire within one run, or runs overlap) the active run is reused.
+   */
+  void startRun(String invocationId) {
+    currentRuns.compute(
+        invocationId,
+        (id, current) -> {
+          if (current == null || current.lifecycle.isEndingOrFinalized()) {
+            recentlyFinishedInvocations.invalidate(id);
+            return newRun(id);
+          }
+          return current;
+        });
+  }
+
+  /** Returns the invocation's current run, creating one if no run has started yet. */
+  RunHandle currentRun(String invocationId) {
+    return currentRuns.computeIfAbsent(invocationId, this::newRun);
+  }
+
+  /**
+   * Returns whether the invocation's current run has ended and no new run has started since. Used
+   * to drop callbacks that arrive after a run ended; a resumed run starts a fresh handle first. A
+   * run whose finalization has begun but is still waiting for pending tasks counts as ended too, so
+   * a duplicate end callback is dropped while that run's captured continuations still complete.
+   */
   boolean isProcessed(String invocationId) {
-    boolean isProcessed = processedInvocations.getIfPresent(invocationId) != null;
+    RunHandle current = currentRuns.get(invocationId);
+    boolean isProcessed =
+        current != null
+            ? current.lifecycle.isEndingOrFinalized()
+            : recentlyFinishedInvocations.getIfPresent(invocationId) != null;
     if (isProcessed) {
       logger.fine("Invocation ID: " + invocationId + "  already processed");
     }
     return isProcessed;
   }
 
+  @VisibleForTesting
   void markProcessed(String invocationId) {
-    processedInvocations.put(invocationId, true);
+    RunHandle run = currentRun(invocationId);
+    run.lifecycle.markFinalized();
+    // Unlike real finalization, the handle stays mapped so tests can still inspect its state.
   }
 
   protected BigQueryWriteClient createWriteClient(BigQueryLoggerConfig config) throws IOException {
@@ -346,22 +435,23 @@ class PluginState {
   }
 
   /**
-   * Returns (creating if absent) the invocation's lifecycle token. Called at logEvent time, while
-   * the invocation is active, so the token each continuation captures predates finalization.
+   * Returns the lifecycle token of the invocation's current run. Called at logEvent time, while the
+   * run is active, so the token each continuation captures predates finalization and pins the run
+   * the row belongs to.
    */
   InvocationLifecycle getLifecycle(String invocationId) {
-    return lifecycles.computeIfAbsent(invocationId, id -> new InvocationLifecycle());
+    return currentRun(invocationId).lifecycle;
   }
 
   @VisibleForTesting
   TraceManager getTraceManager(String invocationId) {
-    return traceManagers.computeIfAbsent(invocationId, id -> new TraceManager());
+    return traceManagers.computeIfAbsent(currentRun(invocationId), run -> new TraceManager());
   }
 
   @VisibleForTesting
   BatchProcessor getBatchProcessor(String invocationId) {
     return batchProcessors.computeIfAbsent(
-        invocationId,
+        currentRun(invocationId),
         id -> {
           BatchProcessor p = tryCreateProcessor();
           if (p == null) {
@@ -491,8 +581,9 @@ class PluginState {
    */
   void appendRow(InvocationLifecycle lifecycle, String invocationId, Map<String, Object> row) {
     BatchProcessor processor;
+    RunHandle run = lifecycle.run();
     try {
-      processor = getOrCreateProcessorIfActive(lifecycle, invocationId);
+      processor = getOrCreateProcessorIfActive(lifecycle, run);
     } catch (RuntimeException e) {
       droppedWriterCreateError.incrementAndGet();
       logger.log(
@@ -523,12 +614,12 @@ class PluginState {
    * Atomically returns the invocation's processor, creating it only while the invocation is still
    * active.
    *
-   * <p>The {@code isProcessed} check runs INSIDE the {@code computeIfAbsent} mapping function, i.e.
+   * <p>The run's lifecycle check runs INSIDE the {@code computeIfAbsent} mapping function, i.e.
    * under the map's per-key lock, closing the check-then-act race with {@code
-   * ensureInvocationCompleted}: finalization marks the invocation processed BEFORE removing the
-   * processor mapping, so a continuation that finds no mapping after removal is guaranteed to
-   * observe {@code isProcessed == true} and installs nothing (a null mapping-function result adds
-   * no entry). If a continuation instead wins the key lock first and creates the processor,
+   * ensureInvocationCompleted}: finalization marks the run's lifecycle token finalized BEFORE
+   * removing the processor mapping, so a continuation that finds no mapping after removal is
+   * guaranteed to observe the terminal state and installs nothing (a null mapping-function result
+   * adds no entry). If a continuation instead wins the key lock first and creates the processor,
    * finalization subsequently removes and closes that same processor, and the late row is accounted
    * by {@link BatchProcessor#append}'s closed gate.
    *
@@ -537,19 +628,21 @@ class PluginState {
    * evicted, so a finalized invocation's processor cannot be resurrected regardless of cache state.
    */
   private @Nullable BatchProcessor getOrCreateProcessorIfActive(
-      InvocationLifecycle lifecycle, String invocationId) {
+      InvocationLifecycle lifecycle, RunHandle run) {
     BatchProcessor processor =
         batchProcessors.computeIfAbsent(
-            invocationId,
-            id -> {
-              // The durable token is the primary gate (it survives processedInvocations cache
-              // eviction); the cache check additionally covers callers holding a token created
-              // after
-              // an evicted invocation's finalization.
-              if (lifecycle.isFinalized() || isProcessed(id)) {
+            run,
+            r -> {
+              // The run's durable token is the gate: it is marked finalized before the processor
+              // mapping is removed, so a continuation that finds no mapping after removal observes
+              // the terminal state and installs nothing. It is scoped to this run, so a resumed
+              // run under the same invocation ID is not affected.
+              if (lifecycle.isFinalized() || closing) {
                 droppedAfterFinalize.incrementAndGet();
                 logger.warning(
-                    "Dropping late analytics row: invocation " + id + " is already finalized.");
+                    "Dropping late analytics row: invocation "
+                        + run.invocationId()
+                        + " is already finalized or the plugin is closing.");
                 return null;
               }
               // Refusal accounting (permit exhaustion / closing race) happens inside.
@@ -559,7 +652,7 @@ class PluginState {
       // Plugin close may have iterated the processor map before this publication became visible.
       // Exactly one party wins the identity-remove: either the close iteration owns the
       // processor, or we self-close it here — never neither.
-      if (batchProcessors.remove(invocationId, processor)) {
+      if (batchProcessors.remove(run, processor)) {
         processor.closeAndFold(this::foldStats, Instant.now().plus(config.shutdownTimeout()));
       }
       droppedAfterFinalize.incrementAndGet();
@@ -601,14 +694,16 @@ class PluginState {
     return batchProcessors.values();
   }
 
+  // Removal is keyed by the run handle, not the invocation ID: finalization removes exactly the
+  // pinned run's state, even if a resumed run has since become the invocation's current run.
   @VisibleForTesting
-  TraceManager removeTraceManager(String invocationId) {
-    return traceManagers.remove(invocationId);
+  TraceManager removeTraceManager(RunHandle run) {
+    return traceManagers.remove(run);
   }
 
   @VisibleForTesting
-  protected BatchProcessor removeProcessor(String invocationId) {
-    return batchProcessors.remove(invocationId);
+  protected BatchProcessor removeProcessor(RunHandle run) {
+    return batchProcessors.remove(run);
   }
 
   void clearTraceManagers() {
@@ -621,7 +716,8 @@ class PluginState {
 
   @VisibleForTesting
   protected Set<CompletableFuture<Void>> getPendingTasksForInvocation(String invocationId) {
-    return pendingTasks.computeIfAbsent(invocationId, k -> ConcurrentHashMap.newKeySet());
+    return pendingTasks.computeIfAbsent(
+        currentRun(invocationId), k -> ConcurrentHashMap.newKeySet());
   }
 
   // Relies on reference (identity) equality of CompletableFuture: the exact same future instance is
@@ -630,7 +726,12 @@ class PluginState {
   // IdentityHashMap-based set is not an option.
   @SuppressWarnings("CollectionUndefinedEquality")
   void addPendingTask(String invocationId, CompletableFuture<Void> task) {
-    Set<CompletableFuture<Void>> tasks = getPendingTasksForInvocation(invocationId);
+    addPendingTask(getLifecycle(invocationId), task);
+  }
+
+  void addPendingTask(InvocationLifecycle lifecycle, CompletableFuture<Void> task) {
+    Set<CompletableFuture<Void>> tasks =
+        pendingTasks.computeIfAbsent(lifecycle.run(), k -> ConcurrentHashMap.newKeySet());
     tasks.add(task);
     var unused = task.whenComplete((res, err) -> tasks.remove(task));
   }
@@ -643,12 +744,30 @@ class PluginState {
     return Completable.defer(
         () -> {
           Instant finalizeDeadline = Instant.now().plus(config.shutdownTimeout());
-          return finalizeInvocation(invocationId, finalizeDeadline);
+          // Pin the run being finalized now: a resumed run under the same invocation ID may start
+          // before this finalization's cleanup executes, and it must not be finalized instead.
+          RunHandle run = currentRuns.get(invocationId);
+          if (run != null) {
+            // Mark the pinned run as ending before waiting for its pending tasks, atomically with
+            // startRun's compute. Otherwise a resume arriving during that wait would reuse this
+            // run, and this run's cleanup would then finalize the resumed run. The lifecycle stays
+            // open (not finalized) so this run's already-captured continuations still complete.
+            currentRuns.compute(
+                invocationId,
+                (id, current) -> {
+                  if (current == run) {
+                    run.lifecycle.markEnding();
+                  }
+                  return current;
+                });
+          }
+          return finalizeInvocation(invocationId, run, finalizeDeadline);
         });
   }
 
-  private Completable finalizeInvocation(String invocationId, Instant finalizeDeadline) {
-    Set<CompletableFuture<Void>> tasks = pendingTasks.get(invocationId);
+  private Completable finalizeInvocation(
+      String invocationId, @Nullable RunHandle run, Instant finalizeDeadline) {
+    Set<CompletableFuture<Void>> tasks = run == null ? null : pendingTasks.get(run);
     Completable tasksState = Completable.complete();
     if (tasks != null && !tasks.isEmpty()) {
       tasksState =
@@ -666,15 +785,15 @@ class PluginState {
             () -> {
               // Mark the durable lifecycle token FIRST (before removing the processor), so any
               // continuation that later finds no mapping is guaranteed to observe the terminal
-              // state. The map entry is removed for memory bounds; outstanding continuations keep
-              // the token reachable through their captured reference.
-              InvocationLifecycle lifecycle = lifecycles.remove(invocationId);
-              if (lifecycle != null) {
-                lifecycle.markFinalized();
+              // state. Outstanding continuations keep the token reachable through their captured
+              // reference.
+              if (run != null) {
+                run.lifecycle.markFinalized();
               }
-              // Mark invocation ID as processed to avoid memory leaks.
-              markProcessed(invocationId);
-              BatchProcessor processor = removeProcessor(invocationId);
+              // Remove by the pinned run handle, never by re-reading currentRuns: a resumed run
+              // may have replaced the pinned run there, and its processor must not be closed.
+              // Goes through removeProcessor so subclasses and tests can observe the removal.
+              BatchProcessor processor = run == null ? null : removeProcessor(run);
               if (processor != null) {
                 // closeAndFold drains under the SAME absolute deadline the pending-task wait
                 // consumed from, so the total finalization is bounded by one shutdownTimeout.
@@ -684,12 +803,30 @@ class PluginState {
                 // lost.
                 processor.closeAndFold(this::foldStats, finalizeDeadline);
               }
-              TraceManager traceManager = removeTraceManager(invocationId);
+              TraceManager traceManager = run == null ? null : removeTraceManager(run);
               if (traceManager != null) {
                 traceManager.clearStack();
               }
               logger.fine("Removing pending tasks for invocation ID: " + invocationId);
-              pendingTasks.remove(invocationId);
+              if (run != null) {
+                pendingTasks.remove(run);
+              }
+              if (run != null) {
+                // Remember that the invocation's latest run ended, in a bounded cache, and release
+                // the finished handle from currentRuns (unless a resumed run already replaced it).
+                // Callbacks after the end are still dropped via the cache; a resume starts fresh.
+                // Done inside compute so the identity check, the finished marker, and the removal
+                // are atomic with startRun's compute.
+                currentRuns.compute(
+                    invocationId,
+                    (id, current) -> {
+                      if (current == run) {
+                        recentlyFinishedInvocations.put(id, true);
+                        return null;
+                      }
+                      return current;
+                    });
+              }
             });
     return tasksState
         .timeout(config.shutdownTimeout().toMillis(), MILLISECONDS)
@@ -814,10 +951,24 @@ class PluginState {
               // self-close after publication), so the drains below plus the creator-side
               // rechecks cover every interleaving from permit acquisition to publication.
               closing = true;
-              for (InvocationLifecycle lifecycle : lifecycles.values()) {
-                lifecycle.markFinalized();
+              // Finalize every run that still owns state, not only the invocation's current run:
+              // an ending run can already have been replaced in currentRuns by a resumed run while
+              // it is still waiting for its pending tasks, and its continuations must observe the
+              // terminal state once its processor is closed below.
+              for (RunHandle run : currentRuns.values()) {
+                run.lifecycle.markFinalized();
               }
-              lifecycles.clear();
+              for (RunHandle run : batchProcessors.keySet()) {
+                run.lifecycle.markFinalized();
+              }
+              for (RunHandle run : traceManagers.keySet()) {
+                run.lifecycle.markFinalized();
+              }
+              for (RunHandle run : pendingTasks.keySet()) {
+                run.lifecycle.markFinalized();
+              }
+              currentRuns.clear();
+              recentlyFinishedInvocations.invalidateAll();
               // Drain every registered writer lease: constructed writers dispatch to the closer
               // now; writers still mid-construction dispatch when their creator attaches them
               // (attachWriter returns closeRequested).
@@ -831,7 +982,7 @@ class PluginState {
               // publication re-checks the closing gate and self-closes if it still owns the
               // mapping — exactly one party wins remove(id, processor), never neither. A blind
               // clear() could silently drop a processor published after this iteration.
-              for (Map.Entry<String, BatchProcessor> entry : batchProcessors.entrySet()) {
+              for (Map.Entry<RunHandle, BatchProcessor> entry : batchProcessors.entrySet()) {
                 if (batchProcessors.remove(entry.getKey(), entry.getValue())) {
                   // Fold via the teardown callback; each drain consumes only the REMAINING
                   // shared budget, so N processors cannot take N timeouts.
