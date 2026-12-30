@@ -73,6 +73,18 @@ public class StateTest {
   }
 
   @Test
+  public void put_nullValue_throwsAndLeavesStateUnchanged() {
+    Map<String, Object> stateMap = new HashMap<>();
+    stateMap.put("key", "old");
+    State state = new State(stateMap);
+
+    assertThrows(NullPointerException.class, () -> state.put("key", null));
+
+    assertThat(state).containsExactly("key", "old");
+    assertThat(state.hasDelta()).isFalse();
+  }
+
+  @Test
   public void computeAndMerge_onCustomConcurrentMap_recordChangesAndRemovalsInDelta() {
     ConcurrentMap<String, Object> backing = new ConcurrentHashMap<>() {};
     backing.put("existing", 0);
