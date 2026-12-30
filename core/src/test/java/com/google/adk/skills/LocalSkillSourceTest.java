@@ -487,4 +487,70 @@ public final class LocalSkillSourceTest {
     SkillSourceException cause = (SkillSourceException) exception.getCause();
     assertThat(cause.getErrorCode()).isEqualTo(SkillSourceException.SKILL_NOT_FOUND);
   }
+
+  @Test
+  public void testLoadResource_symlinkToOutsideFileRejected() throws IOException {
+    Path skillsBase = tempFolder.getRoot().toPath().resolve("skills");
+    Path references = skillsBase.resolve("skill-1/references");
+    Files.createDirectories(references);
+    Path secret = tempFolder.getRoot().toPath().resolve("secret.txt");
+    Files.writeString(secret, "top-secret");
+    Files.createSymbolicLink(references.resolve("link.txt"), secret);
+
+    SkillSource source = new LocalSkillSource(skillsBase);
+
+    var single = source.loadResource("skill-1", "references/link.txt");
+    RuntimeException exception = assertThrows(RuntimeException.class, single::blockingGet);
+    assertThat(exception).hasCauseThat().isInstanceOf(SkillSourceException.class);
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("Path traversal detected");
+  }
+
+  @Test
+  public void testLoadResource_symlinkDirectoryToOutsideRejected() throws IOException {
+    Path skillsBase = tempFolder.getRoot().toPath().resolve("skills");
+    Path assets = skillsBase.resolve("skill-1/assets");
+    Files.createDirectories(assets);
+    Path outsideDir = tempFolder.getRoot().toPath().resolve("outside");
+    Files.createDirectory(outsideDir);
+    Files.writeString(outsideDir.resolve("secret.txt"), "top-secret");
+    Files.createSymbolicLink(assets.resolve("linkdir"), outsideDir);
+
+    SkillSource source = new LocalSkillSource(skillsBase);
+
+    var single = source.loadResource("skill-1", "assets/linkdir/secret.txt");
+    RuntimeException exception = assertThrows(RuntimeException.class, single::blockingGet);
+    assertThat(exception).hasCauseThat().isInstanceOf(SkillSourceException.class);
+    assertThat(exception).hasCauseThat().hasMessageThat().contains("Path traversal detected");
+
+    var listSingle = source.listResources("skill-1", "assets/linkdir");
+    RuntimeException listException =
+        assertThrows(RuntimeException.class, listSingle::blockingGet);
+    assertThat(listException).hasCauseThat().isInstanceOf(SkillSourceException.class);
+  }
+
+  @Test
+  public void testListFrontmatters_symlinkSkillMdToOutsideSkipped() throws IOException {
+    Path skillsBase = tempFolder.getRoot().toPath().resolve("skills");
+    Path skill = skillsBase.resolve("skill-1");
+    Files.createDirectories(skill);
+    Path outsideSkillMd = tempFolder.getRoot().toPath().resolve("outside-SKILL.md");
+    Files.writeString(
+        outsideSkillMd,
+        """
+        ---
+        name: skill-1
+        description: Description 1
+        ---
+        Instructions 1
+        """);
+    Files.createSymbolicLink(skill.resolve("SKILL.md"), outsideSkillMd);
+
+    SkillSource source = new LocalSkillSource(skillsBase);
+
+    assertThat(source.listFrontmatters().blockingGet()).isEmpty();
+
+    var single = source.loadFrontmatter("skill-1");
+    RuntimeException exception = assertThrows(RuntimeException.class, single::blockingGet);
+    assertThat(exception).hasCauseThat().isInstanceOf(SkillSourceException.class);
+  }
 }
