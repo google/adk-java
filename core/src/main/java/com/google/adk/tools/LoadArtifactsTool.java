@@ -156,16 +156,19 @@ public final class LoadArtifactsTool extends BaseTool {
     // any of its parts, as in adk-python.
     List<String> artifactNamesToLoad = new ArrayList<>();
     for (Part part : Iterables.getLast(currentContents).parts().orElse(ImmutableList.of())) {
-      part.functionResponse()
-          .filter(fr -> Objects.equals(fr.name().orElse(null), "load_artifacts"))
-          .flatMap(FunctionResponse::response)
-          .flatMap(responseMap -> Optional.ofNullable(responseMap.get("artifact_names")))
-          .filter(obj -> obj instanceof List)
-          .ifPresent(artifactNamesRaw -> {
-            @SuppressWarnings("unchecked")
-            List<String> artifactNames = (List<String>) artifactNamesRaw;
-            artifactNamesToLoad.addAll(artifactNames);
-          });
+      Object artifactNamesRaw =
+          part.functionResponse()
+              .filter(fr -> Objects.equals(fr.name().orElse(null), "load_artifacts"))
+              .flatMap(FunctionResponse::response)
+              .map(responseMap -> responseMap.get("artifact_names"))
+              .orElse(null);
+      if (artifactNamesRaw instanceof List<?> rawList) {
+        for (Object item : rawList) {
+          if (item instanceof String artifactName) {
+            artifactNamesToLoad.add(artifactName);
+          }
+        }
+      }
     }
 
     return Observable.fromIterable(artifactNamesToLoad)

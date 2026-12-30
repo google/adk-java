@@ -22,16 +22,22 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.adk.agents.InvocationContext;
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.models.LlmRequest;
+import com.google.adk.models.LlmResponse;
+import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.sessions.Session;
 import com.google.adk.skills.Frontmatter;
 import com.google.adk.skills.InMemorySkillSource;
 import com.google.adk.skills.SkillSource;
 import com.google.adk.testing.TestBaseAgent;
+import com.google.adk.testing.TestLlm;
+import com.google.adk.tools.LoadArtifactsTool;
 import com.google.adk.tools.ToolContext;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.genai.types.Content;
+import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionResponse;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
@@ -397,6 +403,161 @@ public class LoadSkillResourceToolTest {
     LlmRequest.Builder builder = LlmRequest.builder().contents(ImmutableList.of());
     loadSkillResourceTool.processLlmRequest(builder, createToolContext()).blockingAwait();
     assertThat(builder.build().contents()).isEmpty();
+  }
+
+  @Test
+  public void parallelWithLoadArtifacts_loadArtifactsFirst_extractsBinaryAndAppendsArtifact() {
+    assertParallelLoadArtifactsAndSkillResource(/* loadArtifactsFirst= */ true);
+  }
+
+  @Test
+  public void parallelWithLoadArtifacts_skillToolsetFirst_extractsBinaryAndAppendsArtifact() {
+    assertParallelLoadArtifactsAndSkillResource(/* loadArtifactsFirst= */ false);
+  }
+
+  @Test
+  public void processLlmRequest_earlierTurnBinaryResponseBeforeModelTurn_notRewritten() {
+    LoadSkillResourceTool loadSkillResourceTool =
+        new LoadSkillResourceTool(createTestSkillSource());
+    ToolContext toolContext = createToolContext();
+    Map<String, Object> response =
+        loadSkillResourceTool
+            .runAsync(
+                ImmutableMap.of("skill_name", "test-skill", "file_path", "references/binary.dat"),
+                toolContext)
+            .blockingGet();
+    Content earlierResponse =
+        Content.builder()
+            .role("user")
+            .parts(Part.fromFunctionResponse(loadSkillResourceTool.name(), response))
+            .build();
+    Content modelReply =
+        Content.builder().role("model").parts(Part.fromText("Analyzed the file.")).build();
+    Content followUpUser =
+        Content.builder().role("user").parts(Part.fromText("Next question")).build();
+    LlmRequest.Builder builder =
+        LlmRequest.builder().contents(ImmutableList.of(earlierResponse, modelReply, followUpUser));
+    List<Content> expectedContents = builder.build().contents();
+
+    loadSkillResourceTool.processLlmRequest(builder, toolContext).blockingAwait();
+
+    assertThat(builder.build().contents()).isEqualTo(expectedContents);
+  }
+
+  private void assertParallelLoadArtifactsAndSkillResource(boolean loadArtifactsFirst) {
+    Part loadArtifactsCall =
+        Part.builder()
+            .functionCall(
+                FunctionCall.builder()
+                    .id("call-artifacts")
+                    .name("load_artifacts")
+                    .args(ImmutableMap.of("artifact_names", ImmutableList.of("notes.txt")))
+                    .build())
+            .build();
+    Part loadSkillResourceCall =
+        Part.builder()
+            .functionCall(
+                FunctionCall.builder()
+                    .id("call-skill")
+                    .name("load_skill_resource")
+                    .args(
+                        ImmutableMap.of(
+                            "skill_name", "test-skill", "file_path", "references/binary.dat"))
+                    .build())
+            .build();
+
+    TestLlm testLlm =
+        TestLlm.create(
+            ImmutableList.of(
+                LlmResponse.builder()
+                    .content(
+                        Content.builder()
+                            .role("model")
+                            .parts(ImmutableList.of(loadArtifactsCall, loadSkillResourceCall))
+                            .build())
+                    .build(),
+                LlmResponse.builder()
+                    .content(
+                        Content.builder()
+                            .role("model")
+                            .parts(ImmutableList.of(Part.fromText("Both loaded.")))
+                            .build())
+                    .build(),
+                LlmResponse.builder()
+                    .content(
+                        Content.builder()
+                            .role("model")
+                            .parts(ImmutableList.of(Part.fromText("Follow-up done.")))
+                            .build())
+                    .build()));
+
+    SkillToolset skillToolset = new SkillToolset(createTestSkillSource());
+    ImmutableList<Object> tools =
+        loadArtifactsFirst
+            ? ImmutableList.of(LoadArtifactsTool.INSTANCE, skillToolset)
+            : ImmutableList.of(skillToolset, LoadArtifactsTool.INSTANCE);
+    LlmAgent agent = LlmAgent.builder().name("test_agent").model(testLlm).tools(tools).build();
+
+    InMemoryRunner runner = new InMemoryRunner(agent, "test-app");
+    Session session = runner.sessionService().createSession("test-app", "user1").blockingGet();
+    runner
+        .artifactService()
+        .saveArtifact("test-app", "user1", session.id(), "notes.txt", Part.fromText("note body"))
+        .ignoreElement()
+        .blockingAwait();
+
+    runner
+        .runAsync("user1", session.id(), Content.fromParts(Part.fromText("Load both")))
+        .ignoreElements()
+        .blockingAwait();
+
+    // Second request carries the merged function responses and the appended artifact content.
+    assertThat(testLlm.getRequests()).hasSize(2);
+    List<Content> secondRequestContents = testLlm.getRequests().get(1).contents();
+    assertThat(secondRequestContents).hasSize(4);
+
+    // Merged function-response content (index 2): load_artifacts FR, rewritten load_skill_resource
+    // FR, and extracted binary inline data part.
+    List<Part> responseParts = secondRequestContents.get(2).parts().orElseThrow();
+    assertThat(responseParts).hasSize(3);
+    assertThat(responseParts.get(0).functionResponse().orElseThrow().name())
+        .hasValue("load_artifacts");
+    FunctionResponse skillResponse = responseParts.get(1).functionResponse().orElseThrow();
+    assertThat(skillResponse.name()).hasValue("load_skill_resource");
+    assertThat(skillResponse.response().orElseThrow())
+        .containsExactly(
+            "skill_name",
+            "test-skill",
+            "file_path",
+            "references/binary.dat",
+            "content",
+            "Binary file detected. The content has been included in the next part of the function"
+                + " response for you to analyze.");
+    Part binaryPart = responseParts.get(2);
+    assertThat(binaryPart.inlineData().orElseThrow().mimeType())
+        .hasValue("application/octet-stream");
+    assertThat(binaryPart.inlineData().orElseThrow().data().orElseThrow())
+        .isEqualTo(new byte[] {(byte) 0xFF, (byte) 0xFE, (byte) 0x80});
+
+    // Appended artifact content (index 3).
+    List<Part> artifactParts = secondRequestContents.get(3).parts().orElseThrow();
+    assertThat(artifactParts).hasSize(2);
+    assertThat(artifactParts.get(0).text()).hasValue("Artifact notes.txt is:");
+    assertThat(artifactParts.get(1).text()).hasValue("note body");
+
+    // A later turn must not pick up the earlier turn's function responses.
+    runner
+        .runAsync("user1", session.id(), Content.fromParts(Part.fromText("Follow up")))
+        .ignoreElements()
+        .blockingAwait();
+
+    assertThat(testLlm.getRequests()).hasSize(3);
+    List<Content> followUpContents = testLlm.getRequests().get(2).contents();
+    // [user1, modelFCs, userMergedFRs, modelReply, user2] - no re-appended artifact content.
+    assertThat(followUpContents).hasSize(5);
+    assertThat(followUpContents.get(4).parts().orElseThrow().get(0).text()).hasValue("Follow up");
+    // Earlier turn's function-response content must not be rewritten on the later turn.
+    assertThat(followUpContents.get(2).parts().orElseThrow()).hasSize(2);
   }
 
   private ToolContext createToolContext() {
