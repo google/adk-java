@@ -20,6 +20,8 @@ import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.google.adk.JsonBaseModel;
 import com.google.adk.agents.ActiveStreamingTool;
 import com.google.adk.agents.Callbacks.AfterToolCallback;
 import com.google.adk.agents.Callbacks.BeforeToolCallback;
@@ -61,6 +63,7 @@ import io.reactivex.rxjava3.core.Scheduler;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.SerialDisposable;
 import io.reactivex.rxjava3.functions.Function;
+import io.reactivex.rxjava3.processors.FlowableProcessor;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 import io.reactivex.rxjava3.subjects.CompletableSubject;
 import java.util.ArrayList;
@@ -91,6 +94,7 @@ public final class Functions {
   public static final String TOOL_CALL_SECURITY_STATES = "adk_tool_call_security_states";
 
   private static final Logger logger = LoggerFactory.getLogger(Functions.class);
+  private static final String LIVE_USER_EVENTS_KEY = "com.google.adk.flows.llmflows.liveUserEvents";
 
   /** Generates a unique ID for a function call. */
   public static String generateClientFunctionCallId() {
@@ -425,8 +429,11 @@ public final class Functions {
     if (tool instanceof FunctionTool functionTool) {
       if (functionTool.isStreaming()) {
         SerialDisposable task = new SerialDisposable();
+        // Taken now, so a tool still running after a restart cannot reach the next connection.
+        FlowableProcessor<Event> userEvents = liveUserEvents(invocationContext);
         try {
-          Flowable<Map<String, Object>> toolOutputStream =
+          // The tool may stream values that are not maps, whatever callLive's type says.
+          Flowable<?> toolOutputStream =
               functionTool.callLive(args, toolContext, invocationContext);
 
           // Set before subscribing so the send loop copies requests sent while the tool is
@@ -440,10 +447,16 @@ public final class Functions {
           task.set(
               toolOutputStream.subscribe(
                   result -> {
-                    String resultText = "Function " + tool.name() + " returned: " + result;
-                    Content updateContent =
-                        Content.builder().role(Role.USER).parts(Part.fromText(resultText)).build();
-                    invocationContext.liveRequestQueue().get().content(updateContent);
+                    if (result instanceof Event message) {
+                      sendToUser(invocationContext, userEvents, tool, message, toolContext);
+                    } else {
+                      invocationContext
+                          .liveRequestQueue()
+                          .get()
+                          .content(
+                              buildStreamedResultContent(tool, result, toolContext),
+                              /* partial= */ true);
+                    }
                   },
                   error -> {
                     logger.error("Error in streaming tool " + tool.name(), error);
@@ -473,6 +486,95 @@ public final class Functions {
 
     // Case 3: Fallback for regular, non-streaming tools
     return callTool(tool, args, toolContext);
+  }
+
+  /** Sets where the streaming tools of the current live connection send events for the user. */
+  static void setLiveUserEvents(InvocationContext context, FlowableProcessor<Event> events) {
+    context.callbackContextData().put(LIVE_USER_EVENTS_KEY, events);
+  }
+
+  /**
+   * Returns where to send events for the user, or {@code null} if the call runs outside a live
+   * connection, as when {@link #handleFunctionCallsLive(InvocationContext, Event, Map)} is called
+   * directly.
+   */
+  @SuppressWarnings("unchecked") // Only setLiveUserEvents writes under this key.
+  private static @Nullable FlowableProcessor<Event> liveUserEvents(InvocationContext context) {
+    return (FlowableProcessor<Event>) context.callbackContextData().get(LIVE_USER_EVENTS_KEY);
+  }
+
+  /**
+   * Sends the content of an event a streaming tool yielded to the user, as in ADK Python. The model
+   * does not get it. The event is built fresh, so it carries nothing else the tool set, and a tool
+   * may yield one event twice. Without {@code userEvents} it is dropped.
+   */
+  private static void sendToUser(
+      InvocationContext invocationContext,
+      @Nullable FlowableProcessor<Event> userEvents,
+      BaseTool tool,
+      Event message,
+      ToolContext toolContext) {
+    if (message.content().isEmpty()) {
+      warnInvalidMessage(tool, "it has no content, so there is nothing to deliver");
+      return;
+    }
+    Content content = message.content().get();
+    Event contentOnly =
+        Event.builder().id(message.id()).timestamp(message.timestamp()).content(content).build();
+    if (!message.equals(contentOnly)) {
+      warnInvalidMessage(tool, "it sets fields beyond the message, which are ignored");
+    }
+    Content.Builder delivered = content.toBuilder().role(Role.USER);
+    content.parts().ifPresent(parts -> delivered.parts(ImmutableList.copyOf(parts)));
+    Event event =
+        Event.builder()
+            .id(invocationContext.newUuid())
+            .timestamp(invocationContext.now().toEpochMilli())
+            .invocationId(invocationContext.invocationId())
+            .author(invocationContext.agent().name())
+            .branch(tool.name() + "@" + toolContext.functionCallId().orElse(""))
+            .content(delivered.build())
+            .build();
+    if (userEvents != null) {
+      userEvents.onNext(event);
+    }
+  }
+
+  private static void warnInvalidMessage(BaseTool tool, String problem) {
+    logger.warn(
+        "Streaming tool `{}` yielded an Event that is not a purely user-facing message: {}. To send"
+            + " a message, use Event.builder().content(...)",
+        tool.name(),
+        problem);
+  }
+
+  /**
+   * Builds the function response that answers the tool's call with one streamed result. A result
+   * that is not a map is wrapped as {@code {"result": value}}, as in ADK Python.
+   */
+  private static Content buildStreamedResultContent(
+      BaseTool tool, Object result, ToolContext toolContext) {
+    Object payload = result instanceof Map ? result : ImmutableMap.of("result", result);
+    Map<String, Object> response;
+    try {
+      // Converted now because the tool may change its result before the response is sent.
+      response =
+          JsonBaseModel.getMapper()
+              .convertValue(payload, new TypeReference<Map<String, Object>>() {});
+    } catch (IllegalArgumentException e) {
+      // Sending a value without a JSON form would close the live connection.
+      response = ImmutableMap.of("result", String.valueOf(result));
+    }
+    FunctionResponse functionResponse =
+        FunctionResponse.builder()
+            .id(toolContext.functionCallId().orElse(""))
+            .name(tool.name())
+            .response(response)
+            .build();
+    return Content.builder()
+        .role(Role.USER)
+        .parts(Part.builder().functionResponse(functionResponse).build())
+        .build();
   }
 
   public static Set<String> getLongRunningFunctionCalls(

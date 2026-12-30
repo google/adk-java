@@ -1897,7 +1897,12 @@ public class LlmAgent extends BaseAgent {
   protected Flowable<Event> runLiveImpl(InvocationContext invocationContext) {
     return llmFlow
         .runLive(invocationContext)
-        .doOnNext(event -> maybeSaveOutputToState(event, invocationContext));
+        .doOnNext(event -> {
+          // A streaming tool's message, which is on its call's branch, is not the agent's output.
+          if (isOwnStep(event, invocationContext.branch().orElse(null))) {
+            maybeSaveOutputToState(event, invocationContext);
+          }
+        });
   }
 
   /**
