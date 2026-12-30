@@ -41,6 +41,7 @@ import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
+import java.text.Normalizer;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.format.DateTimeFormatter;
@@ -470,7 +471,9 @@ public class FirestoreSessionService implements BaseSessionService {
                           // Extract keywords only if there is text
                           if (!text.isEmpty()) {
 
-                            Matcher matcher = Constants.WORD_PATTERN.matcher(text);
+                            Matcher matcher =
+                                Constants.WORD_PATTERN.matcher(
+                                    Normalizer.normalize(text, Normalizer.Form.NFC));
                             while (matcher.find()) {
                               String word = matcher.group().toLowerCase(Locale.ROOT);
                               if (!Constants.STOP_WORDS.contains(word)) {

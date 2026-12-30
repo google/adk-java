@@ -21,6 +21,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.api.core.ApiFutures;
@@ -94,6 +95,20 @@ public class FirestoreMemoryServiceTest {
           assertThat(response.memories().get(0).author()).isEqualTo("test-user");
           return true;
         });
+  }
+
+  @Test
+  void searchMemory_chineseQuery_reachesFirestore() {
+    memoryService.searchMemory("test-app", "test-user", "北京烤鸭").blockingGet();
+
+    verify(mockQuery).whereArrayContainsAny("keywords", ImmutableList.of("北京烤鸭"));
+  }
+
+  @Test
+  void searchMemory_normalizesAccentsBeforeFilteringStopWords() {
+    memoryService.searchMemory("test-app", "test-user", "the CAFE\u0301").blockingGet();
+
+    verify(mockQuery).whereArrayContainsAny("keywords", ImmutableList.of("café"));
   }
 
   /** Tests that searchMemory returns an empty response when no matching keywords are found. */
