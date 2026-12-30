@@ -24,6 +24,7 @@ import com.google.adk.kt.types.LiveConnectConfig as KtLiveConnectConfig
 import com.google.adk.kt.types.ProactivityConfig as KtProactivityConfig
 import com.google.adk.kt.types.RealtimeInputConfig as KtRealtimeInputConfig
 import com.google.adk.kt.types.SessionResumptionConfig as KtSessionResumptionConfig
+import com.google.adk.kt.types.SlidingWindow as KtSlidingWindow
 import com.google.adk.kt.types.TranslationConfig as KtTranslationConfig
 import com.google.genai.types.ActivityHandling as GenaiActivityHandling
 import com.google.genai.types.AutomaticActivityDetection as GenaiAutomaticActivityDetection
@@ -41,6 +42,7 @@ import com.google.genai.types.SlidingWindow as GenaiSlidingWindow
 import com.google.genai.types.StartSensitivity as GenaiStartSensitivity
 import com.google.genai.types.TranslationConfig as GenaiTranslationConfig
 import com.google.genai.types.TurnCoverage as GenaiTurnCoverage
+import kotlin.jvm.optionals.getOrNull
 
 /**
  * Converts the Kotlin [KtLiveConnectConfig] to the genai [GenaiLiveConnectConfig] an ADK Java model
@@ -111,7 +113,7 @@ private fun KtAutomaticActivityDetection.toGenai(): GenaiAutomaticActivityDetect
   return builder.build()
 }
 
-private fun KtContextWindowCompressionConfig.toGenai(): GenaiContextWindowCompressionConfig {
+internal fun KtContextWindowCompressionConfig.toGenai(): GenaiContextWindowCompressionConfig {
   val builder = GenaiContextWindowCompressionConfig.builder()
   triggerTokens?.let { builder.triggerTokens(it) }
   slidingWindow?.let { window ->
@@ -121,6 +123,14 @@ private fun KtContextWindowCompressionConfig.toGenai(): GenaiContextWindowCompre
   }
   return builder.build()
 }
+
+internal fun GenaiContextWindowCompressionConfig.toKt(): KtContextWindowCompressionConfig =
+  KtContextWindowCompressionConfig(
+    triggerTokens = triggerTokens().getOrNull(),
+    slidingWindow = slidingWindow().getOrNull()?.let {
+      KtSlidingWindow(targetTokens = it.targetTokens().getOrNull())
+    },
+  )
 
 private fun KtTranslationConfig.toGenai(): GenaiTranslationConfig {
   val builder = GenaiTranslationConfig.builder()

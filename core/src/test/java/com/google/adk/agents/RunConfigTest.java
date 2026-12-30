@@ -22,6 +22,7 @@ import static org.junit.Assert.assertThrows;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.AudioTranscriptionConfig;
 import com.google.genai.types.AvatarConfig;
+import com.google.genai.types.ContextWindowCompressionConfig;
 import com.google.genai.types.CustomizedAvatar;
 import com.google.genai.types.Modality;
 import com.google.genai.types.SpeechConfig;
@@ -195,5 +196,16 @@ public final class RunConfigTest {
     assertThat(runConfig.avatarConfig().customizedAvatar()).hasValue(customizedAvatar);
     assertThat(runConfig.avatarConfig().customizedAvatar().get().imageMimeType())
         .hasValue("image/jpeg");
+  }
+
+  @Test
+  public void contextWindowCompression_defaultsToUnsetAndIsPreservedByCopies() {
+    ContextWindowCompressionConfig compression =
+        ContextWindowCompressionConfig.builder().triggerTokens(4096L).build();
+    RunConfig source = RunConfig.builder().contextWindowCompression(compression).build();
+
+    assertThat(RunConfig.builder().build().contextWindowCompression()).isNull();
+    assertThat(RunConfig.builder(source).build().contextWindowCompression()).isEqualTo(compression);
+    assertThat(source.toBuilder().build().contextWindowCompression()).isEqualTo(compression);
   }
 }

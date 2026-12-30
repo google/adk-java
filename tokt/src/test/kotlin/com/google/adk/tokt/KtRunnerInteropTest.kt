@@ -2672,6 +2672,7 @@ class KtRunnerInteropTest {
     assertEquals(KtAudioTranscriptionConfig(), audio.live.inputAudioTranscription)
     assertEquals(KtAudioTranscriptionConfig(), audio.live.outputAudioTranscription)
     assertNull(audio.live.speechConfig)
+    assertNull(audio.live.contextWindowCompression)
     assertNull(audio.customMetadata)
     assertEquals(listOf(KtModality.TEXT), text.live.responseModalities)
     assertEquals(KtAudioTranscriptionConfig(), text.live.inputAudioTranscription)
@@ -2697,6 +2698,26 @@ class KtRunnerInteropTest {
       KtAudioTranscriptionConfig(languageCodes = listOf("de-DE")),
       kt.live.inputAudioTranscription,
     )
+  }
+
+  @Test
+  fun runConfigFromJavaLive_preservesContextWindowCompressionOnRoundTrip() {
+    val compression =
+      GenaiContextWindowCompressionConfig.builder()
+        .triggerTokens(4096L)
+        .slidingWindow(GenaiSlidingWindow.builder().targetTokens(2048L).build())
+        .build()
+    val useDefaultTokenLimits =
+      GenaiContextWindowCompressionConfig.builder()
+        .slidingWindow(GenaiSlidingWindow.builder().build())
+        .build()
+
+    for (settings in listOf(compression, useDefaultTokenLimits)) {
+      val java = JavaRunConfig.builder().contextWindowCompression(settings).build()
+      val kt = RunConfigCodec.fromJavaLive(java)
+
+      assertThat(RunConfigCodec.toJava(kt).contextWindowCompression()).isEqualTo(settings)
+    }
   }
 
   @Test

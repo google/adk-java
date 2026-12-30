@@ -35,10 +35,12 @@ import com.google.adk.testing.TestLlm;
 import com.google.common.collect.ImmutableList;
 import com.google.genai.types.AudioTranscriptionConfig;
 import com.google.genai.types.AvatarConfig;
+import com.google.genai.types.ContextWindowCompressionConfig;
 import com.google.genai.types.CustomizedAvatar;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.Modality;
 import com.google.genai.types.Schema;
+import com.google.genai.types.SlidingWindow;
 import com.google.genai.types.SpeechConfig;
 import com.google.genai.types.VoiceConfig;
 import io.reactivex.rxjava3.core.Flowable;
@@ -212,6 +214,7 @@ public final class BasicTest {
         .containsExactly(new Modality(Modality.Known.TEXT));
     assertThat(updatedRequest.liveConnectConfig().speechConfig()).isEmpty();
     assertThat(updatedRequest.liveConnectConfig().outputAudioTranscription()).isEmpty();
+    assertThat(updatedRequest.liveConnectConfig().contextWindowCompression()).isEmpty();
     assertThat(result.events()).isEmpty();
   }
 
@@ -313,5 +316,27 @@ public final class BasicTest {
     assertThat(updatedRequest.liveConnectConfig().inputAudioTranscription())
         .hasValue(TEST_AUDIO_TRANSCRIPTION_CONFIG);
     assertThat(result.events()).isEmpty();
+  }
+
+  @Test
+  public void processRequest_passesContextWindowCompressionToLiveConnectConfig() {
+    ContextWindowCompressionConfig compression =
+        ContextWindowCompressionConfig.builder()
+            .triggerTokens(4096L)
+            .slidingWindow(SlidingWindow.builder().targetTokens(2048L).build())
+            .build();
+    RunConfig runConfig =
+        RunConfig.builder()
+            .streamingMode(RunConfig.StreamingMode.BIDI)
+            .contextWindowCompression(compression)
+            .build();
+
+    RequestProcessingResult result =
+        basicProcessor
+            .processRequest(createInvocationContext(testAgent, runConfig), initialRequest)
+            .blockingGet();
+
+    assertThat(result.updatedRequest().liveConnectConfig().contextWindowCompression())
+        .hasValue(compression);
   }
 }
