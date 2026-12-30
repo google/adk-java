@@ -378,6 +378,35 @@ public final class Contents implements RequestProcessor {
     return blank ? -1 : start;
   }
 
+  // Call IDs may be reused by another invocation or a parallel agent.
+  private record ApprovalKey(
+      String invocationId, String author, String branch, String nodePath, String id) {
+    ApprovalKey(Event event, String id) {
+      this(
+          event.invocationId(),
+          event.author(),
+          event.branch().orElse(""),
+          event.nodeInfo().map(NodeInfo::path).orElse(""),
+          id);
+    }
+  }
+
+  private static Event withPendingResponse(Event event, String callId) {
+    Content content = event.content().orElseThrow();
+    ImmutableList.Builder<Part> parts = ImmutableList.builder();
+    for (Part part : content.parts().orElseThrow()) {
+      Optional<FunctionResponse> response = part.functionResponse();
+      if (response.flatMap(FunctionResponse::id).filter(callId::equals).isPresent()) {
+        FunctionResponse pending =
+            response.get().toBuilder().response(ImmutableMap.of("status", "pending")).build();
+        parts.add(part.toBuilder().functionResponse(pending).build());
+      } else {
+        parts.add(part);
+      }
+    }
+    return event.toBuilder().content(content.toBuilder().parts(parts.build()).build()).build();
+  }
+
   private ImmutableList<Content> getContents(
       @Nullable String currentBranch,
       List<Event> events,
@@ -385,12 +414,25 @@ public final class Contents implements RequestProcessor {
       boolean groupFunctionResponses,
       boolean keepEarlierAnswers) {
     List<Event> filteredEvents = new ArrayList<>();
+    Map<ApprovalKey, Integer> approvals = new HashMap<>();
     boolean hasCompactEvent = false;
 
     for (Event event : events) {
       if (shouldIncludeEventInContext(currentBranch, event)) {
         hasCompactEvent |= event.actions().compaction().isPresent();
+        for (String id : event.actions().requestedToolConfirmations().keySet()) {
+          approvals.put(new ApprovalKey(event, id), filteredEvents.size());
+        }
         filteredEvents.add(event);
+      } else if (event.content().isEmpty() && event.hasPendingLongRunningToolCall()) {
+        // An approved tool started without a result. A later turn must not see the old
+        // approval prompt. Update only the request copy, never the session or resume state.
+        for (String id : event.longRunningToolIds().orElseThrow()) {
+          Integer index = approvals.remove(new ApprovalKey(event, id));
+          if (index != null) {
+            filteredEvents.set(index, withPendingResponse(filteredEvents.get(index), id));
+          }
+        }
       }
     }
 

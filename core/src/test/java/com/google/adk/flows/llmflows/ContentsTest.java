@@ -30,6 +30,7 @@ import com.google.adk.agents.RunConfig;
 import com.google.adk.events.Event;
 import com.google.adk.events.EventActions;
 import com.google.adk.events.EventCompaction;
+import com.google.adk.events.ToolConfirmation;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.Model;
 import com.google.adk.sessions.InMemorySessionService;
@@ -37,6 +38,7 @@ import com.google.adk.sessions.Session;
 import com.google.adk.workflow.NodeInfo;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
@@ -1052,6 +1054,58 @@ public final class ContentsTest {
     assertThat(mergedContent.parts().get().get(1).functionResponse().get().name())
         .hasValue("tool2");
     assertThat(result.get(3)).isEqualTo(inputEvents.get(4).content().get());
+  }
+
+  @Test
+  public void processRequest_approvedCall_updatesOnlyItsPartWithoutChangingHistory() {
+    Event calls = createParallelFunctionCallEvent("fc", "slow", "a", "fast", "b");
+    FunctionResponse approval =
+        FunctionResponse.builder()
+            .id("a")
+            .name("slow")
+            .response(ImmutableMap.of("error", "Approve?"))
+            .build();
+    FunctionResponse result =
+        FunctionResponse.builder()
+            .id("b")
+            .name("fast")
+            .response(ImmutableMap.of("result", "done"))
+            .build();
+    Event responses = requestingApproval(createFunctionResponseEvent("fr", approval, result));
+    Event started = pendingMarker();
+    Event next = createUserEvent("next", "How is it going?");
+
+    List<Content> contents =
+        runContentsProcessor(ImmutableList.of(calls, responses, started, next));
+
+    List<Part> parts = contents.get(1).parts().get();
+    assertThat(parts.get(0).functionResponse())
+        .hasValue(approval.toBuilder().response(ImmutableMap.of("status", "pending")).build());
+    assertThat(parts.get(1).functionResponse()).hasValue(result);
+    assertThat(responses.functionResponses()).containsExactly(approval, result).inOrder();
+  }
+
+  @Test
+  public void processRequest_unrelatedMarkers_leaveConfirmationUnchanged() {
+    Event call = createFunctionCallEvent("fc", "slow", "a");
+    Event response =
+        requestingApproval(
+            createFunctionResponseEvent("fr", "slow", "a", ImmutableMap.of("error", "Approve?")));
+    Event marker = pendingMarker();
+    Event next = createUserEvent("next", "How is it going?");
+
+    List<Content> contents =
+        runContentsProcessor(
+            ImmutableList.of(
+                call,
+                response,
+                marker.toBuilder().invocationId("other").build(),
+                marker.toBuilder().author("peer").build(),
+                marker.toBuilder().branch("parallel").build(),
+                nodeEvent(marker),
+                next));
+
+    assertThat(contents.get(1)).isEqualTo(response.content().get());
   }
 
   @Test
@@ -2851,6 +2905,24 @@ public final class ContentsTest {
         .author(AGENT)
         .content(Content.builder().role("model").parts(parts.build()).build())
         .invocationId("invocationId")
+        .build();
+  }
+
+  private static Event requestingApproval(Event response) {
+    return response.toBuilder()
+        .actions(
+            EventActions.builder()
+                .requestedToolConfirmations(
+                    ImmutableMap.of("a", ToolConfirmation.builder().hint("Approve?").build()))
+                .build())
+        .build();
+  }
+
+  private static Event pendingMarker() {
+    return Event.builder()
+        .author(AGENT)
+        .invocationId("invocationId")
+        .longRunningToolIds(ImmutableSet.of("a"))
         .build();
   }
 
