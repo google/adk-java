@@ -24,6 +24,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -43,6 +44,7 @@ import com.google.genai.types.Schema;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -226,6 +228,72 @@ public final class LoadArtifactsToolTest {
     assertThat(finalContents).hasSize(2);
     assertThat(finalContents.get(1).parts().get().get(0).text()).hasValue("Artifact doc1.txt is:");
     assertThat(finalContents.get(1).parts().get().get(1)).isEqualTo(loadedArtifactPart);
+  }
+
+  @Test
+  public void processLlmRequest_twoLoadArtifactsResponsesInOneTurn_loadsBoth() {
+    ImmutableList<String> availableArtifacts = ImmutableList.of("doc1.txt", "doc2.txt");
+    Content functionResponses =
+        Content.builder()
+            .role("user")
+            .parts(
+                ImmutableList.of(
+                    Part.fromFunctionResponse(
+                        "load_artifacts",
+                        ImmutableMap.of("artifact_names", ImmutableList.of("doc1.txt"))),
+                    Part.fromFunctionResponse("get_time", ImmutableMap.of("time", "10:00")),
+                    Part.fromFunctionResponse(
+                        "load_artifacts",
+                        ImmutableMap.of("artifact_names", ImmutableList.of("doc2.txt")))))
+            .build();
+    llmRequestBuilder.contents(ImmutableList.of(functionResponses));
+
+    Part doc1Part = Part.fromText("content 1");
+    Part doc2Part = Part.fromText("content 2");
+    ToolContext spiedToolContext = spy(ToolContext.builder(mockInvocationContext).build());
+    doReturn(Single.just(availableArtifacts)).when(spiedToolContext).listArtifacts();
+    doReturn(Maybe.just(doc1Part)).when(spiedToolContext).loadArtifact("doc1.txt");
+    doReturn(Maybe.just(doc2Part)).when(spiedToolContext).loadArtifact("doc2.txt");
+
+    loadArtifactsTool.processLlmRequest(llmRequestBuilder, spiedToolContext).blockingAwait();
+
+    verify(spiedToolContext).loadArtifact("doc1.txt");
+    verify(spiedToolContext).loadArtifact("doc2.txt");
+    List<Content> finalContents = llmRequestBuilder.build().contents();
+    assertThat(finalContents).hasSize(3);
+    assertThat(finalContents.get(1).parts().get().get(0).text()).hasValue("Artifact doc1.txt is:");
+    assertThat(finalContents.get(1).parts().get().get(1)).isEqualTo(doc1Part);
+    assertThat(finalContents.get(2).parts().get().get(0).text()).hasValue("Artifact doc2.txt is:");
+    assertThat(finalContents.get(2).parts().get().get(1)).isEqualTo(doc2Part);
+  }
+
+  @Test
+  public void processLlmRequest_nonStringArtifactName_ignoredWithoutThrowing() {
+    ImmutableList<String> availableArtifacts = ImmutableList.of("doc1.txt");
+    Content functionResponses =
+        Content.builder()
+            .role("user")
+            .parts(
+                ImmutableList.of(
+                    Part.fromFunctionResponse(
+                        "load_artifacts",
+                        ImmutableMap.of("artifact_names", Arrays.asList(123, "doc1.txt", null)))))
+            .build();
+    llmRequestBuilder.contents(ImmutableList.of(functionResponses));
+
+    Part doc1Part = Part.fromText("content 1");
+    ToolContext spiedToolContext = spy(ToolContext.builder(mockInvocationContext).build());
+    doReturn(Single.just(availableArtifacts)).when(spiedToolContext).listArtifacts();
+    doReturn(Maybe.just(doc1Part)).when(spiedToolContext).loadArtifact("doc1.txt");
+
+    loadArtifactsTool.processLlmRequest(llmRequestBuilder, spiedToolContext).blockingAwait();
+
+    verify(spiedToolContext).loadArtifact("doc1.txt");
+    verify(spiedToolContext, times(1)).loadArtifact(anyString());
+    List<Content> finalContents = llmRequestBuilder.build().contents();
+    assertThat(finalContents).hasSize(2);
+    assertThat(finalContents.get(1).parts().get().get(0).text()).hasValue("Artifact doc1.txt is:");
+    assertThat(finalContents.get(1).parts().get().get(1)).isEqualTo(doc1Part);
   }
 
   @Test

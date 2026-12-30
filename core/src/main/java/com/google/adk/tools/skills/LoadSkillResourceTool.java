@@ -22,6 +22,7 @@ import static java.net.URLConnection.guessContentTypeFromName;
 import static java.net.URLConnection.guessContentTypeFromStream;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import com.google.adk.agents.Role;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.skills.SkillSource;
 import com.google.adk.tools.BaseTool;
@@ -31,7 +32,6 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Iterables;
 import com.google.common.io.ByteSource;
 import com.google.common.io.Files;
 import com.google.genai.types.Content;
@@ -52,6 +52,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.stream.Stream;
 
 /** Tool to load resources (references, assets, or scripts) from a skill. */
@@ -141,14 +142,14 @@ final class LoadSkillResourceTool extends BaseTool {
   }
 
   private boolean hasBinaryContentResponse(FunctionResponse functionResponse) {
-    return functionResponse
-        .response()
-        .filter(
-            resp ->
+    return functionResponse.name().orElse("").equals(name())
+        && functionResponse
+            .response()
+            .filter(resp ->
                 resp.containsKey(SKILL_NAME)
                     && resp.containsKey(MIME_TYPE)
                     && resp.get(CONTENT) instanceof byte[])
-        .isPresent();
+            .isPresent();
   }
 
   @Override
@@ -156,26 +157,47 @@ final class LoadSkillResourceTool extends BaseTool {
       LlmRequest.Builder llmRequestBuilder, ToolContext toolContext) {
     return super.processLlmRequest(llmRequestBuilder, toolContext)
         .andThen(
-            Completable.fromRunnable(
-                () -> {
-                  List<Content> contents = new ArrayList<>(llmRequestBuilder.build().contents());
-                  if (contents.isEmpty()) {
-                    return;
-                  }
+            Completable.fromRunnable(() -> {
+              List<Content> currentContents = llmRequestBuilder.build().contents();
+              OptionalInt targetIndex = findLatestBinaryResponseContentIndex(currentContents);
+              if (targetIndex.isEmpty()) {
+                return;
+              }
 
-                  Content lastContent = Iterables.getLast(contents);
-                  List<Part> parts = lastContent.parts().orElse(ImmutableList.of());
+              Content targetContent = currentContents.get(targetIndex.getAsInt());
+              List<Part> parts = targetContent.parts().orElse(ImmutableList.of());
 
-                  // Extract raw binary content into a dedicated binary Part
-                  ImmutableList<Part> updatedParts =
-                      parts.stream().flatMap(this::processPart).collect(toImmutableList());
+              // Extract raw binary content into a dedicated binary Part
+              ImmutableList<Part> updatedParts =
+                  parts.stream().flatMap(this::processPart).collect(toImmutableList());
 
-                  if (!updatedParts.isEmpty()) {
-                    contents.set(
-                        contents.size() - 1, lastContent.toBuilder().parts(updatedParts).build());
-                    llmRequestBuilder.contents(contents);
-                  }
-                }));
+              List<Content> updatedContents = new ArrayList<>(currentContents);
+              updatedContents.set(
+                  targetIndex.getAsInt(), targetContent.toBuilder().parts(updatedParts).build());
+              llmRequestBuilder.contents(updatedContents);
+            }));
+  }
+
+  /**
+   * Returns the index of the latest content after the last model content holding a binary response
+   * from this tool.
+   */
+  private OptionalInt findLatestBinaryResponseContentIndex(List<Content> contents) {
+    // LoadArtifactsTool may append "Artifact X is:" after the response; tools run in order.
+    for (int i = contents.size() - 1; i >= 0; i--) {
+      Content content = contents.get(i);
+      if (content.role().orElse("").equals(Role.MODEL)) {
+        return OptionalInt.empty();
+      }
+      boolean hasBinaryResponse =
+          content.parts().orElse(ImmutableList.of()).stream()
+              .flatMap(part -> part.functionResponse().stream())
+              .anyMatch(this::hasBinaryContentResponse);
+      if (hasBinaryResponse) {
+        return OptionalInt.of(i);
+      }
+    }
+    return OptionalInt.empty();
   }
 
   /**
@@ -191,7 +213,6 @@ final class LoadSkillResourceTool extends BaseTool {
    */
   private Stream<Part> processPart(Part part) {
     return part.functionResponse()
-        .filter(funcResp -> funcResp.name().orElse("").equals(name()))
         .filter(this::hasBinaryContentResponse)
         .map(
             funcResp ->
