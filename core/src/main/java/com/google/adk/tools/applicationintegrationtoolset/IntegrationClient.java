@@ -373,14 +373,17 @@ public class IntegrationClient {
       if (!currentPath.equals(pathUrl)) {
         continue;
       }
-      JsonNode pathItem = pathEntry.getValue();
+      return getOperationIdFromPathItem(pathUrl, pathEntry.getValue());
+    }
+    throw new IOException("Could not find operationId for pathUrl: " + pathUrl);
+  }
 
-      for (Map.Entry<String, JsonNode> methodEntry : pathItem.properties()) {
-        JsonNode operationNode = methodEntry.getValue();
+  static String getOperationIdFromPathItem(String pathUrl, JsonNode pathItem) throws IOException {
+    for (Map.Entry<String, JsonNode> methodEntry : pathItem.properties()) {
+      JsonNode operationNode = methodEntry.getValue();
 
-        if (operationNode.has("operationId")) {
-          return operationNode.path("operationId").asText();
-        }
+      if (operationNode.has("operationId")) {
+        return operationNode.path("operationId").asText();
       }
     }
     throw new IOException("Could not find operationId for pathUrl: " + pathUrl);

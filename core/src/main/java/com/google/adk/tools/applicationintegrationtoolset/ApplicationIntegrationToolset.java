@@ -25,6 +25,7 @@ import com.google.adk.agents.ReadonlyContext;
 import com.google.adk.tools.BaseTool;
 import com.google.adk.tools.BaseToolset;
 import io.reactivex.rxjava3.core.Flowable;
+import java.io.IOException;
 import java.net.http.HttpClient;
 import java.util.ArrayList;
 import java.util.List;
@@ -131,16 +132,19 @@ public class ApplicationIntegrationToolset implements BaseToolset {
     this.credentialsHelper = credentialsHelper;
   }
 
-  List<String> getPathUrl(String openApiSchemaString) throws Exception {
-    List<String> pathUrls = new ArrayList<>();
+  private static JsonNode parseOpenApiSpec(String openApiSchemaString) throws IOException {
     JsonNode topLevelNode = objectMapper.readTree(openApiSchemaString);
     JsonNode specNode = topLevelNode.path("openApiSpec");
     if (specNode.isMissingNode() || !specNode.isTextual()) {
       throw new IllegalArgumentException(
           "Failed to get OpenApiSpec, please check the project and region for the integration.");
     }
-    JsonNode rootNode = objectMapper.readTree(specNode.asText());
-    JsonNode pathsNode = rootNode.path("paths");
+    return objectMapper.readTree(specNode.asText());
+  }
+
+  List<String> getPathUrl(String openApiSchemaString) throws Exception {
+    List<String> pathUrls = new ArrayList<>();
+    JsonNode pathsNode = parseOpenApiSpec(openApiSchemaString).path("paths");
     for (Map.Entry<String, JsonNode> pathEntry : pathsNode.properties()) {
       String pathUrl = pathEntry.getKey();
       pathUrls.add(pathUrl);
@@ -165,9 +169,11 @@ public class ApplicationIntegrationToolset implements BaseToolset {
               this.httpClient,
               this.credentialsHelper);
       openApiSchemaString = integrationClient.generateOpenApiSpec();
-      List<String> pathUrls = getPathUrl(openApiSchemaString);
-      for (String pathUrl : pathUrls) {
-        String toolName = integrationClient.getOperationIdFromPathUrl(openApiSchemaString, pathUrl);
+      JsonNode rootNode = parseOpenApiSpec(openApiSchemaString);
+      for (Map.Entry<String, JsonNode> pathEntry : rootNode.path("paths").properties()) {
+        String pathUrl = pathEntry.getKey();
+        String toolName =
+            IntegrationClient.getOperationIdFromPathItem(pathUrl, pathEntry.getValue());
         if (toolName != null) {
           tools.add(
               new IntegrationConnectorTool(
@@ -203,22 +209,25 @@ public class ApplicationIntegrationToolset implements BaseToolset {
       String openApiSpecString = objectMapper.writeValueAsString(openApiSpec);
       parentOpenApiSpec.put("openApiSpec", openApiSpecString);
       openApiSchemaString = objectMapper.writeValueAsString(parentOpenApiSpec);
-      List<String> pathUrls = getPathUrl(openApiSchemaString);
-      for (String pathUrl : pathUrls) {
-        String toolName = integrationClient.getOperationIdFromPathUrl(openApiSchemaString, pathUrl);
+      JsonNode rootNode = parseOpenApiSpec(openApiSchemaString);
+      ConnectionsClient.ConnectionDetails connectionDetails = null;
+      for (Map.Entry<String, JsonNode> pathEntry : rootNode.path("paths").properties()) {
+        String pathUrl = pathEntry.getKey();
+        String toolName =
+            IntegrationClient.getOperationIdFromPathItem(pathUrl, pathEntry.getValue());
         if (!isNullOrEmpty(toolName)) {
-          ConnectionsClient connectionsClient =
-              new ConnectionsClient(
-                  this.project,
-                  this.location,
-                  this.connection,
-                  this.serviceAccountJson,
-                  this.httpClient,
-                  this.credentialsHelper,
-                  objectMapper);
-
-          ConnectionsClient.ConnectionDetails connectionDetails =
-              connectionsClient.getConnectionDetails();
+          if (connectionDetails == null) {
+            ConnectionsClient connectionsClient =
+                new ConnectionsClient(
+                    this.project,
+                    this.location,
+                    this.connection,
+                    this.serviceAccountJson,
+                    this.httpClient,
+                    this.credentialsHelper,
+                    objectMapper);
+            connectionDetails = connectionsClient.getConnectionDetails();
+          }
 
           tools.add(
               new IntegrationConnectorTool(
