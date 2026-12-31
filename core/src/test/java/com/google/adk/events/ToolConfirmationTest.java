@@ -16,7 +16,9 @@
 package com.google.adk.events;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
+import com.google.adk.JsonBaseModel;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -50,5 +52,12 @@ public final class ToolConfirmationTest {
     ToolConfirmation copiedToolConfirmation = toolConfirmation.toBuilder().build();
 
     assertThat(copiedToolConfirmation).isEqualTo(toolConfirmation);
+  }
+
+  @Test
+  public void fromJson_withoutConfirmed_fails() {
+    assertThrows(
+        IllegalStateException.class,
+        () -> JsonBaseModel.fromJsonString("{}", ToolConfirmation.class));
   }
 }

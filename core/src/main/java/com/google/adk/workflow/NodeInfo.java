@@ -29,6 +29,7 @@ import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.List;
 import java.util.Optional;
 
+// BEGIN_GENERATED_CODE: NodeInfo
 /**
  * The identity of the workflow-node activation that emitted an {@link com.google.adk.events.Event}.
  */
@@ -66,6 +67,19 @@ public abstract class NodeInfo {
   @JsonProperty("messageAsOutput")
   @JsonInclude(JsonInclude.Include.NON_DEFAULT)
   public abstract boolean messageAsOutput();
+
+  /** Returns a builder initialized with the values of this {@link NodeInfo}. */
+  public abstract Builder toBuilder();
+
+  /** Returns a new builder for creating a {@link NodeInfo}. */
+  public static Builder builder() {
+    return new AutoValue_NodeInfo.Builder()
+        .path("")
+        .outputFor(ImmutableList.of())
+        .messageAsOutput(false);
+  }
+
+  // END_GENERATED_CODE: NodeInfo
 
   /**
    * Returns the emitting node's name: the last segment of {@link #path()} without its run ID, such
@@ -114,22 +128,14 @@ public abstract class NodeInfo {
     return at < 0 ? Optional.empty() : Optional.of(segment.substring(at + 1));
   }
 
-  public static Builder builder() {
-    return new AutoValue_NodeInfo.Builder()
-        .path("")
-        .outputFor(ImmutableList.of())
-        .messageAsOutput(false);
-  }
-
-  public abstract Builder toBuilder();
-
+  // BEGIN_GENERATED_CODE: NodeInfo.Builder
   /** Builder for {@link NodeInfo}. */
   @AutoValue.Builder
   public abstract static class Builder {
 
     @JsonCreator
     static Builder create() {
-      return builder();
+      return NodeInfo.builder();
     }
 
     @CanIgnoreReturnValue
@@ -146,5 +152,6 @@ public abstract class NodeInfo {
     public abstract Builder messageAsOutput(boolean messageAsOutput);
 
     public abstract NodeInfo build();
+    // END_GENERATED_CODE: NodeInfo.Builder
   }
 }

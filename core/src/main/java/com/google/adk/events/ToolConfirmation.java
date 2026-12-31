@@ -23,31 +23,41 @@ import com.google.auto.value.AutoValue;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import org.jspecify.annotations.Nullable;
 
+// BEGIN_GENERATED_CODE: ToolConfirmation
 /** Represents a tool confirmation configuration. */
 @AutoValue
 @JsonDeserialize(builder = ToolConfirmation.Builder.class)
 public abstract class ToolConfirmation extends JsonBaseModel {
 
-  @Nullable
   @JsonProperty("hint")
-  public abstract String hint();
+  public abstract @Nullable String hint();
 
   @JsonProperty("confirmed")
   public abstract boolean confirmed();
 
-  @Nullable
   @JsonProperty("payload")
-  public abstract Object payload();
+  public abstract @Nullable Object payload();
 
+  /** Returns a builder initialized with the values of this {@link ToolConfirmation}. */
+  public abstract Builder toBuilder();
+
+  /** Returns a new builder for creating a {@link ToolConfirmation}. */
   public static Builder builder() {
     return new AutoValue_ToolConfirmation.Builder().hint("").confirmed(false);
   }
 
-  public abstract Builder toBuilder();
+  // END_GENERATED_CODE: ToolConfirmation
 
+  // BEGIN_GENERATED_CODE: ToolConfirmation.Builder
   /** Builder for {@link ToolConfirmation}. */
   @AutoValue.Builder
   public abstract static class Builder {
+
+    @JsonCreator
+    static Builder create() {
+      return new AutoValue_ToolConfirmation.Builder();
+    }
+
     @CanIgnoreReturnValue
     @JsonProperty("hint")
     public abstract Builder hint(@Nullable String hint);
@@ -60,12 +70,7 @@ public abstract class ToolConfirmation extends JsonBaseModel {
     @JsonProperty("payload")
     public abstract Builder payload(@Nullable Object payload);
 
-    /** For internal usage. Please use `ToolConfirmation.builder()` for instantiation. */
-    @JsonCreator
-    static Builder create() {
-      return new AutoValue_ToolConfirmation.Builder();
-    }
-
     public abstract ToolConfirmation build();
+    // END_GENERATED_CODE: ToolConfirmation.Builder
   }
 }
