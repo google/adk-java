@@ -2931,6 +2931,33 @@ public final class ContentsTest {
         .build();
   }
 
+  @Test
+  public void processRequest_contextBuiltWithAnIsolationScope_seesOnlyThatScope() {
+    Event scoped = createAgentEvent("e1", "In scope").toBuilder().isolationScope("scope-1").build();
+    Event other = createAgentEvent("e2", "Elsewhere");
+    LlmAgent agent = LlmAgent.builder().name(AGENT).build();
+    Session session =
+        sessionService.createSession("test-app", "test-user", null, "scoped-session").blockingGet();
+    session.addEvents(ImmutableList.of(scoped, other));
+    InvocationContext context =
+        InvocationContext.builder()
+            .invocationId("test-invocation")
+            .agent(agent)
+            .session(session)
+            .sessionService(sessionService)
+            .isolationScope("scope-1")
+            .build();
+
+    List<Content> contents =
+        contentsProcessor
+            .processRequest(context, LlmRequest.builder().build())
+            .blockingGet()
+            .updatedRequest()
+            .contents();
+
+    assertThat(contents).containsExactly(scoped.content().orElseThrow());
+  }
+
   private List<Content> runContentsProcessor(List<Event> events) {
     return runContentsProcessorWithIncludeContents(events, LlmAgent.IncludeContents.DEFAULT);
   }
@@ -2981,9 +3008,9 @@ public final class ContentsTest {
                 .agent(agent)
                 .session(session)
                 .sessionService(sessionService)
+                .isolationScope(isolationScope)
                 .build());
     Mockito.doReturn(Optional.of(AgentMode.CHAT)).when(context).agentMode(agent);
-    Mockito.doReturn(Optional.ofNullable(isolationScope)).when(context).isolationScope();
 
     return contentsProcessor
         .processRequest(context, LlmRequest.builder().build())
