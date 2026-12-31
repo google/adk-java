@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 
 import com.fasterxml.jackson.databind.BeanDescription;
 import com.fasterxml.jackson.databind.JavaType;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.introspect.AnnotatedMember;
 import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
@@ -38,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -83,6 +85,20 @@ public final class FunctionCallingUtils {
    */
   public static FunctionDeclaration buildFunctionDeclaration(
       Method func, List<String> ignoreParams) {
+    return buildFunctionDeclaration(func, ignoreParams, defaultObjectMapper);
+  }
+
+  /**
+   * Builds a FunctionDeclaration from a Java Method, ignoring parameters with the given names.
+   *
+   * @param func The Java {@link Method} to convert into a FunctionDeclaration.
+   * @param ignoreParams The names of parameters to ignore.
+   * @param objectMapper The {@link ObjectMapper} to use for introspecting types.
+   * @return The generated {@link FunctionDeclaration}.
+   * @throws IllegalArgumentException if a type is encountered that cannot be serialized by Jackson.
+   */
+  static FunctionDeclaration buildFunctionDeclaration(
+      Method func, List<String> ignoreParams, ObjectMapper objectMapper) {
     String name =
         func.isAnnotationPresent(Annotations.Schema.class)
                 && !func.getAnnotation(Annotations.Schema.class).name().isEmpty()
@@ -108,7 +124,7 @@ public final class FunctionCallingUtils {
       if (schema == null || !schema.optional()) {
         required.add(paramName);
       }
-      properties.put(paramName, buildSchemaFromParameter(param));
+      properties.put(paramName, buildSchemaFromParameter(param, objectMapper));
     }
     builder.parameters(
         Schema.builder().required(required).properties(properties).type("OBJECT").build());
@@ -126,7 +142,7 @@ public final class FunctionCallingUtils {
           actualReturnType = parameterizedReturnType.getActualTypeArguments()[0];
         }
       }
-      builder.response(buildSchemaFromType(actualReturnType));
+      builder.response(buildSchemaFromType(actualReturnType, objectMapper));
     }
     return builder.build();
   }
@@ -143,8 +159,8 @@ public final class FunctionCallingUtils {
     return declaration;
   }
 
-  private static Schema buildSchemaFromParameter(Parameter param) {
-    Schema schema = buildSchemaFromType(param.getParameterizedType());
+  private static Schema buildSchemaFromParameter(Parameter param, ObjectMapper objectMapper) {
+    Schema schema = buildSchemaFromType(param.getParameterizedType(), objectMapper);
     if (param.isAnnotationPresent(Annotations.Schema.class)
         && !param.getAnnotation(Annotations.Schema.class).description().isEmpty()) {
       return schema.toBuilder()
@@ -235,11 +251,13 @@ public final class FunctionCallingUtils {
           || long.class.equals(rawClass)) {
         builder.type("NUMBER");
       } else if (rawClass.isEnum()) {
-        List<String> enumValues = new ArrayList<>();
-        for (Object enumConstant : rawClass.getEnumConstants()) {
-          enumValues.add(enumConstant.toString());
+        builder.type("STRING");
+        // Declare a value the same mapper reads back to each constant. The text
+        // Jackson writes is not always a value it will accept.
+        List<String> enumValues = acceptedEnumValues(rawClass, objectMapper);
+        if (enumValues != null) {
+          builder.enum_(enumValues).format("enum");
         }
-        builder.enum_(enumValues).type("STRING").format("enum");
       } else { // POJO
         if (!objectMapper.canSerialize(rawClass)) {
           throw new IllegalArgumentException(
@@ -275,6 +293,57 @@ public final class FunctionCallingUtils {
 
     context.addDefinition(javaType, resultSchema);
     return resultSchema;
+  }
+
+  /**
+   * Returns a value the mapper reads back to each constant, or null if any constant has none. The
+   * enum list is then omitted and the schema stays a plain string.
+   */
+  private static @Nullable List<String> acceptedEnumValues(
+      Class<?> enumClass, ObjectMapper objectMapper) {
+    List<String> values = new ArrayList<>();
+    for (Object constant : enumClass.getEnumConstants()) {
+      JsonNode node;
+      try {
+        node = objectMapper.valueToTree(constant);
+      } catch (Exception e) {
+        // A custom serializer can fail before writing a candidate.
+        node = null;
+      }
+      // Prefer the text Jackson writes, then the constant name, then toString(). A written
+      // number, such as an enum index, is only used when none of those read back.
+      List<String> candidates = new ArrayList<>();
+      if (node != null && node.isTextual()) {
+        candidates.add(node.textValue());
+      }
+      candidates.add(((Enum<?>) constant).name());
+      candidates.add(constant.toString());
+      if (node != null && node.isValueNode() && !node.isNull() && !node.isTextual()) {
+        candidates.add(node.asText());
+      }
+      Optional<String> accepted =
+          candidates.stream()
+              .filter(candidate -> readsBackTo(candidate, constant, enumClass, objectMapper))
+              .findFirst();
+      if (accepted.isEmpty()) {
+        return null;
+      }
+      values.add(accepted.get());
+    }
+    return values;
+  }
+
+  private static boolean readsBackTo(
+      String value, Object constant, Class<?> enumClass, ObjectMapper objectMapper) {
+    if (value == null) {
+      return false;
+    }
+    try {
+      return objectMapper.convertValue(value, enumClass) == constant;
+    } catch (Exception e) {
+      // Custom deserializers need not use Jackson's exception types to reject a candidate.
+      return false;
+    }
   }
 
   private FunctionCallingUtils() {}
