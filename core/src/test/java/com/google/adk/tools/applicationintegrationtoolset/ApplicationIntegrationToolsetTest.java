@@ -19,7 +19,11 @@ package com.google.adk.tools.applicationintegrationtoolset;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.core.JsonParseException;
@@ -31,8 +35,11 @@ import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -210,5 +217,242 @@ public final class ApplicationIntegrationToolsetTest {
         new ApplicationIntegrationToolset(
             null, null, null, null, null, null, null, null, null, null);
     assertThrows(JsonParseException.class, () -> toolset.getPathUrl(openApiSpec));
+  }
+
+  @Test
+  public void getTools_forConnection_multipleTools_fetchesConnectionDetailsOnceAndPreservesOrder()
+      throws Exception {
+    ApplicationIntegrationToolset toolset =
+        new ApplicationIntegrationToolset(
+            PROJECT,
+            LOCATION,
+            null,
+            null,
+            CONNECTION,
+            ImmutableMap.of(
+                "Issue",
+                ImmutableList.of("GET", "LIST", "CREATE"),
+                "User",
+                ImmutableList.of("UPDATE", "DELETE")),
+            null,
+            null,
+            "Jira",
+            "Tools for Jira",
+            mockHttpClient,
+            mockCredentialsHelper);
+
+    String connectionDetailsJson =
+        "{\"name\":\""
+            + CONNECTION
+            + "\",\"tlsServiceDirectory\":\"jira.example.com\",\"host\":\"1.2.3.4\"}";
+    String issueSchemaJson =
+        "{\"name\":\"op-issue\",\"done\":true,\"response\":{\"jsonSchema\":{},\"operations\":"
+            + "[\"GET\",\"LIST\",\"CREATE\"]}}";
+    String userSchemaJson =
+        "{\"name\":\"op-user\",\"done\":true,\"response\":{\"jsonSchema\":{},\"operations\":"
+            + "[\"UPDATE\",\"DELETE\"]}}";
+
+    stubHttpResponses(url -> {
+      if (url.endsWith("?view=BASIC")) {
+        return connectionDetailsJson;
+      }
+      if (url.endsWith("entityId=Issue")) {
+        return "{\"name\":\"op-issue\"}";
+      }
+      if (url.endsWith("/op-issue")) {
+        return issueSchemaJson;
+      }
+      if (url.endsWith("entityId=User")) {
+        return "{\"name\":\"op-user\"}";
+      }
+      if (url.endsWith("/op-user")) {
+        return userSchemaJson;
+      }
+      return null;
+    });
+
+    List<BaseTool> tools = toolset.getTools(null).toList().blockingGet();
+
+    assertThat(tools.stream().map(BaseTool::name).toList())
+        .containsExactly(
+            "Jira_get_issue",
+            "Jira_list_issue",
+            "Jira_create_issue",
+            "Jira_update_user",
+            "Jira_delete_user")
+        .inOrder();
+    verify(mockHttpClient, times(1))
+        .send(argThat(r -> r.uri().toString().endsWith("?view=BASIC")), any());
+    for (BaseTool tool : tools) {
+      Map<String, Object> args = new HashMap<>();
+      var unused = tool.runAsync(args, null);
+      assertThat(args)
+          .containsAtLeast(
+              "connectionName", CONNECTION,
+              "serviceName", "jira.example.com",
+              "host", "1.2.3.4");
+    }
+  }
+
+  @Test
+  public void getTools_forConnection_noOperations_skipsConnectionDetailsFetch() throws Exception {
+    ApplicationIntegrationToolset toolset =
+        new ApplicationIntegrationToolset(
+            PROJECT,
+            LOCATION,
+            null,
+            null,
+            CONNECTION,
+            ImmutableMap.of("Issue", ImmutableList.of()),
+            null,
+            null,
+            "Jira",
+            "Tools for Jira",
+            mockHttpClient,
+            mockCredentialsHelper);
+
+    stubHttpResponses(url -> {
+      if (url.endsWith("entityId=Issue")) {
+        return "{\"name\":\"op-issue\"}";
+      }
+      if (url.endsWith("/op-issue")) {
+        return "{\"name\":\"op-issue\",\"done\":true,\"response\":"
+            + "{\"jsonSchema\":{},\"operations\":[]}}";
+      }
+      return null;
+    });
+
+    List<BaseTool> tools = toolset.getTools(null).toList().blockingGet();
+
+    assertThat(tools).isEmpty();
+    verify(mockHttpClient, never())
+        .send(argThat(r -> r.uri().toString().endsWith("?view=BASIC")), any());
+  }
+
+  @Test
+  public void getTools_forIntegration_multiplePathsAndMethods_preservesOrderAndOperationIds()
+      throws Exception {
+    ApplicationIntegrationToolset toolset =
+        new ApplicationIntegrationToolset(
+            PROJECT,
+            LOCATION,
+            "test-integration",
+            ImmutableList.of("api_trigger/trigger-1"),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            mockHttpClient,
+            mockCredentialsHelper);
+
+    String innerSpec =
+        """
+        {
+          "paths": {
+            "/p1": {
+              "parameters": [{"name": "id"}],
+              "get": {"summary": "no operationId"},
+              "post": {"operationId": "op1"},
+              "put": {"operationId": "op2"}
+            },
+            "/p2": {"post": {"operationId": null}},
+            "/p3": {"post": {"operationId": ""}},
+            "/p4": {"post": {"operationId": 42}}
+          }
+        }
+        """;
+    String responseJson =
+        ApplicationIntegrationToolset.objectMapper.writeValueAsString(
+            ImmutableMap.of("openApiSpec", innerSpec));
+    stubHttpResponses(url -> url.endsWith(":generateOpenApiSpec") ? responseJson : null);
+
+    List<BaseTool> tools = toolset.getTools(null).toList().blockingGet();
+
+    assertThat(tools.stream().map(BaseTool::name).toList())
+        .containsExactly("op1", "null", "", "42")
+        .inOrder();
+  }
+
+  @Test
+  public void getTools_forIntegration_missingOperationId_emitsIOException() throws Exception {
+    ApplicationIntegrationToolset toolset =
+        new ApplicationIntegrationToolset(
+            PROJECT,
+            LOCATION,
+            "test-integration",
+            ImmutableList.of("api_trigger/trigger-1"),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            mockHttpClient,
+            mockCredentialsHelper);
+
+    String innerSpec = "{\"paths\":{\"/p1\":{\"get\":{\"summary\":\"missing\"}}}}";
+    String responseJson =
+        ApplicationIntegrationToolset.objectMapper.writeValueAsString(
+            ImmutableMap.of("openApiSpec", innerSpec));
+    stubHttpResponses(url -> url.endsWith(":generateOpenApiSpec") ? responseJson : null);
+
+    toolset
+        .getTools(null)
+        .test()
+        .assertError(throwable ->
+            throwable instanceof IOException
+                && Objects.equals(
+                    throwable.getMessage(), "Could not find operationId for pathUrl: /p1"));
+  }
+
+  @Test
+  public void getTools_forIntegration_invalidOpenApiSpecWrapper_emitsIllegalArgumentException()
+      throws Exception {
+    ApplicationIntegrationToolset toolset =
+        new ApplicationIntegrationToolset(
+            PROJECT,
+            LOCATION,
+            "test-integration",
+            ImmutableList.of("api_trigger/trigger-1"),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            mockHttpClient,
+            mockCredentialsHelper);
+
+    stubHttpResponses(
+        url -> url.endsWith(":generateOpenApiSpec") ? "{\"invalidKey\":\"value\"}" : null);
+
+    toolset
+        .getTools(null)
+        .test()
+        .assertError(throwable ->
+            throwable instanceof IllegalArgumentException
+                && Objects.equals(
+                    throwable.getMessage(),
+                    "Failed to get OpenApiSpec, please check the project and region for the"
+                        + " integration."));
+  }
+
+  private void stubHttpResponses(Function<String, String> bodyByUrl) throws Exception {
+    when(mockHttpClient.<String>send(any(HttpRequest.class), any()))
+        .thenAnswer(invocation -> {
+          HttpRequest request = invocation.getArgument(0);
+          String url = request.uri().toString();
+          String body = bodyByUrl.apply(url);
+          if (body == null) {
+            throw new AssertionError("Unexpected HTTP request URL: " + url);
+          }
+          @SuppressWarnings("unchecked")
+          HttpResponse<String> response = mock(HttpResponse.class);
+          when(response.statusCode()).thenReturn(200);
+          when(response.body()).thenReturn(body);
+          return response;
+        });
   }
 }
