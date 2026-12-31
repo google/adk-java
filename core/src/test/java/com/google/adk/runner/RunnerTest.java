@@ -83,6 +83,7 @@ import com.google.adk.sessions.ListEventsResponse;
 import com.google.adk.sessions.ListSessionsResponse;
 import com.google.adk.sessions.Session;
 import com.google.adk.sessions.SessionKey;
+import com.google.adk.sessions.State;
 import com.google.adk.summarizer.EventsCompactionConfig;
 import com.google.adk.telemetry.Tracing;
 import com.google.adk.testing.RecordingScheduler;
@@ -2918,6 +2919,77 @@ public final class RunnerTest {
             .blockingGet();
     assertThat(finalSession.state()).containsEntry("existing_key", "existing_value");
     assertThat(finalSession.state()).containsEntry("new_key", "new_value");
+  }
+
+  @Test
+  public void runAsync_noStateWrites_leavesSessionStateDeltaEmpty() {
+    ImmutableMap<String, Object> initialState = ImmutableMap.of("k1", "v1", "k2", "v2");
+    TestLlm streamingLlm =
+        createTestLlm(Flowable.just(partialTextResponse("part"), createTextLlmResponse("final")));
+    Runner streamingRunner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name("test")
+                    .rootAgent(createTestAgent(streamingLlm))
+                    .plugins(ImmutableList.of(plugin))
+                    .build())
+            .sessionService(new InMemorySessionService())
+            .build();
+    Session createdSession =
+        streamingRunner
+            .sessionService()
+            .createSession("test", "user", initialState, null)
+            .blockingGet();
+
+    List<Boolean> observedHasDelta = Collections.synchronizedList(new ArrayList<>());
+    List<Boolean> observedPartial = Collections.synchronizedList(new ArrayList<>());
+    AtomicReference<Session> capturedSession = new AtomicReference<>();
+    when(plugin.onEventCallback(any(), any()))
+        .thenAnswer(invocation -> {
+          InvocationContext context = invocation.getArgument(0);
+          Event event = invocation.getArgument(1);
+          capturedSession.set(context.session());
+          observedHasDelta.add(((State) context.session().state()).hasDelta());
+          observedPartial.add(event.partial().orElse(false));
+          return Maybe.empty();
+        });
+
+    List<Event> events =
+        streamingRunner
+            .runAsync("user", createdSession.id(), createContent("hi"))
+            .toList()
+            .blockingGet();
+
+    assertThat(events).hasSize(2);
+    assertThat(observedPartial).containsExactly(true, false).inOrder();
+    assertThat(observedHasDelta).containsExactly(false, false);
+    assertThat(capturedSession.get()).isNotNull();
+    assertThat(((State) capturedSession.get().state()).hasDelta()).isFalse();
+    assertThat(capturedSession.get().state()).containsExactlyEntriesIn(initialState);
+  }
+
+  @Test
+  public void runAsync_beforeRunCallbackEarlyExit_leavesSessionStateDeltaEmpty() {
+    ImmutableMap<String, Object> initialState = ImmutableMap.of("k1", "v1", "k2", "v2");
+    Session createdSession =
+        runner.sessionService().createSession("test", "user", initialState, null).blockingGet();
+
+    AtomicReference<Session> capturedSession = new AtomicReference<>();
+    when(plugin.beforeRunCallback(any()))
+        .thenAnswer(invocation -> {
+          InvocationContext context = invocation.getArgument(0);
+          capturedSession.set(context.session());
+          return Maybe.just(pluginContent);
+        });
+
+    List<Event> events =
+        runner.runAsync("user", createdSession.id(), createContent("hi")).toList().blockingGet();
+
+    assertThat(events).hasSize(1);
+    assertThat(capturedSession.get()).isNotNull();
+    assertThat(((State) capturedSession.get().state()).hasDelta()).isFalse();
+    assertThat(capturedSession.get().state()).containsExactlyEntriesIn(initialState);
   }
 
   @Test

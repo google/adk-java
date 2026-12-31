@@ -1120,12 +1120,17 @@ public class Runner {
 
     // If beforeRunCallback returns content, emit it and skip agent.
     Maybe<Event> beforeRunEvent = beforeRunEventFor(contextWithUpdatedSession);
+    Session initialSession = initialContext.session();
+    Runnable onEachPersisted =
+        updatedSession == initialSession || updatedSession.state() == initialSession.state()
+            ? null
+            : () -> copySessionStates(updatedSession, initialSession);
     return executeAgentPipeline(
             contextWithUpdatedSession,
             updatedSession,
             beforeRunEvent,
             // TODO: remove this hack after deprecating runAsync with Session.
-            () -> copySessionStates(updatedSession, initialContext.session()))
+            onEachPersisted)
         .compose(Tracing.withContext(capturedContext));
   }
 
