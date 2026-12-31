@@ -29,6 +29,7 @@ import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.Storage.BlobField;
 import com.google.cloud.storage.Storage.BlobListOption;
 import com.google.cloud.storage.StorageException;
 import com.google.common.base.VerifyException;
@@ -60,6 +61,7 @@ public class GcsArtifactServiceTest {
   private static final String SESSION_ID = "test-session";
   private static final String FILENAME = "test-file.txt";
   private static final String USER_FILENAME = "user:config.json";
+  private static final BlobListOption NAME_FIELD = BlobListOption.fields(BlobField.NAME);
 
   @Mock private Storage mockStorage;
   @Mock private Page<Blob> mockBlobPage;
@@ -71,7 +73,8 @@ public class GcsArtifactServiceTest {
   public void setUp() {
     MockitoAnnotations.openMocks(this);
     service = new GcsArtifactService(BUCKET_NAME, mockStorage);
-    when(mockStorage.list(eq(BUCKET_NAME), any(BlobListOption.class))).thenReturn(mockBlobPage);
+    when(mockStorage.list(eq(BUCKET_NAME), any(BlobListOption.class), eq(NAME_FIELD)))
+        .thenReturn(mockBlobPage);
   }
 
   @Test
@@ -84,7 +87,6 @@ public class GcsArtifactServiceTest {
     when(blob.getName()).thenReturn(name);
     when(blob.getContentType()).thenReturn(contentType);
     when(blob.getContent()).thenReturn(content);
-    when(blob.exists()).thenReturn(true);
     BlobId blobId = BlobId.of(BUCKET_NAME, name);
     when(blob.getBlobId()).thenReturn(blobId);
     when(blob.getBucket()).thenReturn(BUCKET_NAME);
@@ -191,6 +193,7 @@ public class GcsArtifactServiceTest {
     assertThat(actualDataOptional.get()).isEqualTo(new byte[] {1});
     assertThat(loadedArtifact.get().inlineData().get().mimeType()).hasValue("text/plain");
     verify(mockStorage).get(blobIdV0);
+    verify(blobV0, never()).exists();
   }
 
   @Test
@@ -228,6 +231,21 @@ public class GcsArtifactServiceTest {
   }
 
   @Test
+  public void load_deletedBetweenGetAndRead_returnsEmpty() {
+    String blobNameV0 = String.format("%s/%s/%s/%s/0", APP_NAME, USER_ID, SESSION_ID, FILENAME);
+    Blob blobV0 = mockBlob(blobNameV0, "text/plain", new byte[] {1});
+    BlobId blobIdV0 = BlobId.of(BUCKET_NAME, blobNameV0);
+    when(mockStorage.get(blobIdV0)).thenReturn(blobV0);
+    when(blobV0.getContent()).thenThrow(new StorageException(404, "Not found"));
+
+    Optional<Part> loadedArtifact =
+        asOptional(service.loadArtifact(APP_NAME, USER_ID, SESSION_ID, FILENAME, 0));
+
+    assertThat(loadedArtifact).isEmpty();
+    verify(blobV0, never()).exists();
+  }
+
+  @Test
   public void load_noVersionsExist_returnsEmpty() {
     when(mockBlobPage.iterateAll()).thenReturn(ImmutableList.of());
 
@@ -248,9 +266,10 @@ public class GcsArtifactServiceTest {
     // Mocking generic Page class requires unchecked suppression.
     @SuppressWarnings("unchecked")
     Page<Blob> mockUserPage = mock(Page.class);
-    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix)))
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix), NAME_FIELD))
         .thenReturn(mockSessionPage);
-    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(userPrefix))).thenReturn(mockUserPage);
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(userPrefix), NAME_FIELD))
+        .thenReturn(mockUserPage);
     when(mockSessionPage.iterateAll()).thenReturn(ImmutableList.of());
     when(mockUserPage.iterateAll()).thenReturn(ImmutableList.of());
 
@@ -279,9 +298,10 @@ public class GcsArtifactServiceTest {
     // Mocking generic Page class requires unchecked suppression.
     @SuppressWarnings("unchecked")
     Page<Blob> mockUserPage = mock(Page.class);
-    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix)))
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix), NAME_FIELD))
         .thenReturn(mockSessionPage);
-    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(userPrefix))).thenReturn(mockUserPage);
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(userPrefix), NAME_FIELD))
+        .thenReturn(mockUserPage);
     when(mockSessionPage.iterateAll()).thenReturn(Arrays.asList(blobS1V0, blobS1V1, blobS2V0));
     when(mockUserPage.iterateAll()).thenReturn(Collections.singletonList(blobU1V0));
 
@@ -324,6 +344,8 @@ public class GcsArtifactServiceTest {
         service.listVersions(APP_NAME, USER_ID, SESSION_ID, FILENAME).blockingGet();
 
     assertThat(versions).containsExactly(0, 1, 2).inOrder();
+    String expectedPrefix = String.format("%s/%s/%s/%s/", APP_NAME, USER_ID, SESSION_ID, FILENAME);
+    verify(mockStorage).list(BUCKET_NAME, BlobListOption.prefix(expectedPrefix), NAME_FIELD);
   }
 
   @Test
@@ -379,10 +401,54 @@ public class GcsArtifactServiceTest {
   @Test
   public void save_noInlineData_throwsException() {
     Part artifact = Part.builder().build(); // No inline data
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            service.saveArtifact(APP_NAME, USER_ID, SESSION_ID, FILENAME, artifact).blockingGet());
+    Single<Integer> result =
+        service.saveArtifact(APP_NAME, USER_ID, SESSION_ID, FILENAME, artifact);
+    verify(mockStorage, never()).list(any(), any(BlobListOption[].class));
+
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, result::blockingGet);
+
+    assertThat(thrown).hasMessageThat().isEqualTo("Saveable artifact must have inline data.");
+    verify(mockStorage, never()).list(any(), any(BlobListOption[].class));
+    verify(mockStorage, never()).create(any(BlobInfo.class), any(byte[].class));
+  }
+
+  @Test
+  public void save_missingInlineDataBytes_throwsWithoutListing() {
+    Part artifact =
+        Part.builder()
+            .inlineData(com.google.genai.types.Blob.builder().mimeType("text/plain").build())
+            .build();
+    Single<Integer> result =
+        service.saveArtifact(APP_NAME, USER_ID, SESSION_ID, FILENAME, artifact);
+    verify(mockStorage, never()).list(any(), any(BlobListOption[].class));
+
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, result::blockingGet);
+
+    assertThat(thrown).hasMessageThat().isEqualTo("Saveable artifact data must be non-empty.");
+    verify(mockStorage, never()).list(any(), any(BlobListOption[].class));
+    verify(mockStorage, never()).create(any(BlobInfo.class), any(byte[].class));
+  }
+
+  @Test
+  public void save_emptyByteArray_savesCorrectly() {
+    Part artifact = Part.fromBytes(new byte[0], "text/plain");
+    String expectedBlobName =
+        String.format("%s/%s/%s/%s/0", APP_NAME, USER_ID, SESSION_ID, FILENAME);
+    BlobId expectedBlobId = BlobId.of(BUCKET_NAME, expectedBlobName);
+    BlobInfo expectedBlobInfo =
+        BlobInfo.newBuilder(expectedBlobId).setContentType("text/plain").build();
+
+    when(mockBlobPage.iterateAll()).thenReturn(ImmutableList.of());
+    Blob savedBlob = mockBlob(expectedBlobName, "text/plain", new byte[0]);
+    when(mockStorage.create(eq(expectedBlobInfo), eq(new byte[0]))).thenReturn(savedBlob);
+
+    int version =
+        service.saveArtifact(APP_NAME, USER_ID, SESSION_ID, FILENAME, artifact).blockingGet();
+
+    assertThat(version).isEqualTo(0);
+    verify(mockStorage).create(eq(expectedBlobInfo), eq(new byte[0]));
   }
 
   @Test
@@ -413,7 +479,7 @@ public class GcsArtifactServiceTest {
   @Test
   public void list_sessionStorageException_throwsVerifyException() {
     String sessionPrefix = String.format("%s/%s/%s/", APP_NAME, USER_ID, SESSION_ID);
-    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix)))
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix), NAME_FIELD))
         .thenThrow(new StorageException(500, "Induced error"));
 
     assertThrows(
@@ -429,11 +495,11 @@ public class GcsArtifactServiceTest {
     // Mocking generic Page class requires unchecked suppression.
     @SuppressWarnings("unchecked")
     Page<Blob> mockSessionPage = mock(Page.class);
-    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix)))
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(sessionPrefix), NAME_FIELD))
         .thenReturn(mockSessionPage);
     when(mockSessionPage.iterateAll()).thenReturn(ImmutableList.of());
 
-    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(userPrefix)))
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(userPrefix), NAME_FIELD))
         .thenThrow(new StorageException(500, "Induced error"));
 
     assertThrows(
@@ -459,7 +525,7 @@ public class GcsArtifactServiceTest {
   public void listVersions_storageException_returnsEmptyList() {
     String prefix = String.format("%s/%s/%s/%s/", APP_NAME, USER_ID, SESSION_ID, FILENAME);
 
-    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(prefix)))
+    when(mockStorage.list(BUCKET_NAME, BlobListOption.prefix(prefix), NAME_FIELD))
         .thenThrow(new StorageException(500, "Induced error"));
 
     ImmutableList<Integer> versions =
@@ -471,7 +537,7 @@ public class GcsArtifactServiceTest {
   @Test
   public void save_listStorageException_propagates() {
     Part artifact = Part.fromBytes(new byte[] {4, 5}, "image/png");
-    when(mockStorage.list(eq(BUCKET_NAME), any(BlobListOption.class)))
+    when(mockStorage.list(eq(BUCKET_NAME), any(BlobListOption.class), eq(NAME_FIELD)))
         .thenThrow(new StorageException(500, "Induced error"));
 
     VerifyException thrown =
@@ -484,7 +550,7 @@ public class GcsArtifactServiceTest {
 
     // The cause is the whole point: an operator has to be able to see which call failed and why.
     assertThat(thrown).hasCauseThat().isInstanceOf(StorageException.class);
-    verify(mockStorage).list(eq(BUCKET_NAME), any(BlobListOption.class));
+    verify(mockStorage).list(eq(BUCKET_NAME), any(BlobListOption.class), eq(NAME_FIELD));
   }
 
   /**
@@ -495,7 +561,7 @@ public class GcsArtifactServiceTest {
   @Test
   public void save_listStorageException_doesNotWrite() {
     Part artifact = Part.fromBytes(new byte[] {4, 5}, "image/png");
-    when(mockStorage.list(eq(BUCKET_NAME), any(BlobListOption.class)))
+    when(mockStorage.list(eq(BUCKET_NAME), any(BlobListOption.class), eq(NAME_FIELD)))
         .thenThrow(new StorageException(500, "Induced error"));
 
     assertThrows(
@@ -504,7 +570,7 @@ public class GcsArtifactServiceTest {
             service.saveArtifact(APP_NAME, USER_ID, SESSION_ID, FILENAME, artifact).blockingGet());
 
     // Asserts the listing was reached, so this cannot pass by failing earlier for another reason.
-    verify(mockStorage).list(eq(BUCKET_NAME), any(BlobListOption.class));
+    verify(mockStorage).list(eq(BUCKET_NAME), any(BlobListOption.class), eq(NAME_FIELD));
     verify(mockStorage, never()).create(any(BlobInfo.class), any(byte[].class));
   }
 

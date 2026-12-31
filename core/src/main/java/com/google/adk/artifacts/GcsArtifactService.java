@@ -23,6 +23,7 @@ import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.Storage.BlobField;
 import com.google.cloud.storage.Storage.BlobListOption;
 import com.google.cloud.storage.StorageException;
 import com.google.common.base.Splitter;
@@ -42,6 +43,8 @@ import org.jspecify.annotations.Nullable;
 
 /** An artifact service implementation using Google Cloud Storage (GCS). */
 public final class GcsArtifactService implements BaseArtifactService {
+  private static final BlobListOption NAME_FIELD_OPTION = BlobListOption.fields(BlobField.NAME);
+
   private final String bucketName;
   private final Storage storageClient;
 
@@ -136,31 +139,27 @@ public final class GcsArtifactService implements BaseArtifactService {
       String appName, String userId, String sessionId, String filename, @Nullable Integer version) {
     return Optional.ofNullable(version)
         .map(Maybe::just)
-        .orElseGet(
-            () ->
-                listVersions(appName, userId, sessionId, filename)
-                    .flatMapMaybe(
-                        versions -> versions.isEmpty() ? Maybe.empty() : Maybe.just(max(versions))))
-        .flatMap(
-            versionToLoad ->
-                Maybe.fromCallable(
-                    () -> {
-                      String blobName =
-                          getBlobName(appName, userId, sessionId, filename, versionToLoad);
-                      BlobId blobId = BlobId.of(bucketName, blobName);
+        .orElseGet(() ->
+            listVersions(appName, userId, sessionId, filename)
+                .flatMapMaybe(
+                    versions -> versions.isEmpty() ? Maybe.empty() : Maybe.just(max(versions))))
+        .flatMap(versionToLoad ->
+            Maybe.fromCallable(() -> {
+              String blobName = getBlobName(appName, userId, sessionId, filename, versionToLoad);
+              BlobId blobId = BlobId.of(bucketName, blobName);
 
-                      try {
-                        Blob blob = storageClient.get(blobId);
-                        if (blob == null || !blob.exists()) {
-                          return null;
-                        }
-                        byte[] data = blob.getContent();
-                        String mimeType = blob.getContentType();
-                        return Part.fromBytes(data, mimeType);
-                      } catch (StorageException e) {
-                        return null;
-                      }
-                    }));
+              try {
+                Blob blob = storageClient.get(blobId);
+                if (blob == null) {
+                  return null;
+                }
+                byte[] data = blob.getContent();
+                String mimeType = blob.getContentType();
+                return Part.fromBytes(data, mimeType);
+              } catch (StorageException e) {
+                return null;
+              }
+            }));
   }
 
   /**
@@ -174,38 +173,41 @@ public final class GcsArtifactService implements BaseArtifactService {
   @Override
   public Single<ListArtifactsResponse> listArtifactKeys(
       String appName, String userId, String sessionId) {
-    return Single.fromCallable(
-        () -> {
-          Set<String> filenames = new HashSet<>();
+    return Single.fromCallable(() -> {
+      Set<String> filenames = new HashSet<>();
 
-          // List session-specific files
-          String sessionPrefix = String.format("%s/%s/%s/", appName, userId, sessionId);
-          try {
-            for (Blob blob :
-                storageClient.list(bucketName, BlobListOption.prefix(sessionPrefix)).iterateAll()) {
-              List<String> parts = Splitter.on('/').splitToList(blob.getName());
-              filenames.add(parts.get(3)); // appName/userId/sessionId/filename/version
-            }
-          } catch (StorageException e) {
-            throw new VerifyException("Failed to list session artifacts from GCS", e);
-          }
+      // List session-specific files
+      String sessionPrefix = String.format("%s/%s/%s/", appName, userId, sessionId);
+      try {
+        for (Blob blob :
+            storageClient
+                .list(bucketName, BlobListOption.prefix(sessionPrefix), NAME_FIELD_OPTION)
+                .iterateAll()) {
+          List<String> parts = Splitter.on('/').splitToList(blob.getName());
+          filenames.add(parts.get(3)); // appName/userId/sessionId/filename/version
+        }
+      } catch (StorageException e) {
+        throw new VerifyException("Failed to list session artifacts from GCS", e);
+      }
 
-          // List user-namespace files
-          String userPrefix = String.format("%s/%s/user/", appName, userId);
-          try {
-            for (Blob blob :
-                storageClient.list(bucketName, BlobListOption.prefix(userPrefix)).iterateAll()) {
-              List<String> parts = Splitter.on('/').splitToList(blob.getName());
-              filenames.add(parts.get(3)); // appName/userId/user/filename/version
-            }
-          } catch (StorageException e) {
-            throw new VerifyException("Failed to list user artifacts from GCS", e);
-          }
+      // List user-namespace files
+      String userPrefix = String.format("%s/%s/user/", appName, userId);
+      try {
+        for (Blob blob :
+            storageClient
+                .list(bucketName, BlobListOption.prefix(userPrefix), NAME_FIELD_OPTION)
+                .iterateAll()) {
+          List<String> parts = Splitter.on('/').splitToList(blob.getName());
+          filenames.add(parts.get(3)); // appName/userId/user/filename/version
+        }
+      } catch (StorageException e) {
+        throw new VerifyException("Failed to list user artifacts from GCS", e);
+      }
 
-          return ListArtifactsResponse.builder()
-              .filenames(ImmutableList.sortedCopyOf(filenames))
-              .build();
-        });
+      return ListArtifactsResponse.builder()
+          .filenames(ImmutableList.sortedCopyOf(filenames))
+          .build();
+    });
   }
 
   /**
@@ -305,42 +307,48 @@ public final class GcsArtifactService implements BaseArtifactService {
 
   private Single<SaveResult> saveArtifactAndReturnBlob(
       String appName, String userId, String sessionId, String filename, Part artifact) {
-    return Single.fromCallable(() -> versionsBeforeSaving(appName, userId, sessionId, filename))
+    return Single.fromCallable(() -> {
+          var unused = requireInlineData(artifact);
+          return versionsBeforeSaving(appName, userId, sessionId, filename);
+        })
         .map(versions -> versions.isEmpty() ? 0 : max(versions) + 1)
-        .flatMap(
-            nextVersion ->
-                Single.fromCallable(
-                    () -> {
-                      if (artifact.inlineData().isEmpty()) {
-                        throw new IllegalArgumentException(
-                            "Saveable artifact must have inline data.");
-                      }
+        .flatMap(nextVersion ->
+            Single.fromCallable(() -> {
+              com.google.genai.types.Blob inlineData = requireInlineData(artifact);
 
-                      String blobName =
-                          getBlobName(appName, userId, sessionId, filename, nextVersion);
-                      BlobId blobId = BlobId.of(bucketName, blobName);
+              String blobName = getBlobName(appName, userId, sessionId, filename, nextVersion);
+              BlobId blobId = BlobId.of(bucketName, blobName);
 
-                      BlobInfo blobInfo =
-                          BlobInfo.newBuilder(blobId)
-                              .setContentType(artifact.inlineData().get().mimeType().orElse(null))
-                              .build();
+              BlobInfo blobInfo =
+                  BlobInfo.newBuilder(blobId)
+                      .setContentType(inlineData.mimeType().orElse(null))
+                      .build();
 
-                      try {
-                        byte[] dataToSave =
-                            artifact
-                                .inlineData()
-                                .get()
-                                .data()
-                                .orElseThrow(
-                                    () ->
-                                        new IllegalArgumentException(
-                                            "Saveable artifact data must be non-empty."));
-                        Blob blob = storageClient.create(blobInfo, dataToSave);
-                        return SaveResult.create(blob, nextVersion);
-                      } catch (StorageException e) {
-                        throw new VerifyException("Failed to save artifact to GCS", e);
-                      }
-                    }));
+              try {
+                byte[] dataToSave = requireData(inlineData);
+                Blob blob = storageClient.create(blobInfo, dataToSave);
+                return SaveResult.create(blob, nextVersion);
+              } catch (StorageException e) {
+                throw new VerifyException("Failed to save artifact to GCS", e);
+              }
+            }));
+  }
+
+  private static com.google.genai.types.Blob requireInlineData(Part artifact) {
+    com.google.genai.types.Blob inlineData =
+        artifact
+            .inlineData()
+            .orElseThrow(
+                () -> new IllegalArgumentException("Saveable artifact must have inline data."));
+    var unused = requireData(inlineData);
+    return inlineData;
+  }
+
+  private static byte[] requireData(com.google.genai.types.Blob inlineData) {
+    return inlineData
+        .data()
+        .orElseThrow(
+            () -> new IllegalArgumentException("Saveable artifact data must be non-empty."));
   }
 
   /**
@@ -363,15 +371,16 @@ public final class GcsArtifactService implements BaseArtifactService {
       String appName, String userId, String sessionId, String filename) {
     String prefix = getBlobPrefix(appName, userId, sessionId, filename);
     return Streams.stream(
-            storageClient.list(bucketName, BlobListOption.prefix(prefix)).iterateAll())
+            storageClient
+                .list(bucketName, BlobListOption.prefix(prefix), NAME_FIELD_OPTION)
+                .iterateAll())
         .map(Blob::getName)
-        .map(
-            name -> {
-              int versionDelimiterIndex = name.lastIndexOf('/');
-              return versionDelimiterIndex != -1 && versionDelimiterIndex < name.length() - 1
-                  ? Optional.of(name.substring(versionDelimiterIndex + 1))
-                  : Optional.<String>empty();
-            })
+        .map(name -> {
+          int versionDelimiterIndex = name.lastIndexOf('/');
+          return versionDelimiterIndex != -1 && versionDelimiterIndex < name.length() - 1
+              ? Optional.of(name.substring(versionDelimiterIndex + 1))
+              : Optional.<String>empty();
+        })
         .flatMap(Optional::stream)
         .map(Integer::parseInt)
         .sorted()
