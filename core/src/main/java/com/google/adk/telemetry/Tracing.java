@@ -284,21 +284,51 @@ public class Tracing {
     }
   }
 
-  private static void setJsonAttribute(Span span, AttributeKey<String> key, Object value) {
-    if (!captureMessageContentInSpans) {
-      span.setAttribute(key, "{}");
-      return;
-    }
+  @CanIgnoreReturnValue
+  private static String writeJsonAttribute(Span span, AttributeKey<String> key, Object value) {
     try {
       String json =
           (value instanceof String stringValue)
               ? stringValue
               : JsonBaseModel.getMapper().writeValueAsString(value);
       span.setAttribute(key, json);
+      return json;
     } catch (JsonProcessingException | RuntimeException e) {
       log.warn("Failed to serialize {} to JSON", key.getKey(), e);
-      span.setAttribute(key, "{\"error\": \"serialization failed\"}");
+      String fallback = "{\"error\": \"serialization failed\"}";
+      span.setAttribute(key, fallback);
+      return fallback;
     }
+  }
+
+  private static void setJsonAttribute(Span span, AttributeKey<String> key, Object value) {
+    if (!captureMessageContentInSpans) {
+      span.setAttribute(key, "{}");
+      return;
+    }
+    writeJsonAttribute(span, key, value);
+  }
+
+  private static void setJsonAttribute(
+      Span span, AttributeKey<String> key, Supplier<Object> valueSupplier) {
+    if (!captureMessageContentInSpans) {
+      span.setAttribute(key, "{}");
+      return;
+    }
+    writeJsonAttribute(span, key, valueSupplier.get());
+  }
+
+  private static @Nullable String setLlmRequestAttribute(
+      Span span, LlmRequest llmRequest, @Nullable String cachedSerializedRequest) {
+    if (!captureMessageContentInSpans) {
+      span.setAttribute(ADK_LLM_REQUEST, "{}");
+      return null;
+    }
+    Object value =
+        cachedSerializedRequest != null
+            ? cachedSerializedRequest
+            : buildLlmRequestForTrace(llmRequest);
+    return writeJsonAttribute(span, ADK_LLM_REQUEST, value);
   }
 
   /** Sets the OpenTelemetry instance to be used for tracing. This is for testing purposes only. */
@@ -322,6 +352,9 @@ public class Tracing {
    */
   public static void traceAgentInvocation(
       Span span, String agentName, String agentDescription, InvocationContext invocationContext) {
+    if (!span.isRecording()) {
+      return;
+    }
     span.setAttribute(GEN_AI_OPERATION_NAME, INVOKE_AGENT_OPERATION);
     span.setAttribute(GEN_AI_AGENT_DESCRIPTION, agentDescription);
     span.setAttribute(GEN_AI_AGENT_NAME, agentName);
@@ -366,6 +399,9 @@ public class Tracing {
       @Nullable Event functionResponseEvent,
       @Nullable Throwable error,
       @Nullable String agentName) {
+    if (!span.isRecording()) {
+      return;
+    }
     span.setAttribute(GEN_AI_OPERATION_NAME, EXECUTE_TOOL_OPERATION);
     if (agentName != null) {
       span.setAttribute(GEN_AI_AGENT_NAME, agentName);
@@ -390,9 +426,12 @@ public class Tracing {
         }
       }
       span.setAttribute(GEN_AI_TOOL_CALL_ID, toolCallId);
-      Object finalToolResponse =
-          (toolResponse instanceof Map) ? toolResponse : ImmutableMap.of("result", toolResponse);
-      setJsonAttribute(span, ADK_TOOL_RESPONSE, finalToolResponse);
+      if (toolResponse instanceof Map) {
+        setJsonAttribute(span, ADK_TOOL_RESPONSE, toolResponse);
+      } else {
+        Object responseValue = toolResponse;
+        setJsonAttribute(span, ADK_TOOL_RESPONSE, () -> ImmutableMap.of("result", responseValue));
+      }
     } else {
       // Set placeholder if no response event is available (e.g., due to an error)
       span.setAttribute(GEN_AI_TOOL_CALL_ID, "<not specified>");
@@ -452,13 +491,44 @@ public class Tracing {
       LlmRequest llmRequest,
       LlmResponse llmResponse,
       @Nullable Exception error) {
+    traceCallLlm(span, invocationContext, eventId, llmRequest, llmResponse, error, null);
+  }
+
+  /**
+   * Traces a call to the LLM, reusing {@code cachedSerializedRequest} when non-null and message
+   * content capture is enabled. For internal ADK use only.
+   *
+   * @param span Span on which attributes are set.
+   * @param invocationContext The invocation context.
+   * @param eventId The ID of the event associated with this LLM call/response.
+   * @param llmRequest The LLM request object.
+   * @param llmResponse The LLM response object.
+   * @param error The exception thrown during the call, if any.
+   * @param cachedSerializedRequest Serialized JSON for {@code llmRequest} from an earlier call on
+   *     the same span, or {@code null} to serialize on demand.
+   * @return The serialized request JSON when {@code span} is recording and content capture is
+   *     enabled, or {@code null} otherwise.
+   */
+  @Experimental
+  @CanIgnoreReturnValue
+  public static @Nullable String traceCallLlm(
+      Span span,
+      InvocationContext invocationContext,
+      String eventId,
+      LlmRequest llmRequest,
+      LlmResponse llmResponse,
+      @Nullable Exception error,
+      @Nullable String cachedSerializedRequest) {
+    if (!span.isRecording()) {
+      return null;
+    }
     span.setAttribute(GEN_AI_SYSTEM, "gcp.vertex.agent");
     span.setAttribute(GEN_AI_OPERATION_NAME, CALL_LLM_OPERATION);
     llmRequest.model().ifPresent(modelName -> span.setAttribute(GEN_AI_REQUEST_MODEL, modelName));
 
     setInvocationAttributes(span, invocationContext, eventId);
 
-    setJsonAttribute(span, ADK_LLM_REQUEST, buildLlmRequestForTrace(llmRequest));
+    String serializedRequest = setLlmRequestAttribute(span, llmRequest, cachedSerializedRequest);
     setJsonAttribute(span, ADK_LLM_RESPONSE, llmResponse);
 
     if (error != null) {
@@ -496,6 +566,7 @@ public class Tracing {
     reportedFinishReason(llmResponse)
         .ifPresent(
             reason -> span.setAttribute(GEN_AI_RESPONSE_FINISH_REASONS, ImmutableList.of(reason)));
+    return serializedRequest;
   }
 
   /**
@@ -543,26 +614,29 @@ public class Tracing {
                   .spanBuilder((GENERATE_CONTENT_OPERATION + " " + model).trim())
                   .setParent(callLlmContext)
                   .startSpan();
-          span.setAttribute(GEN_AI_SYSTEM, genAiSystemName(model));
-          span.setAttribute(GEN_AI_OPERATION_NAME, GENERATE_CONTENT_OPERATION);
-          span.setAttribute(GEN_AI_REQUEST_MODEL, model);
-          llmRequest
-              .config()
-              .ifPresent(config -> {
-                config
-                    .topP()
-                    .ifPresent(topP -> span.setAttribute(GEN_AI_REQUEST_TOP_P, exactDouble(topP)));
-                config
-                    .maxOutputTokens()
-                    .ifPresent(
-                        tokens -> span.setAttribute(GEN_AI_REQUEST_MAX_TOKENS, (long) tokens));
-              });
-          span.setAttribute(GEN_AI_AGENT_NAME, invocationContext.agent().name());
-          if (invocationContext.session() != null) {
-            span.setAttribute(GEN_AI_CONVERSATION_ID, invocationContext.session().id());
+          if (span.isRecording()) {
+            span.setAttribute(GEN_AI_SYSTEM, genAiSystemName(model));
+            span.setAttribute(GEN_AI_OPERATION_NAME, GENERATE_CONTENT_OPERATION);
+            span.setAttribute(GEN_AI_REQUEST_MODEL, model);
+            llmRequest
+                .config()
+                .ifPresent(config -> {
+                  config
+                      .topP()
+                      .ifPresent(
+                          topP -> span.setAttribute(GEN_AI_REQUEST_TOP_P, exactDouble(topP)));
+                  config
+                      .maxOutputTokens()
+                      .ifPresent(
+                          tokens -> span.setAttribute(GEN_AI_REQUEST_MAX_TOKENS, (long) tokens));
+                });
+            span.setAttribute(GEN_AI_AGENT_NAME, invocationContext.agent().name());
+            if (invocationContext.session() != null) {
+              span.setAttribute(GEN_AI_CONVERSATION_ID, invocationContext.session().id());
+            }
+            span.setAttribute(ADK_EVENT_ID, eventId);
+            span.setAttribute(ADK_INVOCATION_ID, invocationContext.invocationId());
           }
-          span.setAttribute(ADK_EVENT_ID, eventId);
-          span.setAttribute(ADK_INVOCATION_ID, invocationContext.invocationId());
           AtomicBoolean ended = new AtomicBoolean();
           Runnable end =
               () -> {
@@ -579,17 +653,22 @@ public class Tracing {
                 if (ended.get() || response.partial().orElse(false)) {
                   return;
                 }
-                response.usageMetadata().ifPresent(usage -> recordTokenUsage(span, usage));
-                // The model the response names, else the requested one, as in Python ADK.
-                span.setAttribute(GEN_AI_RESPONSE_MODEL, response.modelVersion().orElse(model));
+                boolean recording = span.isRecording();
+                if (recording) {
+                  response.usageMetadata().ifPresent(usage -> recordTokenUsage(span, usage));
+                  // The model the response names, else the requested one, as in Python ADK.
+                  span.setAttribute(GEN_AI_RESPONSE_MODEL, response.modelVersion().orElse(model));
+                }
                 reportedFinishReason(response)
                     .ifPresent(reason -> {
-                      span.setAttribute(GEN_AI_RESPONSE_FINISH_REASONS, ImmutableList.of(reason));
+                      if (recording) {
+                        span.setAttribute(GEN_AI_RESPONSE_FINISH_REASONS, ImmutableList.of(reason));
+                      }
                       end.run();
                     });
               })
               .doOnError(error -> {
-                if (!ended.get()) {
+                if (!ended.get() && span.isRecording()) {
                   recordFailure(span, error, failureDescription(error));
                 }
                 end.run();
@@ -684,6 +763,9 @@ public class Tracing {
    */
   public static void traceSendData(
       Span span, InvocationContext invocationContext, String eventId, List<Content> data) {
+    if (!span.isRecording()) {
+      return;
+    }
     if (!span.getSpanContext().isValid()) {
       log.trace("traceSendData: No valid span in current context.");
       return;
@@ -691,11 +773,13 @@ public class Tracing {
     setInvocationAttributes(span, invocationContext, eventId);
     span.setAttribute(GEN_AI_OPERATION_NAME, SEND_DATA_OPERATION);
 
-    ImmutableList<Content> safeData =
-        Optional.ofNullable(data).orElse(ImmutableList.of()).stream()
-            .filter(Objects::nonNull)
-            .collect(toImmutableList());
-    setJsonAttribute(span, ADK_DATA, safeData);
+    setJsonAttribute(
+        span,
+        ADK_DATA,
+        () ->
+            Optional.ofNullable(data).orElse(ImmutableList.of()).stream()
+                .filter(Objects::nonNull)
+                .collect(toImmutableList()));
   }
 
   /**
@@ -709,6 +793,9 @@ public class Tracing {
    */
   public static void traceMergedToolCalls(
       Span span, String responseEventId, Event functionResponseEvent) {
+    if (!span.isRecording()) {
+      return;
+    }
     if (!span.getSpanContext().isValid()) {
       log.trace("traceMergedToolCalls: No valid span in current context.");
       return;
@@ -1094,86 +1181,74 @@ public class Tracing {
       return new TracingObserver<>(context, null, null, null, observer);
     }
 
-    private void runInContext(Runnable action) {
+    @Override
+    public void onSubscribe(Subscription s) {
       try (Scope scope = context.makeCurrent()) {
-        action.run();
+        if (subscriber != null) {
+          subscriber.onSubscribe(s);
+        }
       }
     }
 
     @Override
-    public void onSubscribe(Subscription s) {
-      runInContext(
-          () -> {
-            if (subscriber != null) {
-              subscriber.onSubscribe(s);
-            }
-          });
-    }
-
-    @Override
     public void onSubscribe(Disposable d) {
-      runInContext(
-          () -> {
-            if (singleObserver != null) {
-              singleObserver.onSubscribe(d);
-            } else if (maybeObserver != null) {
-              maybeObserver.onSubscribe(d);
-            } else if (completableObserver != null) {
-              completableObserver.onSubscribe(d);
-            }
-          });
+      try (Scope scope = context.makeCurrent()) {
+        if (singleObserver != null) {
+          singleObserver.onSubscribe(d);
+        } else if (maybeObserver != null) {
+          maybeObserver.onSubscribe(d);
+        } else if (completableObserver != null) {
+          completableObserver.onSubscribe(d);
+        }
+      }
     }
 
     @Override
     public void onNext(T t) {
-      runInContext(
-          () -> {
-            if (subscriber != null) {
-              subscriber.onNext(t);
-            }
-          });
+      try (Scope scope = context.makeCurrent()) {
+        if (subscriber != null) {
+          subscriber.onNext(t);
+        }
+      }
     }
 
     @Override
     public void onSuccess(T t) {
-      runInContext(
-          () -> {
-            if (singleObserver != null) {
-              singleObserver.onSuccess(t);
-            } else if (maybeObserver != null) {
-              maybeObserver.onSuccess(t);
-            }
-          });
+      try (Scope scope = context.makeCurrent()) {
+        if (singleObserver != null) {
+          singleObserver.onSuccess(t);
+        } else if (maybeObserver != null) {
+          maybeObserver.onSuccess(t);
+        }
+      }
     }
 
     @Override
     public void onError(Throwable t) {
-      runInContext(
-          () -> {
-            if (subscriber != null) {
-              subscriber.onError(t);
-            } else if (singleObserver != null) {
-              singleObserver.onError(t);
-            } else if (maybeObserver != null) {
-              maybeObserver.onError(t);
-            } else if (completableObserver != null) {
-              completableObserver.onError(t);
-            }
-          });
+      try (Scope scope = context.makeCurrent()) {
+        if (subscriber != null) {
+          subscriber.onError(t);
+        } else if (singleObserver != null) {
+          singleObserver.onError(t);
+        } else if (maybeObserver != null) {
+          maybeObserver.onError(t);
+        } else if (completableObserver != null) {
+          completableObserver.onError(t);
+        }
+      }
     }
 
     @Override
     public void onComplete() {
-      runInContext(
-          () -> {
-            if (subscriber != null) {
-              subscriber.onComplete();
-            } else if (maybeObserver != null) {
-              maybeObserver.onComplete();
-            } else if (completableObserver != null) {
-              completableObserver.onComplete();
-            }
-          });
+      try (Scope scope = context.makeCurrent()) {
+        if (subscriber != null) {
+          subscriber.onComplete();
+        } else if (maybeObserver != null) {
+          maybeObserver.onComplete();
+        } else if (completableObserver != null) {
+          completableObserver.onComplete();
+        }
+      }
     }
   }
 }
