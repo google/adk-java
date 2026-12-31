@@ -56,6 +56,128 @@ public final class InMemorySessionServiceTest {
   }
 
   @Test
+  public void readMisses_doNotAllocateInternalMaps() throws Exception {
+    InMemorySessionService service = new InMemorySessionService();
+
+    Object unused = service.getSession("app", "user", "missing", Optional.empty()).blockingGet();
+    unused = service.listSessions("app", "user").blockingGet();
+    unused = service.listEvents("app", "user", "missing").blockingGet();
+
+    assertThat(getInternalMap(service, "sessions")).isEmpty();
+    assertThat(getInternalMap(service, "appState")).isEmpty();
+    assertThat(getInternalMap(service, "userState")).isEmpty();
+
+    Session session = service.createSession("app", "user-1").blockingGet();
+    unused = service.getSession("app", "user-2", "missing", Optional.empty()).blockingGet();
+    unused = service.listSessions("app", "user-2").blockingGet();
+    unused = service.listEvents("app", "user-2", "missing").blockingGet();
+    unused = service.getSession("app", "user-1", "missing", Optional.empty()).blockingGet();
+    unused = service.listEvents("app", "user-1", "missing").blockingGet();
+
+    Map<?, ?> users = (Map<?, ?>) getInternalMap(service, "sessions").get("app");
+    assertThat(users.keySet()).containsExactly("user-1");
+    assertThat(((Map<?, ?>) users.get("user-1")).keySet()).containsExactly(session.id());
+    assertThat(getInternalMap(service, "appState")).isEmpty();
+    assertThat(getInternalMap(service, "userState")).isEmpty();
+  }
+
+  @Test
+  public void sessionLifecycleWithoutGlobalState_doesNotAllocateStateMaps() throws Exception {
+    InMemorySessionService service = new InMemorySessionService();
+    Session session = service.createSession("app", "user").blockingGet();
+    Object unused =
+        service.appendEvent(session, stateEvent(Map.of("local", "value"))).blockingGet();
+    unused = service.getSession("app", "user", session.id(), Optional.empty()).blockingGet();
+    unused = service.listSessions("app", "user").blockingGet();
+    unused = service.listEvents("app", "user", session.id()).blockingGet();
+    service.deleteSession("app", "user", session.id()).blockingAwait();
+    unused = service.getSession("app", "user", session.id(), Optional.empty()).blockingGet();
+
+    assertThat(getInternalMap(service, "sessions")).isEmpty();
+    assertThat(getInternalMap(service, "appState")).isEmpty();
+    assertThat(getInternalMap(service, "userState")).isEmpty();
+  }
+
+  @Test
+  public void appendEvent_removeAbsentGlobalState_doesNotAllocateStateMaps() throws Exception {
+    InMemorySessionService service = new InMemorySessionService();
+    Session first = service.createSession("app", "user-1").blockingGet();
+    var unused =
+        service
+            .appendEvent(
+                first,
+                stateEvent(
+                    Map.of(
+                        State.APP_PREFIX + "missing",
+                        State.REMOVED,
+                        State.USER_PREFIX + "missing",
+                        State.REMOVED)))
+            .blockingGet();
+
+    assertThat(getInternalMap(service, "appState")).isEmpty();
+    assertThat(getInternalMap(service, "userState")).isEmpty();
+
+    unused =
+        service
+            .appendEvent(
+                first,
+                stateEvent(
+                    Map.of(State.APP_PREFIX + "k", "shared", State.USER_PREFIX + "k", "private")))
+            .blockingGet();
+    Session second = service.createSession("app", "user-2").blockingGet();
+    unused =
+        service
+            .appendEvent(second, stateEvent(Map.of(State.USER_PREFIX + "missing", State.REMOVED)))
+            .blockingGet();
+
+    Map<?, ?> users = (Map<?, ?>) getInternalMap(service, "userState").get("app");
+    assertThat(users).containsExactly("user-1", Map.of("k", "private"));
+    assertThat(second.state()).containsExactly(State.APP_PREFIX + "k", "shared");
+  }
+
+  @Test
+  public void appendEvent_removeExistingGlobalState_removesKeyWithoutAffectingSiblings() {
+    InMemorySessionService service = new InMemorySessionService();
+    Session session = service.createSession("app", "user").blockingGet();
+    String app1 = State.APP_PREFIX + "k1";
+    String app2 = State.APP_PREFIX + "k2";
+    String user1 = State.USER_PREFIX + "k1";
+    String user2 = State.USER_PREFIX + "k2";
+    var unused =
+        service
+            .appendEvent(
+                session, stateEvent(Map.of(app1, "a1", app2, "a2", user1, "u1", user2, "u2")))
+            .blockingGet();
+    unused =
+        service
+            .appendEvent(session, stateEvent(Map.of(app1, State.REMOVED, user1, State.REMOVED)))
+            .blockingGet();
+
+    Session retrieved =
+        service.getSession("app", "user", session.id(), Optional.empty()).blockingGet();
+    assertThat(retrieved.state()).containsExactly(app2, "a2", user2, "u2");
+    Session fresh = service.createSession("app", "user").blockingGet();
+    assertThat(fresh.state()).containsExactly(app2, "a2", user2, "u2");
+
+    unused =
+        service
+            .appendEvent(session, stateEvent(Map.of(app2, State.REMOVED, user2, State.REMOVED)))
+            .blockingGet();
+    assertThat(service.createSession("app", "user").blockingGet().state()).isEmpty();
+  }
+
+  private static Event stateEvent(Map<String, Object> delta) {
+    return Event.builder().actions(EventActions.builder().stateDelta(delta).build()).build();
+  }
+
+  private static Map<?, ?> getInternalMap(InMemorySessionService service, String name)
+      throws ReflectiveOperationException {
+    Field field = InMemorySessionService.class.getDeclaredField(name);
+    field.setAccessible(true);
+    return (Map<?, ?>) field.get(service);
+  }
+
+  @Test
   public void lifecycle_createSession() {
     InMemorySessionService sessionService = new InMemorySessionService();
 

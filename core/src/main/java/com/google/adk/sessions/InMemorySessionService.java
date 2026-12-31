@@ -191,11 +191,7 @@ public final class InMemorySessionService implements BaseSessionService {
     Objects.requireNonNull(sessionId, "sessionId cannot be null");
     Objects.requireNonNull(configOpt, "configOpt cannot be null");
 
-    Session storedSession =
-        sessions
-            .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-            .computeIfAbsent(userId, unused -> new ConcurrentHashMap<>())
-            .get(sessionId);
+    Session storedSession = findSession(appName, userId, sessionId);
 
     if (storedSession == null) {
       return Maybe.empty();
@@ -236,8 +232,7 @@ public final class InMemorySessionService implements BaseSessionService {
     Objects.requireNonNull(appName, "appName cannot be null");
     Objects.requireNonNull(userId, "userId cannot be null");
 
-    Map<String, Session> userSessionsMap =
-        sessions.computeIfAbsent(appName, unused -> new ConcurrentHashMap<>()).get(userId);
+    Map<String, Session> userSessionsMap = findUserSessions(appName, userId);
 
     if (userSessionsMap == null || userSessionsMap.isEmpty()) {
       return Single.just(ListSessionsResponse.builder().build());
@@ -279,11 +274,7 @@ public final class InMemorySessionService implements BaseSessionService {
     Objects.requireNonNull(userId, "userId cannot be null");
     Objects.requireNonNull(sessionId, "sessionId cannot be null");
 
-    Session storedSession =
-        sessions
-            .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-            .computeIfAbsent(userId, unused -> new ConcurrentHashMap<>())
-            .get(sessionId);
+    Session storedSession = findSession(appName, userId, sessionId);
 
     if (storedSession == null) {
       return Single.just(ListEventsResponse.builder().build());
@@ -311,40 +302,40 @@ public final class InMemorySessionService implements BaseSessionService {
     if (actions != null) {
       Map<String, Object> stateDelta = actions.stateDelta();
       if (stateDelta != null && !stateDelta.isEmpty()) {
-        stateDelta.forEach(
-            (key, value) -> {
-              if (key.startsWith(State.APP_PREFIX)) {
-                String appStateKey = key.substring(State.APP_PREFIX.length());
-                if (value == State.REMOVED) {
-                  appState
-                      .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-                      .remove(appStateKey);
-                } else {
-                  appState
-                      .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-                      .put(appStateKey, value);
-                }
-              } else if (key.startsWith(State.USER_PREFIX)) {
-                String userStateKey = key.substring(State.USER_PREFIX.length());
-                if (value == State.REMOVED) {
-                  userState
-                      .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-                      .computeIfAbsent(userId, unused -> new ConcurrentHashMap<>())
-                      .remove(userStateKey);
-                } else {
-                  userState
-                      .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-                      .computeIfAbsent(userId, unused -> new ConcurrentHashMap<>())
-                      .put(userStateKey, value);
-                }
-              } else {
-                if (value == State.REMOVED) {
-                  session.state().remove(key);
-                } else {
-                  session.state().put(key, value);
-                }
+        stateDelta.forEach((key, value) -> {
+          if (key.startsWith(State.APP_PREFIX)) {
+            String appStateKey = key.substring(State.APP_PREFIX.length());
+            if (value == State.REMOVED) {
+              ConcurrentMap<String, Object> currentAppState = appState.get(appName);
+              if (currentAppState != null) {
+                currentAppState.remove(appStateKey);
               }
-            });
+            } else {
+              appState
+                  .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
+                  .put(appStateKey, value);
+            }
+          } else if (key.startsWith(State.USER_PREFIX)) {
+            String userStateKey = key.substring(State.USER_PREFIX.length());
+            if (value == State.REMOVED) {
+              ConcurrentMap<String, Object> currentUserState = findUserState(appName, userId);
+              if (currentUserState != null) {
+                currentUserState.remove(userStateKey);
+              }
+            } else {
+              userState
+                  .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
+                  .computeIfAbsent(userId, unused -> new ConcurrentHashMap<>())
+                  .put(userStateKey, value);
+            }
+          } else {
+            if (value == State.REMOVED) {
+              session.state().remove(key);
+            } else {
+              session.state().put(key, value);
+            }
+          }
+        });
       }
     }
 
@@ -399,14 +390,15 @@ public final class InMemorySessionService implements BaseSessionService {
     Map<String, Object> sessionState = session.state();
 
     // Merge App State directly into the session's state map
-    appState
-        .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-        .forEach((key, value) -> sessionState.put(State.APP_PREFIX + key, value));
+    ConcurrentMap<String, Object> currentAppState = appState.get(appName);
+    if (currentAppState != null) {
+      currentAppState.forEach((key, value) -> sessionState.put(State.APP_PREFIX + key, value));
+    }
 
-    userState
-        .computeIfAbsent(appName, unused -> new ConcurrentHashMap<>())
-        .computeIfAbsent(userId, unused -> new ConcurrentHashMap<>())
-        .forEach((key, value) -> sessionState.put(State.USER_PREFIX + key, value));
+    ConcurrentMap<String, Object> currentUserState = findUserState(appName, userId);
+    if (currentUserState != null) {
+      currentUserState.forEach((key, value) -> sessionState.put(State.USER_PREFIX + key, value));
+    }
 
     return session;
   }
@@ -429,5 +421,20 @@ public final class InMemorySessionService implements BaseSessionService {
         .peek(Session::clearEvents)
         .map(s -> mergeWithGlobalState(appName, userId, s))
         .collect(toCollection(ArrayList::new));
+  }
+
+  private @Nullable ConcurrentMap<String, Session> findUserSessions(String appName, String userId) {
+    ConcurrentMap<String, ConcurrentMap<String, Session>> appSessions = sessions.get(appName);
+    return appSessions != null ? appSessions.get(userId) : null;
+  }
+
+  private @Nullable Session findSession(String appName, String userId, String sessionId) {
+    ConcurrentMap<String, Session> userSessions = findUserSessions(appName, userId);
+    return userSessions != null ? userSessions.get(sessionId) : null;
+  }
+
+  private @Nullable ConcurrentMap<String, Object> findUserState(String appName, String userId) {
+    ConcurrentMap<String, ConcurrentMap<String, Object>> appUserState = userState.get(appName);
+    return appUserState != null ? appUserState.get(userId) : null;
   }
 }
