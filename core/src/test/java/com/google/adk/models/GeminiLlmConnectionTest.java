@@ -19,6 +19,12 @@ package com.google.adk.models;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.LlmAgent;
@@ -55,6 +61,7 @@ import com.google.genai.types.SearchEntryPoint;
 import com.google.genai.types.Transcription;
 import com.google.genai.types.UsageMetadata;
 import io.reactivex.rxjava3.observers.TestObserver;
+import io.reactivex.rxjava3.plugins.RxJavaPlugins;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -62,6 +69,10 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -809,6 +820,289 @@ public final class GeminiLlmConnectionTest {
     subscriber.assertNoErrors();
     // completeReceive leaves the transport to close itself, so no close() is issued on this path.
     assertThat(transport.closeCount.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void receive_matchesConvertToServerResponseAcrossMessageTypes() throws Exception {
+    // Pre-3.0 model so inputArrivesInFull is false, matching convertAllResponses's default.
+    CapturingTransport transport = new CapturingTransport();
+    GeminiLlmConnection connection =
+        new GeminiLlmConnection(
+            "gemini-live-2.5-flash-native-audio", CompletableFuture.completedFuture(transport));
+    TestSubscriber<LlmResponse> subscriber = connection.receive().test();
+    Consumer<LiveServerMessage> onMessage = transport.awaitReady(connection);
+
+    GroundingMetadata grounding = GroundingMetadata.builder().webSearchQueries("weather").build();
+    UsageMetadata usageMetadata =
+        UsageMetadata.builder()
+            .promptTokenCount(10)
+            .responseTokenCount(20)
+            .totalTokenCount(30)
+            .build();
+    LiveServerMessage[] messages = {
+      serverContent(
+          LiveServerContent.builder()
+              .modelTurn(modelContent(Part.fromText("Check")))
+              .groundingMetadata(grounding)),
+      serverContent(
+          LiveServerContent.builder()
+              .inputTranscription(chunk("Hi"))
+              .outputTranscription(chunk("Checking"))),
+      LiveServerMessage.builder()
+          .serverContent(
+              LiveServerContent.builder().modelTurn(modelContent(Part.fromText("ing"))).build())
+          .toolCall(
+              LiveServerToolCall.builder()
+                  .functionCalls(ImmutableList.of(FunctionCall.builder().name("lookup").build()))
+                  .build())
+          .usageMetadata(usageMetadata)
+          .build(),
+      LiveServerMessage.builder()
+          .toolCallCancellation(LiveServerToolCallCancellation.builder().build())
+          .build(),
+      LiveServerMessage.builder().setupComplete(LiveServerSetupComplete.builder().build()).build(),
+      LiveServerMessage.builder().build(),
+    };
+
+    for (LiveServerMessage message : messages) {
+      onMessage.accept(message);
+    }
+    connection.close();
+
+    subscriber.assertNoErrors();
+    subscriber.assertComplete();
+    List<LlmResponse> actual = subscriber.values();
+    assertThat(actual).containsExactlyElementsIn(convertAllResponses(messages)).inOrder();
+    // Assert exact order and content directly so multi-field regressions cannot hide behind parity.
+    assertThat(describe(actual))
+        .containsExactly(
+            "partial text:Check",
+            "partial input:Hi",
+            "partial output:Checking",
+            "partial text:ing",
+            "finished input:Hi",
+            "finished output:Checking",
+            "text:Checking",
+            "call:lookup",
+            "",
+            "")
+        .inOrder();
+    assertThat(actual.get(0).groundingMetadata()).hasValue(grounding);
+    assertThat(actual.get(6).groundingMetadata()).hasValue(grounding);
+    assertThat(actual.get(8).usageMetadata())
+        .hasValue(
+            GenerateContentResponseUsageMetadata.builder()
+                .promptTokenCount(10)
+                .candidatesTokenCount(20)
+                .totalTokenCount(30)
+                .build());
+    assertThat(actual.get(8).errorMessage()).isEmpty();
+    assertThat(actual.get(9).usageMetadata()).isEmpty();
+    assertThat(actual.get(9).errorCode()).isPresent();
+    assertThat(actual.get(9).errorMessage()).hasValue("Received unknown server message.");
+  }
+
+  @Test
+  public void receive_nonFatalConversionError_emitsOnErrorAndStopsMessage() throws Exception {
+    CapturingTransport transport = new CapturingTransport();
+    GeminiLlmConnection connection =
+        new GeminiLlmConnection(
+            "gemini-live-2.5-flash-native-audio", CompletableFuture.completedFuture(transport));
+    TestSubscriber<LlmResponse> subscriber = connection.receive().test();
+    Consumer<LiveServerMessage> onMessage = transport.awaitReady(connection);
+
+    IllegalStateException boom = new IllegalStateException("boom");
+    LiveServerMessage message = mock(LiveServerMessage.class);
+    when(message.serverContent())
+        .thenReturn(
+            Optional.of(
+                LiveServerContent.builder()
+                    .modelTurn(modelContent(Part.fromText("before")))
+                    .build()));
+    when(message.toolCall()).thenThrow(boom);
+    when(message.usageMetadata())
+        .thenReturn(Optional.of(UsageMetadata.builder().totalTokenCount(5).build()));
+
+    onMessage.accept(message);
+
+    assertThat(describe(subscriber.values())).containsExactly("partial text:before");
+    assertThat(getOnlyElement(subscriber.values()).usageMetadata()).isEmpty();
+    subscriber.assertError(boom);
+    subscriber.assertNotComplete();
+    verify(message, never()).usageMetadata();
+
+    connection.close();
+    assertThat(transport.closeCount.get()).isEqualTo(1);
+    subscriber.assertError(boom);
+    subscriber.assertNotComplete();
+  }
+
+  @Test
+  public void receive_nullMessage_emitsNullPointerException() throws Exception {
+    CapturingTransport transport = new CapturingTransport();
+    GeminiLlmConnection connection =
+        new GeminiLlmConnection(
+            "gemini-live-2.5-flash-native-audio", CompletableFuture.completedFuture(transport));
+    TestSubscriber<LlmResponse> subscriber = connection.receive().test();
+    Consumer<LiveServerMessage> onMessage = transport.awaitReady(connection);
+
+    onMessage.accept(null);
+
+    subscriber.assertNoValues();
+    subscriber.assertError(NullPointerException.class);
+    subscriber.assertNotComplete();
+    connection.close();
+  }
+
+  @Test
+  public void receive_fatalConversionError_rethrowsWithoutCompletingStream() throws Exception {
+    CapturingTransport transport = new CapturingTransport();
+    GeminiLlmConnection connection =
+        new GeminiLlmConnection(
+            "gemini-live-2.5-flash-native-audio", CompletableFuture.completedFuture(transport));
+    TestSubscriber<LlmResponse> subscriber = connection.receive().test();
+    Consumer<LiveServerMessage> onMessage = transport.awaitReady(connection);
+
+    LinkageError fatal = new LinkageError("fatal");
+    LiveServerMessage message = mock(LiveServerMessage.class);
+    when(message.serverContent()).thenThrow(fatal);
+
+    LinkageError thrown = assertThrows(LinkageError.class, () -> onMessage.accept(message));
+
+    assertThat(thrown).isSameInstanceAs(fatal);
+    subscriber.assertNoValues();
+    subscriber.assertNoErrors();
+    subscriber.assertNotComplete();
+    connection.close();
+  }
+
+  @Test
+  public void receive_afterClose_ignoresSubsequentMessages() throws Exception {
+    CapturingTransport transport = new CapturingTransport();
+    GeminiLlmConnection connection =
+        new GeminiLlmConnection(
+            "gemini-live-2.5-flash-native-audio", CompletableFuture.completedFuture(transport));
+    TestSubscriber<LlmResponse> subscriber = connection.receive().test();
+    Consumer<LiveServerMessage> onMessage = transport.awaitReady(connection);
+    LiveServerMessage untouched = mock(LiveServerMessage.class);
+
+    List<Throwable> undeliverable = new CopyOnWriteArrayList<>();
+    var previousHandler = RxJavaPlugins.getErrorHandler();
+    RxJavaPlugins.setErrorHandler(undeliverable::add);
+    try {
+      connection.close();
+      onMessage.accept(modelTurn(Part.fromText("late")));
+      onMessage.accept(untouched);
+      onMessage.accept(null);
+    } finally {
+      RxJavaPlugins.setErrorHandler(previousHandler);
+    }
+
+    subscriber.assertNoValues();
+    subscriber.assertNoErrors();
+    subscriber.assertComplete();
+    assertThat(undeliverable).isEmpty();
+    verifyNoInteractions(untouched);
+  }
+
+  @Test
+  public void receive_closeDuringMultiEmission_stopsFurtherDeliveries() throws Exception {
+    CapturingTransport transport = new CapturingTransport();
+    GeminiLlmConnection connection =
+        new GeminiLlmConnection(
+            "gemini-live-2.5-flash-native-audio", CompletableFuture.completedFuture(transport));
+    TestSubscriber<LlmResponse> subscriber =
+        connection.receive().doOnNext(unused -> connection.close()).test();
+    Consumer<LiveServerMessage> onMessage = transport.awaitReady(connection);
+    LiveServerMessage message =
+        LiveServerMessage.builder()
+            .serverContent(
+                LiveServerContent.builder()
+                    .modelTurn(modelContent(Part.fromText("done")))
+                    .turnComplete(true)
+                    .build())
+            .usageMetadata(UsageMetadata.builder().totalTokenCount(10).build())
+            .build();
+
+    List<Throwable> undeliverable = new CopyOnWriteArrayList<>();
+    var previousHandler = RxJavaPlugins.getErrorHandler();
+    RxJavaPlugins.setErrorHandler(undeliverable::add);
+    try {
+      onMessage.accept(message);
+    } finally {
+      RxJavaPlugins.setErrorHandler(previousHandler);
+    }
+
+    assertThat(describe(subscriber.values())).containsExactly("text:done");
+    subscriber.assertNoErrors();
+    subscriber.assertComplete();
+    assertThat(transport.closeCount.get()).isEqualTo(1);
+    assertThat(undeliverable).isEmpty();
+  }
+
+  @Test
+  public void receive_concurrentCloseDuringMessages_terminatesCleanly() throws Exception {
+    int iterations = 200;
+    int messageCount = 20;
+    LiveServerMessage[] messages = new LiveServerMessage[messageCount];
+    for (int i = 0; i < messageCount; i++) {
+      messages[i] =
+          LiveServerMessage.builder()
+              .serverContent(
+                  LiveServerContent.builder()
+                      .modelTurn(modelContent(Part.fromText("msg-" + i)))
+                      .turnComplete(true)
+                      .build())
+              .usageMetadata(UsageMetadata.builder().totalTokenCount(i + 1).build())
+              .build();
+    }
+    ImmutableList<LlmResponse> expected = convertAllResponses(messages);
+
+    List<Throwable> undeliverable = new CopyOnWriteArrayList<>();
+    var previousHandler = RxJavaPlugins.getErrorHandler();
+    RxJavaPlugins.setErrorHandler(undeliverable::add);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      for (int i = 0; i < iterations; i++) {
+        CapturingTransport transport = new CapturingTransport();
+        GeminiLlmConnection connection =
+            new GeminiLlmConnection(
+                "gemini-live-2.5-flash-native-audio", CompletableFuture.completedFuture(transport));
+        TestSubscriber<LlmResponse> subscriber = connection.receive().test();
+        Consumer<LiveServerMessage> onMessage = transport.awaitReady(connection);
+        CyclicBarrier barrier = new CyclicBarrier(2);
+
+        Future<?> sender =
+            executor.submit(() -> {
+              barrier.await(5, TimeUnit.SECONDS);
+              for (LiveServerMessage message : messages) {
+                onMessage.accept(message);
+              }
+              return null;
+            });
+        Future<?> closer =
+            executor.submit(() -> {
+              barrier.await(5, TimeUnit.SECONDS);
+              connection.close();
+              return null;
+            });
+
+        sender.get(5, TimeUnit.SECONDS);
+        closer.get(5, TimeUnit.SECONDS);
+        subscriber.awaitDone(5, TimeUnit.SECONDS);
+
+        subscriber.assertNoErrors();
+        subscriber.assertComplete();
+        List<LlmResponse> actual = subscriber.values();
+        assertThat(actual.size()).isAtMost(expected.size());
+        assertThat(actual).isEqualTo(expected.subList(0, actual.size()));
+        assertThat(transport.closeCount.get()).isEqualTo(1);
+      }
+      assertThat(undeliverable).isEmpty();
+    } finally {
+      executor.shutdownNow();
+      RxJavaPlugins.setErrorHandler(previousHandler);
+    }
   }
 
   @Test
@@ -1914,6 +2208,40 @@ public final class GeminiLlmConnectionTest {
     public CompletableFuture<Void> close() {
       closeCount.incrementAndGet();
       return CompletableFuture.completedFuture(null);
+    }
+  }
+
+  /**
+   * Captures the message listener registered by {@link GeminiLlmConnection} for manual delivery.
+   */
+  private static final class CapturingTransport extends FakeTransport {
+    private final CompletableFuture<Consumer<LiveServerMessage>> onMessage =
+        new CompletableFuture<>();
+
+    CapturingTransport() {
+      super(/* endStreamOnReceive= */ false);
+    }
+
+    @Override
+    public CompletableFuture<Void> receive(
+        Consumer<LiveServerMessage> onMessage, Runnable onStreamEnd) {
+      this.onMessage.complete(onMessage);
+      return super.receive(onMessage, onStreamEnd);
+    }
+
+    /**
+     * Waits until the connection has registered its message listener and finished its async
+     * transport setup stage, so a subsequent {@code close()} observes a completed future and closes
+     * the transport rather than cancelling it.
+     */
+    Consumer<LiveServerMessage> awaitReady(GeminiLlmConnection connection) throws Exception {
+      Consumer<LiveServerMessage> listener = onMessage.get(5, TimeUnit.SECONDS);
+      assertThat(
+              connection
+                  .sendContent(userContent(Part.fromText("ready")))
+                  .blockingAwait(5, TimeUnit.SECONDS))
+          .isTrue();
+      return listener;
     }
   }
 
