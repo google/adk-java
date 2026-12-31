@@ -87,6 +87,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -289,20 +290,23 @@ public abstract class BaseLlmFlow implements BaseFlow {
                   handleBeforeModelCallback(context, llmRequestBuilder, eventForCallbackUsage)
                       .doOnError(error -> recordModelCallFailure(span, error))
                       .toFlowable()
-                      .concatMap(llmResp ->
-                          postprocess(
-                                  context,
-                                  eventForCallbackUsage,
-                                  llmRequestBuilder.build(),
-                                  llmResp,
-                                  callLlmContext)
-                              .doOnSubscribe(subscription ->
-                                  traceCallLlm(
-                                      span,
-                                      context,
-                                      eventForCallbackUsage.id(),
-                                      llmRequestBuilder.build(),
-                                      llmResp)))
+                      .concatMap(llmResp -> {
+                        LlmRequest callbackRequest = llmRequestBuilder.build();
+                        return postprocess(
+                                context,
+                                eventForCallbackUsage,
+                                callbackRequest,
+                                llmResp,
+                                callLlmContext)
+                            .doOnSubscribe(subscription ->
+                                traceCallLlm(
+                                    span,
+                                    context,
+                                    eventForCallbackUsage.id(),
+                                    callbackRequest,
+                                    llmResp,
+                                    /* serializedLlmRequest= */ null));
+                      })
                       .switchIfEmpty(
                           Flowable.defer(() -> {
                             LlmAgent agent = (LlmAgent) context.agent();
@@ -321,6 +325,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
                             // still resolve a URI it owns (such as artifact://) into bytes.
                             LlmRequest finalLlmRequest =
                                 FileUris.filter(context, llmRequestBuilder.build());
+                            AtomicReference<@Nullable String> serializedLlmRequest =
+                                span.isRecording() ? new AtomicReference<>() : null;
                             // A reply's chunks share one id; the next reply gets a new one.
                             AtomicReference<String> replyId =
                                 new AtomicReference<>(eventForCallbackUsage.id());
@@ -370,7 +376,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
                                                       context,
                                                       lastEmittedReplyId.get(),
                                                       finalLlmRequest,
-                                                      response))
+                                                      response,
+                                                      serializedLlmRequest))
                                               .doOnNext(event -> {
                                                 if (!replyEvent.id().equals(event.id())) {
                                                   return;
@@ -385,7 +392,8 @@ public abstract class BaseLlmFlow implements BaseFlow {
                                                       context,
                                                       event.id(),
                                                       finalLlmRequest,
-                                                      response);
+                                                      response,
+                                                      serializedLlmRequest);
                                                 }
                                                 // A complete event ends the reply.
                                                 if (!event.partial().orElse(false)) {
@@ -1485,8 +1493,14 @@ public abstract class BaseLlmFlow implements BaseFlow {
       InvocationContext context,
       String eventId,
       LlmRequest llmRequest,
-      LlmResponse llmResponse) {
-    Tracing.traceCallLlm(span, context, eventId, llmRequest, llmResponse, null);
+      LlmResponse llmResponse,
+      @Nullable AtomicReference<@Nullable String> serializedLlmRequest) {
+    String cached = serializedLlmRequest != null ? serializedLlmRequest.get() : null;
+    String serialized =
+        Tracing.traceCallLlm(span, context, eventId, llmRequest, llmResponse, null, cached);
+    if (serializedLlmRequest != null && cached == null && serialized != null) {
+      serializedLlmRequest.compareAndSet(null, serialized);
+    }
   }
 
   private Event buildModelResponseEvent(
