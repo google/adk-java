@@ -35,14 +35,14 @@ import com.google.genai.types.LiveSendToolResponseParameters;
 import com.google.genai.types.LiveServerContent;
 import com.google.genai.types.LiveServerMessage;
 import com.google.genai.types.LiveServerToolCall;
+import com.google.genai.types.LiveServerToolCallCancellation;
 import com.google.genai.types.Part;
 import com.google.genai.types.Transcription;
 import com.google.genai.types.UsageMetadata;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Observable;
-import io.reactivex.rxjava3.core.ObservableEmitter;
-import io.reactivex.rxjava3.disposables.CompositeDisposable;
+import io.reactivex.rxjava3.exceptions.Exceptions;
 import io.reactivex.rxjava3.processors.PublishProcessor;
 import java.net.SocketException;
 import java.util.ArrayList;
@@ -52,6 +52,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,7 +72,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
   private final CompletableFuture<GeminiLiveTransport> transportFuture;
   private final PublishProcessor<LlmResponse> responseProcessor = PublishProcessor.create();
   private final Flowable<LlmResponse> responseFlowable = responseProcessor.serialize();
-  private final CompositeDisposable disposables = new CompositeDisposable();
+  private final Consumer<LlmResponse> responseConsumer = responseProcessor::onNext;
   private final AtomicBoolean closed = new AtomicBoolean(false);
   // Both used only by handleServerMessage, which genai's WebSocket listener calls one at a time.
   private final PendingText pendingText = new PendingText();
@@ -136,7 +137,6 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
     // Only a transport that ends its own stream reaches this, so it owns its close; none is issued.
     if (closed.compareAndSet(false, true)) {
       responseProcessor.onComplete();
-      disposables.dispose();
     }
   }
 
@@ -146,12 +146,11 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
       return;
     }
 
-    Observable<LlmResponse> llmResponse =
-        convertToServerResponse(message, pendingText, pendingTranscriptions);
-    if (!disposables.add(
-        llmResponse.subscribe(responseProcessor::onNext, responseProcessor::onError))) {
-      logger.warn(
-          "disposables container already disposed, the subscription will be disposed immediately");
+    try {
+      emitServerResponse(message, pendingText, pendingTranscriptions, responseConsumer);
+    } catch (Throwable t) {
+      Exceptions.throwIfFatal(t);
+      responseProcessor.onError(t);
     }
   }
 
@@ -167,51 +166,52 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
       PendingText pendingText,
       PendingTranscriptions pendingTranscriptions) {
     return Observable.create(emitter -> {
-      // AtomicBoolean is used to modify state from within lambdas, which
-      // require captured variables to be effectively final.
-      final AtomicBoolean handled = new AtomicBoolean(false);
-      message
-          .serverContent()
-          .ifPresent(serverContent -> {
-            emitServerContentResponses(serverContent, pendingText, pendingTranscriptions, emitter);
-            handled.set(true);
-          });
-      message
-          .toolCall()
-          .ifPresent(toolCall -> {
-            // Emit pending speech first so a transfer the call starts cannot drop it.
-            pendingTranscriptions.flushBeforeToolCall(emitter);
-            pendingText.flush().ifPresent(emitter::onNext);
-            emitter.onNext(createToolCallResponse(toolCall, pendingText.takeGrounding()));
-            handled.set(true);
-          });
-      message
-          .usageMetadata()
-          .ifPresent(usageMetadata -> {
-            logger.debug("Received usage metadata: {}", usageMetadata);
-            emitter.onNext(createUsageMetadataResponse(usageMetadata));
-            handled.set(true);
-          });
-      message
-          .toolCallCancellation()
-          .ifPresent(toolCallCancellation -> {
-            logger.debug("Received tool call cancellation: {}", toolCallCancellation);
-            // TODO: implement proper CFC and thus tool call cancellation handling.
-            handled.set(true);
-          });
-      message
-          .setupComplete()
-          .ifPresent(setupComplete -> {
-            logger.debug("Received setup complete.");
-            handled.set(true);
-          });
-
-      if (!handled.get()) {
-        logger.warn("Received unknown or empty server message.");
-        emitter.onNext(createUnknownMessageResponse());
-      }
+      emitServerResponse(message, pendingText, pendingTranscriptions, emitter::onNext);
       emitter.onComplete();
     });
+  }
+
+  /** Emits the responses for {@code message} synchronously to {@code onNext}. */
+  private static void emitServerResponse(
+      LiveServerMessage message,
+      PendingText pendingText,
+      PendingTranscriptions pendingTranscriptions,
+      Consumer<LlmResponse> onNext) {
+    boolean handled = false;
+    Optional<LiveServerContent> serverContent = message.serverContent();
+    if (serverContent.isPresent()) {
+      emitServerContentResponses(serverContent.get(), pendingText, pendingTranscriptions, onNext);
+      handled = true;
+    }
+    Optional<LiveServerToolCall> toolCall = message.toolCall();
+    if (toolCall.isPresent()) {
+      // Emit pending speech first so a transfer the call starts cannot drop it.
+      pendingTranscriptions.flushBeforeToolCall(onNext);
+      pendingText.flush().ifPresent(onNext);
+      onNext.accept(createToolCallResponse(toolCall.get(), pendingText.takeGrounding()));
+      handled = true;
+    }
+    Optional<UsageMetadata> usageMetadata = message.usageMetadata();
+    if (usageMetadata.isPresent()) {
+      logger.debug("Received usage metadata: {}", usageMetadata.get());
+      onNext.accept(createUsageMetadataResponse(usageMetadata.get()));
+      handled = true;
+    }
+    Optional<LiveServerToolCallCancellation> toolCallCancellation = message.toolCallCancellation();
+    if (toolCallCancellation.isPresent()) {
+      logger.debug("Received tool call cancellation: {}", toolCallCancellation.get());
+      // TODO: implement proper CFC and thus tool call cancellation handling.
+      handled = true;
+    }
+    if (message.setupComplete().isPresent()) {
+      logger.debug("Received setup complete.");
+      handled = true;
+    }
+
+    if (!handled) {
+      logger.warn("Received unknown or empty server message.");
+      onNext.accept(createUnknownMessageResponse());
+    }
   }
 
   /**
@@ -226,7 +226,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
       LiveServerContent serverContent,
       PendingText pendingText,
       PendingTranscriptions pendingTranscriptions,
-      ObservableEmitter<LlmResponse> emitter) {
+      Consumer<LlmResponse> onNext) {
     Optional<GroundingMetadata> grounding = serverContent.groundingMetadata();
     grounding.ifPresent(pendingText::addGrounding);
     List<Part> parts = serverContent.modelTurn().flatMap(Content::parts).orElse(ImmutableList.of());
@@ -236,7 +236,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
         // A thought/answer switch leaves grounding for the final text or turn end.
         pendingText
             .flush(/* interrupted= */ false, /* withGrounding= */ !hasText(part))
-            .ifPresent(emitter::onNext);
+            .ifPresent(onNext);
         // The full response now carries the text parts of this message so far.
         streamedParts.removeIf(GeminiLlmConnection::hasText);
       }
@@ -250,12 +250,12 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
     boolean interruptionInFullText = false;
     if (turnComplete || interrupted) {
       streamedParts.removeIf(GeminiLlmConnection::hasText);
-      pendingTranscriptions.receive(serverContent, emitter);
+      pendingTranscriptions.receive(serverContent, onNext);
       if (turnComplete) {
         warnIfIncomplete(grounding.or(pendingText::grounding));
       }
       Optional<LlmResponse> fullText = pendingText.flush(interrupted, /* withGrounding= */ true);
-      fullText.ifPresent(emitter::onNext);
+      fullText.ifPresent(onNext);
       interruptionInFullText =
           interrupted && fullText.isPresent() && !turnComplete && streamedParts.isEmpty();
     }
@@ -286,14 +286,14 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
             .build();
     if (turnComplete || interrupted) {
       if (!interruptionInFullText) {
-        emitter.onNext(response);
+        onNext.accept(response);
       }
       return;
     }
     if (response.content().isPresent() || response.groundingMetadata().isPresent()) {
-      emitter.onNext(response);
+      onNext.accept(response);
     }
-    pendingTranscriptions.receive(serverContent, emitter);
+    pendingTranscriptions.receive(serverContent, onNext);
   }
 
   /** Logs ADK Python's warning for turn grounding that has retrieval queries but no chunks. */
@@ -519,8 +519,6 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
       } else {
         transportFuture.cancel(false);
       }
-
-      disposables.dispose();
     }
   }
 
@@ -564,7 +562,7 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
      * the full text in a finished, non-partial one when the transcription, the generation or the
      * turn ends, or the model is interrupted.
      */
-    private void receive(LiveServerContent serverContent, ObservableEmitter<LlmResponse> emitter) {
+    private void receive(LiveServerContent serverContent, Consumer<LlmResponse> onNext) {
       serverContent
           .inputTranscription()
           .ifPresent(transcription -> {
@@ -572,14 +570,14 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
               transcription
                   .text()
                   .filter(text -> !text.isEmpty())
-                  .ifPresent(text -> emitter.onNext(inputResponse(text, /* finished= */ true)));
+                  .ifPresent(text -> onNext.accept(inputResponse(text, /* finished= */ true)));
             } else {
               inputEmittedEarly =
                   stream(
                       transcription,
                       input,
                       inputEmittedEarly,
-                      emitter,
+                      onNext,
                       PendingTranscriptions::inputResponse);
             }
           });
@@ -591,28 +589,28 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
                       transcription,
                       output,
                       outputEmittedEarly,
-                      emitter,
+                      onNext,
                       PendingTranscriptions::outputResponse));
       // The Live API may end a transcription without marking it finished.
       if (serverContent.interrupted().orElse(false)
           || serverContent.turnComplete().orElse(false)
           || serverContent.generationComplete().orElse(false)) {
-        flush(emitter);
+        flush(onNext);
       }
     }
 
     /** Emits pending input and output text in full as finished, non-partial responses. */
-    private void flush(ObservableEmitter<LlmResponse> emitter) {
-      flush(input, emitter, PendingTranscriptions::inputResponse);
-      flush(output, emitter, PendingTranscriptions::outputResponse);
+    private void flush(Consumer<LlmResponse> onNext) {
+      flush(input, onNext, PendingTranscriptions::inputResponse);
+      flush(output, onNext, PendingTranscriptions::outputResponse);
     }
 
     private static void flush(
         StringBuilder pending,
-        ObservableEmitter<LlmResponse> emitter,
+        Consumer<LlmResponse> onNext,
         TranscriptionResponseFactory responseFactory) {
       if (pending.length() > 0) {
-        emitter.onNext(responseFactory.create(pending.toString(), /* finished= */ true));
+        onNext.accept(responseFactory.create(pending.toString(), /* finished= */ true));
         pending.setLength(0);
       }
     }
@@ -621,10 +619,10 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
      * Emits pending text in full before a tool call and records the early flush so a later finish
      * with no new text is skipped.
      */
-    private void flushBeforeToolCall(ObservableEmitter<LlmResponse> emitter) {
+    private void flushBeforeToolCall(Consumer<LlmResponse> onNext) {
       inputEmittedEarly |= input.length() > 0;
       outputEmittedEarly |= output.length() > 0;
-      flush(emitter);
+      flush(onNext);
     }
 
     /**
@@ -636,19 +634,19 @@ public final class GeminiLlmConnection implements BaseLlmConnection {
         Transcription transcription,
         StringBuilder pending,
         boolean emittedEarly,
-        ObservableEmitter<LlmResponse> emitter,
+        Consumer<LlmResponse> onNext,
         TranscriptionResponseFactory responseFactory) {
       String chunk = transcription.text().orElse("");
       if (!chunk.isEmpty()) {
         pending.append(chunk);
-        emitter.onNext(responseFactory.create(chunk, /* finished= */ false));
+        onNext.accept(responseFactory.create(chunk, /* finished= */ false));
       }
       if (!transcription.finished().orElse(false)) {
         return emittedEarly && pending.isEmpty();
       }
       // A finish with no new text after a tool-call flush would emit an empty finished event.
       if (pending.length() > 0 || !emittedEarly) {
-        emitter.onNext(responseFactory.create(pending.toString(), /* finished= */ true));
+        onNext.accept(responseFactory.create(pending.toString(), /* finished= */ true));
       }
       pending.setLength(0);
       return false;
