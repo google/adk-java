@@ -22,7 +22,9 @@ import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -49,6 +51,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeoutException;
+import okhttp3.MediaType;
+import okhttp3.ResponseBody;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -866,5 +871,100 @@ public class VertexAiSessionServiceTest {
 
   private static String mockEventsJson(String... events) {
     return "[" + String.join(",", events) + "]";
+  }
+
+  private static ApiResponse mockApiResponse(int statusCode, String body) {
+    ApiResponse response = mock(ApiResponse.class);
+    when(response.getStatusCode()).thenReturn(statusCode);
+    when(response.getResponseBody())
+        .thenReturn(ResponseBody.create(body, MediaType.get("application/json")));
+    return response;
+  }
+
+  @Test
+  public void createSession_whenOperationInitiallyReturnsDoneFalse_pollsUntilDoneTrue() {
+    ApiResponse postResp =
+        mockApiResponse(
+            200,
+            "{\"name\":\"projects/p/locations/l/reasoningEngines/123/sessions/s1/"
+                + "operations/op1\"}");
+    ApiResponse opPending = mockApiResponse(200, "{\"name\":\"operations/op1\",\"done\":false}");
+    ApiResponse opDone = mockApiResponse(200, "{\"name\":\"operations/op1\",\"done\":true}");
+    ApiResponse sess200 =
+        mockApiResponse(200, mockSessionJson("s1", "2024-12-12T12:12:12.123456Z"));
+
+    when(mockApiClient.request(
+            eq("POST"),
+            eq("reasoningEngines/123/sessions?sessionId=s1"),
+            eq("{\"userId\":\"user\"}")))
+        .thenReturn(postResp);
+    when(mockApiClient.request(eq("GET"), eq("operations/op1"), eq("")))
+        .thenReturn(opPending)
+        .thenReturn(opDone);
+    when(mockApiClient.request(eq("GET"), eq("reasoningEngines/123/sessions/s1"), eq("")))
+        .thenReturn(sess200);
+
+    Session createdSession =
+        vertexAiSessionService.createSession("123", "user", (Map<String, Object>) null, "s1")
+            .blockingGet();
+
+    assertThat(createdSession.id()).isEqualTo("s1");
+    verify(mockApiClient, times(2)).request(eq("GET"), eq("operations/op1"), eq(""));
+  }
+
+  @Test
+  public void createSession_whenOperationOmitsDoneField_pollsUntilDoneTrue() {
+    ApiResponse postResp =
+        mockApiResponse(
+            200,
+            "{\"name\":\"projects/p/locations/l/reasoningEngines/123/sessions/s2/"
+                + "operations/op2\"}");
+    ApiResponse opMissingDone = mockApiResponse(200, "{\"name\":\"operations/op2\"}");
+    ApiResponse opDone = mockApiResponse(200, "{\"name\":\"operations/op2\",\"done\":true}");
+    ApiResponse sess200 =
+        mockApiResponse(200, mockSessionJson("s2", "2024-12-12T12:12:12.123456Z"));
+
+    when(mockApiClient.request(
+            eq("POST"),
+            eq("reasoningEngines/123/sessions?sessionId=s2"),
+            eq("{\"userId\":\"user\"}")))
+        .thenReturn(postResp);
+    when(mockApiClient.request(eq("GET"), eq("operations/op2"), eq("")))
+        .thenReturn(opMissingDone)
+        .thenReturn(opDone);
+    when(mockApiClient.request(eq("GET"), eq("reasoningEngines/123/sessions/s2"), eq("")))
+        .thenReturn(sess200);
+
+    Session createdSession =
+        vertexAiSessionService.createSession("123", "user", (Map<String, Object>) null, "s2")
+            .blockingGet();
+
+    assertThat(createdSession.id()).isEqualTo("s2");
+    verify(mockApiClient, times(2)).request(eq("GET"), eq("operations/op2"), eq(""));
+  }
+
+  @Test
+  public void createSession_whenOperationNeverCompletes_throwsTimeoutException()
+      throws InterruptedException {
+    ApiResponse postResp =
+        mockApiResponse(
+            200,
+            "{\"name\":\"projects/p/locations/l/reasoningEngines/123/sessions/s3/"
+                + "operations/op3\"}");
+    when(mockApiClient.request(
+            eq("POST"),
+            eq("reasoningEngines/123/sessions?sessionId=s3"),
+            eq("{\"userId\":\"user\"}")))
+        .thenReturn(postResp);
+    when(mockApiClient.request(eq("GET"), eq("operations/op3"), eq("")))
+        .thenAnswer(inv -> mockApiResponse(200, "{\"name\":\"operations/op3\",\"done\":false}"));
+
+    vertexAiSessionService
+        .createSession("123", "user", (Map<String, Object>) null, "s3")
+        .test()
+        .await()
+        .assertError(TimeoutException.class);
+
+    verify(mockApiClient, times(5)).request(eq("GET"), eq("operations/op3"), eq(""));
   }
 }
