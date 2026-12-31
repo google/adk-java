@@ -88,6 +88,34 @@ class SpringAIObservabilityHandlerTest {
   }
 
   @Test
+  void tokenGaugesTrackTheLatestSuccessForEachModel() {
+    handler.recordSuccess(handler.startRequest("model", "chat"), 15, 10, 5);
+    Gauge total = meterRegistry.get("spring.ai.tokens.total").tag("model", "model").gauge();
+    Gauge input = meterRegistry.get("spring.ai.tokens.input").tag("model", "model").gauge();
+    Gauge output = meterRegistry.get("spring.ai.tokens.output").tag("model", "model").gauge();
+
+    handler.recordSuccess(handler.startRequest("model", "streaming"), 225, 200, 25);
+    handler.recordSuccess(handler.startRequest("other", "chat"), 12, 8, 4);
+
+    assertThat(total.value()).isEqualTo(225);
+    assertThat(input.value()).isEqualTo(200);
+    assertThat(output.value()).isEqualTo(25);
+  }
+
+  @Test
+  void tokenGaugesAreSharedOnlyWithinTheSameRegistry() {
+    handler.recordSuccess(handler.startRequest("model", "chat"), 15, 10, 5);
+    var shared = new SpringAIObservabilityHandler(config, meterRegistry);
+    shared.recordSuccess(shared.startRequest("model", "chat"), 225, 200, 25);
+    var separate = new SpringAIObservabilityHandler(config);
+    separate.recordSuccess(separate.startRequest("model", "chat"), 12, 8, 4);
+
+    assertThat(meterRegistry.get("spring.ai.tokens.total").gauge().value()).isEqualTo(225);
+    assertThat(separate.getMeterRegistry().get("spring.ai.tokens.total").gauge().value())
+        .isEqualTo(12);
+  }
+
+  @Test
   void testErrorRecording() {
     SpringAIObservabilityHandler.RequestContext context =
         handler.startRequest("gpt-4o-mini", "chat");

@@ -16,6 +16,7 @@
 package com.google.adk.models.springai.observability;
 
 import com.google.adk.models.springai.properties.SpringAIProperties;
+import com.google.common.collect.MapMaker;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -23,6 +24,9 @@ import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,6 +45,14 @@ import org.slf4j.LoggerFactory;
 public class SpringAIObservabilityHandler {
 
   private static final Logger logger = LoggerFactory.getLogger(SpringAIObservabilityHandler.class);
+
+  private record TokenCounts(int total, int input, int output) {}
+
+  // Micrometer keeps only the first gauge registered for a name and tag set. Handlers sharing
+  // a registry must update the same snapshot, without keeping discarded registries alive.
+  private static final ConcurrentMap<
+          MeterRegistry, ConcurrentMap<String, AtomicReference<TokenCounts>>>
+      TOKEN_GAUGES = new MapMaker().weakKeys().makeMap();
 
   private final SpringAIProperties.Observability config;
   private final MeterRegistry meterRegistry;
@@ -133,21 +145,10 @@ public class SpringAIObservabilityHandler {
           .register(meterRegistry)
           .increment();
 
-      // Record token gauges
-      Gauge.builder("spring.ai.tokens.total", () -> tokenCount)
-          .tag("model", context.getModelName())
-          .description("Total tokens processed")
-          .register(meterRegistry);
-
-      Gauge.builder("spring.ai.tokens.input", () -> inputTokens)
-          .tag("model", context.getModelName())
-          .description("Input tokens processed")
-          .register(meterRegistry);
-
-      Gauge.builder("spring.ai.tokens.output", () -> outputTokens)
-          .tag("model", context.getModelName())
-          .description("Output tokens generated")
-          .register(meterRegistry);
+      TOKEN_GAUGES
+          .computeIfAbsent(meterRegistry, unused -> new ConcurrentHashMap<>())
+          .computeIfAbsent(context.getModelName(), this::registerTokenGauges)
+          .set(new TokenCounts(tokenCount, inputTokens, outputTokens));
     }
 
     logger.info(
@@ -156,6 +157,23 @@ public class SpringAIObservabilityHandler {
         context.getRequestType(),
         duration.toMillis(),
         tokenCount);
+  }
+
+  private AtomicReference<TokenCounts> registerTokenGauges(String model) {
+    AtomicReference<TokenCounts> counts = new AtomicReference<>(new TokenCounts(0, 0, 0));
+    Gauge.builder("spring.ai.tokens.total", () -> counts.get().total())
+        .tag("model", model)
+        .description("Total tokens in the latest successful request")
+        .register(meterRegistry);
+    Gauge.builder("spring.ai.tokens.input", () -> counts.get().input())
+        .tag("model", model)
+        .description("Input tokens in the latest successful request")
+        .register(meterRegistry);
+    Gauge.builder("spring.ai.tokens.output", () -> counts.get().output())
+        .tag("model", model)
+        .description("Output tokens in the latest successful request")
+        .register(meterRegistry);
+    return counts;
   }
 
   /**

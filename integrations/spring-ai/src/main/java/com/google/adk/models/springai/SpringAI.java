@@ -24,6 +24,7 @@ import com.google.adk.models.springai.error.SpringAIErrorMapper;
 import com.google.adk.models.springai.observability.SpringAIObservabilityHandler;
 import com.google.adk.models.springai.properties.SpringAIProperties;
 import com.google.genai.types.Content;
+import com.google.genai.types.GenerateContentResponseUsageMetadata;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
 import java.util.ArrayList;
@@ -195,13 +196,7 @@ public class SpringAI extends BaseLlm {
       LlmResponse llmResponse = messageConverter.toLlmResponse(chatResponse);
 
       observabilityHandler.logResponse(extractTextFromResponse(llmResponse), model());
-
-      // Extract token counts if available
-      int totalTokens = extractTokenCount(chatResponse);
-      int inputTokens = extractInputTokenCount(chatResponse);
-      int outputTokens = extractOutputTokenCount(chatResponse);
-
-      observabilityHandler.recordSuccess(context, totalTokens, inputTokens, outputTokens);
+      recordSuccess(context, llmResponse.usageMetadata());
       return Flowable.just(llmResponse);
     } catch (Exception e) {
       observabilityHandler.recordError(context, e);
@@ -217,8 +212,7 @@ public class SpringAI extends BaseLlm {
           SpringAIObservabilityHandler.RequestContext context =
               observabilityHandler.startRequest(model(), "streaming");
           // Deferred so a failure building the prompt also reaches onErrorResumeNext.
-          return Flowable.defer(() -> streamResponses(llmRequest))
-              .doOnComplete(() -> observabilityHandler.recordSuccess(context, 0, 0, 0))
+          return Flowable.defer(() -> streamResponses(llmRequest, context))
               .onErrorResumeNext(
                   error -> {
                     observabilityHandler.recordError(context, error);
@@ -235,13 +229,14 @@ public class SpringAI extends BaseLlm {
    * then one aggregated response, as {@code Gemini} does. ADK saves only the aggregated response to
    * the session and runs its function calls.
    */
-  private Flowable<LlmResponse> streamResponses(LlmRequest llmRequest) {
+  private Flowable<LlmResponse> streamResponses(
+      LlmRequest llmRequest, SpringAIObservabilityHandler.RequestContext context) {
     Prompt prompt = messageConverter.toLlmPrompt(llmRequest, resolveDefaultOptions());
     observabilityHandler.logRequest(prompt.toString(), model());
     StreamAggregation aggregation = new StreamAggregation();
     return Flowable.fromPublisher(streamingChatModel.stream(prompt))
         .concatMap(aggregation::processChunk)
-        .concatWith(Flowable.defer(aggregation::aggregatedResponse));
+        .concatWith(Flowable.defer(() -> aggregation.aggregatedResponse(context)));
   }
 
   /** The state of one stream: the shared aggregator and what Spring AI's final response adds. */
@@ -293,8 +288,12 @@ public class SpringAI extends BaseLlm {
       return new ChatResponse(generations, response.getMetadata());
     }
 
-    private Flowable<LlmResponse> aggregatedResponse() {
-      return Flowable.fromOptional(aggregator.aggregate().map(this::toFinalResponse));
+    private Flowable<LlmResponse> aggregatedResponse(
+        SpringAIObservabilityHandler.RequestContext context) {
+      Optional<LlmResponse> response = aggregator.aggregate().map(this::toFinalResponse);
+      // Usage may arrive in a metadata-only chunk or be repeated across chunks.
+      return Flowable.fromOptional(response)
+          .doOnComplete(() -> recordSuccess(context, response.flatMap(LlmResponse::usageMetadata)));
     }
 
     private LlmResponse toFinalResponse(LlmResponse aggregated) {
@@ -360,39 +359,14 @@ public class SpringAI extends BaseLlm {
     return config;
   }
 
-  private int extractTokenCount(ChatResponse chatResponse) {
-    // Spring AI may include usage metadata in the response
-    // This is a simplified implementation - actual token counts depend on provider
-    try {
-      if (chatResponse.getMetadata() != null && chatResponse.getMetadata().getUsage() != null) {
-        return chatResponse.getMetadata().getUsage().getTotalTokens();
-      }
-    } catch (Exception e) {
-      // Ignore errors in token extraction
-    }
-    return 0;
-  }
-
-  private int extractInputTokenCount(ChatResponse chatResponse) {
-    try {
-      if (chatResponse.getMetadata() != null && chatResponse.getMetadata().getUsage() != null) {
-        return chatResponse.getMetadata().getUsage().getPromptTokens();
-      }
-    } catch (Exception e) {
-      // Ignore errors in token extraction
-    }
-    return 0;
-  }
-
-  private int extractOutputTokenCount(ChatResponse chatResponse) {
-    try {
-      if (chatResponse.getMetadata() != null && chatResponse.getMetadata().getUsage() != null) {
-        return chatResponse.getMetadata().getUsage().getCompletionTokens();
-      }
-    } catch (Exception e) {
-      // Ignore errors in token extraction
-    }
-    return 0;
+  private void recordSuccess(
+      SpringAIObservabilityHandler.RequestContext context,
+      Optional<GenerateContentResponseUsageMetadata> usage) {
+    observabilityHandler.recordSuccess(
+        context,
+        usage.flatMap(GenerateContentResponseUsageMetadata::totalTokenCount).orElse(0),
+        usage.flatMap(GenerateContentResponseUsageMetadata::promptTokenCount).orElse(0),
+        usage.flatMap(GenerateContentResponseUsageMetadata::candidatesTokenCount).orElse(0));
   }
 
   private String extractTextFromResponse(LlmResponse response) {
