@@ -122,7 +122,7 @@ final class VertexAiClient {
         .flatMapMaybe(VertexAiClient::getJsonResponse)
         .flatMapCompletable(
             lroJsonResponse -> {
-              if (lroJsonResponse != null && lroJsonResponse.get("done") != null) {
+              if (lroJsonResponse != null && lroJsonResponse.path("done").asBoolean(false)) {
                 return Completable.complete(); // Operation is done
               } else {
                 // Not done, retry after a delay
