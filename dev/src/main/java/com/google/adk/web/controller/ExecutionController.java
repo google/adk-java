@@ -166,7 +166,8 @@ public class ExecutionController {
 
       Disposable disposable =
           eventFlowable
-              .observeOn(Schedulers.io())
+              // Delay errors so queued events are sent before the terminal error event.
+              .observeOn(Schedulers.io(), /* delayError= */ true)
               .subscribe(
                   event -> {
                     try {
