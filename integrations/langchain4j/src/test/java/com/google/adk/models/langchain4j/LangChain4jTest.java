@@ -25,10 +25,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.RunConfig;
+import com.google.adk.events.Event;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.adk.runner.InMemoryRunner;
 import com.google.adk.sessions.Session;
+import com.google.adk.summarizer.LlmEventSummarizer;
 import com.google.adk.tools.FunctionTool;
 import com.google.adk.tools.SetModelResponseTool;
 import com.google.genai.types.*;
@@ -491,6 +493,104 @@ class LangChain4jTest {
                 .build());
 
     turn.subscriber().assertError(RuntimeException.class);
+  }
+
+  @Test
+  @DisplayName("Should report a response cut off at the token limit as an error")
+  void testGenerateContentWithChatModel_reportsATruncatedResponse() {
+    final LlmResponse response =
+        generateWithFinishReason(dev.langchain4j.model.output.FinishReason.LENGTH);
+
+    assertThat(response.content().orElseThrow().text()).isEqualTo("The deployment is still");
+    assertThat(response.finishReason()).contains(new FinishReason(FinishReason.Known.MAX_TOKENS));
+    assertThat(response.errorCode()).contains(new FinishReason(FinishReason.Known.MAX_TOKENS));
+    assertThat(response.errorMessage()).contains("Maximum tokens reached");
+  }
+
+  @Test
+  @DisplayName("Should map every other LangChain4j finish reason")
+  void testGenerateContentWithChatModel_mapsFinishReasons() {
+    final LlmResponse stopped =
+        generateWithFinishReason(dev.langchain4j.model.output.FinishReason.STOP);
+    final LlmResponse calledTools =
+        generateWithFinishReason(dev.langchain4j.model.output.FinishReason.TOOL_EXECUTION);
+    final LlmResponse filtered =
+        generateWithFinishReason(dev.langchain4j.model.output.FinishReason.CONTENT_FILTER);
+    final LlmResponse other =
+        generateWithFinishReason(dev.langchain4j.model.output.FinishReason.OTHER);
+    final LlmResponse missing = generateWithFinishReason(null);
+
+    assertThat(stopped.finishReason()).contains(new FinishReason(FinishReason.Known.STOP));
+    assertThat(stopped.errorCode()).isEmpty();
+    assertThat(calledTools.finishReason()).contains(new FinishReason(FinishReason.Known.STOP));
+    assertThat(calledTools.errorCode()).isEmpty();
+    assertThat(filtered.finishReason()).contains(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(filtered.errorCode()).contains(new FinishReason(FinishReason.Known.SAFETY));
+    assertThat(other.finishReason()).contains(new FinishReason(FinishReason.Known.OTHER));
+    assertThat(other.errorCode()).contains(new FinishReason(FinishReason.Known.OTHER));
+    assertThat(missing.finishReason()).isEmpty();
+    assertThat(missing.errorCode()).isEmpty();
+  }
+
+  @Test
+  @DisplayName("Should report a streamed response cut off at the token limit as an error")
+  void testGenerateContentWithStreamingChatModel_reportsATruncatedResponse() {
+    final StreamedTurn turn = startStreamedTurn();
+
+    turn.handler().onPartialResponse("The deployment is still");
+    turn.handler()
+        .onCompleteResponse(
+            ChatResponse.builder()
+                .aiMessage(AiMessage.from("The deployment is still"))
+                .finishReason(dev.langchain4j.model.output.FinishReason.LENGTH)
+                .build());
+
+    turn.subscriber().assertComplete();
+    final LlmResponse last = turn.subscriber().values().get(1);
+    assertThat(last.content().orElseThrow().text()).isEqualTo("The deployment is still");
+    assertThat(last.finishReason()).contains(new FinishReason(FinishReason.Known.MAX_TOKENS));
+    assertThat(last.errorCode()).contains(new FinishReason(FinishReason.Known.MAX_TOKENS));
+    assertThat(last.errorMessage()).contains("Maximum tokens reached");
+  }
+
+  @Test
+  @DisplayName("Should not replace history with a summary cut off at the token limit")
+  void testEventSummarizer_skipsATruncatedSummary() {
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(
+            ChatResponse.builder()
+                .aiMessage(AiMessage.from("The deployment is still"))
+                .finishReason(dev.langchain4j.model.output.FinishReason.LENGTH)
+                .build());
+    final Event event =
+        Event.builder()
+            .id("e1")
+            .author("user")
+            .timestamp(1)
+            .content(Content.fromParts(Part.fromText("Do not change the staging database.")))
+            .build();
+
+    final Event compaction =
+        new LlmEventSummarizer(langChain4j).summarizeEvents(List.of(event)).blockingGet();
+
+    assertThat(compaction).isNull();
+  }
+
+  private LlmResponse generateWithFinishReason(
+      dev.langchain4j.model.output.FinishReason finishReason) {
+    when(chatModel.chat(any(ChatRequest.class)))
+        .thenReturn(
+            ChatResponse.builder()
+                .aiMessage(AiMessage.from("The deployment is still"))
+                .finishReason(finishReason)
+                .build());
+    return langChain4j
+        .generateContent(
+            LlmRequest.builder()
+                .contents(List.of(Content.fromParts(Part.fromText("What is the status?"))))
+                .build(),
+            false)
+        .blockingFirst();
   }
 
   @Test
