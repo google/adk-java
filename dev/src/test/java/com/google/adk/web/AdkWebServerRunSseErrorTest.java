@@ -29,6 +29,8 @@ import com.google.common.base.Splitter;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.plugins.RxJavaPlugins;
+import io.reactivex.rxjava3.schedulers.TestScheduler;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -39,6 +41,10 @@ import java.time.Instant;
 import java.time.InstantSource;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -65,6 +71,7 @@ final class AdkWebServerRunSseErrorTest {
 
   private static final HttpClient httpClient = HttpClient.newHttpClient();
   private static final ObjectMapper objectMapper = new ObjectMapper();
+  private static final AtomicReference<CountDownLatch> upstreamTerminated = new AtomicReference<>();
 
   @TestConfiguration
   static class Apps {
@@ -103,6 +110,37 @@ final class AdkWebServerRunSseErrorTest {
     // The server logs the failure by type only: its message can carry user or model content.
     assertThat(output.getAll()).contains("java.lang.IllegalStateException");
     assertThat(output.getAll()).doesNotContain("run failed on purpose");
+  }
+
+  @Test
+  void runSse_runFailsAfterAnEventBeforeIoDrains_deliversEventBeforeError() throws Exception {
+    String sessionId = createSession(FAILS_AFTER_EVENT_APP);
+    CountDownLatch terminated = new CountDownLatch(1);
+    TestScheduler ioScheduler = new TestScheduler();
+    var previousIoHandler = RxJavaPlugins.getIoSchedulerHandler();
+    upstreamTerminated.set(terminated);
+    RxJavaPlugins.setIoSchedulerHandler(unused -> ioScheduler);
+    try {
+      CompletableFuture<HttpResponse<String>> responseFuture =
+          httpClient.sendAsync(
+              runSseRequest(FAILS_AFTER_EVENT_APP, sessionId), BodyHandlers.ofString(UTF_8));
+      // Flowable.doFinally runs after downstream.onError returns, so both onNext and onError are
+      // already queued on observeOn before ioScheduler drains a single task.
+      assertThat(terminated.await(5, TimeUnit.SECONDS)).isTrue();
+
+      ioScheduler.triggerActions();
+
+      HttpResponse<String> response = responseFuture.get(5, TimeUnit.SECONDS);
+      assertThat(response.statusCode()).isEqualTo(200);
+      List<String> frames = frames(response);
+      assertThat(frames).hasSize(2);
+      assertThat(frames.get(0)).contains("\"text\":\"working\"");
+      assertRunFailedEvent(frames.get(1));
+    } finally {
+      RxJavaPlugins.setIoSchedulerHandler(previousIoHandler);
+      upstreamTerminated.set(null);
+      ioScheduler.triggerActions();
+    }
   }
 
   @Test
@@ -147,15 +185,23 @@ final class AdkWebServerRunSseErrorTest {
 
   /** Creates a session in {@code appName} and runs one turn in it over {@code /run_sse}. */
   private HttpResponse<String> runSse(String appName) throws Exception {
+    return runSse(appName, createSession(appName));
+  }
+
+  private String createSession(String appName) throws Exception {
     String sessionId = UUID.randomUUID().toString();
     HttpResponse<String> created =
         post("/apps/" + appName + "/users/" + USER_ID + "/sessions/" + sessionId, "{}");
     assertThat(created.statusCode()).isEqualTo(200);
-    return runSse(appName, sessionId);
+    return sessionId;
   }
 
   private HttpResponse<String> runSse(String appName, String sessionId) throws Exception {
-    return post(
+    return httpClient.send(runSseRequest(appName, sessionId), BodyHandlers.ofString(UTF_8));
+  }
+
+  private HttpRequest runSseRequest(String appName, String sessionId) {
+    return postRequest(
         "/run_sse",
         String.format(
             """
@@ -188,12 +234,14 @@ final class AdkWebServerRunSseErrorTest {
   }
 
   private HttpResponse<String> post(String path, String body) throws Exception {
-    HttpRequest request =
-        HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
-            .header("Content-Type", "application/json")
-            .POST(BodyPublishers.ofString(body, UTF_8))
-            .build();
-    return httpClient.send(request, BodyHandlers.ofString(UTF_8));
+    return httpClient.send(postRequest(path, body), BodyHandlers.ofString(UTF_8));
+  }
+
+  private HttpRequest postRequest(String path, String body) {
+    return HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+        .header("Content-Type", "application/json")
+        .POST(BodyPublishers.ofString(body, UTF_8))
+        .build();
   }
 
   /**
@@ -220,7 +268,9 @@ final class AdkWebServerRunSseErrorTest {
               .author(name())
               .content(Content.builder().role("model").parts(Part.fromText("working")).build())
               .build();
-      return Flowable.concat(Flowable.just(event), failure);
+      CountDownLatch latch = upstreamTerminated.get();
+      Flowable<Event> stream = Flowable.concat(Flowable.just(event), failure);
+      return latch == null ? stream : stream.doFinally(latch::countDown);
     }
 
     @Override
