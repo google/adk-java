@@ -26,6 +26,7 @@ import com.google.adk.models.LlmResponse;
 import com.google.auto.value.AutoValue;
 import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
+import com.google.genai.types.FinishReason;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.FunctionCallingConfigMode;
 import com.google.genai.types.FunctionDeclaration;
@@ -247,6 +248,7 @@ public abstract class LangChain4j extends BaseLlm {
                           response =
                               LlmResponse.builder()
                                   .content(Content.builder().role("model").parts(parts).build());
+                          setFinishReason(response, chatResponse);
                           usageMetadata(chatResponse, chatRequest)
                               .ifPresent(response::usageMetadata);
                         } catch (RuntimeException e) {
@@ -719,8 +721,36 @@ public abstract class LangChain4j extends BaseLlm {
         Content.builder().role("model").parts(toParts(chatResponse.aiMessage())).build();
 
     LlmResponse.Builder builder = LlmResponse.builder().content(content);
+    setFinishReason(builder, chatResponse);
     usageMetadata(chatResponse, chatRequest).ifPresent(builder::usageMetadata);
     return builder.build();
+  }
+
+  /**
+   * Copies the finish reason of {@code chatResponse}, if it has one. A reason other than STOP is
+   * also an error, as for the Gemini and Spring AI models.
+   */
+  private static void setFinishReason(LlmResponse.Builder builder, ChatResponse chatResponse) {
+    if (chatResponse.finishReason() == null) {
+      return;
+    }
+    FinishReason.Known reason =
+        switch (chatResponse.finishReason()) {
+          case STOP, TOOL_EXECUTION -> FinishReason.Known.STOP;
+          case LENGTH -> FinishReason.Known.MAX_TOKENS;
+          case CONTENT_FILTER -> FinishReason.Known.SAFETY;
+          default -> FinishReason.Known.OTHER;
+        };
+    FinishReason finishReason = new FinishReason(reason);
+    builder.finishReason(finishReason);
+    if (reason != FinishReason.Known.STOP) {
+      builder
+          .errorCode(finishReason)
+          .errorMessage(
+              reason == FinishReason.Known.MAX_TOKENS
+                  ? "Maximum tokens reached"
+                  : "Finished with " + finishReason);
+    }
   }
 
   /** Returns the usage of {@code chatResponse}, estimated when a token count estimator is set. */
