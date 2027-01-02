@@ -86,9 +86,10 @@ import org.slf4j.LoggerFactory;
  * A plugin that captures complete debug information to a YAML file.
  *
  * <p>It records LLM requests and responses, tool calls and results, the events yielded by the
- * runner, and, by default, the session state at the end of each invocation. Each invocation is
- * appended to the file as a separate YAML document. Unlike {@link LoggingPlugin}, which prints
- * truncated summaries to the console, this plugin captures the data in full.
+ * runner, and, by default, the session state at the end of each invocation. An invocation that ends
+ * in an unhandled error is still written, ending in an {@code invocation_error} entry. Each
+ * invocation is appended to the file as a separate YAML document. Unlike {@link LoggingPlugin},
+ * which prints truncated summaries to the console, this plugin captures the data in full.
  *
  * <p><b>Caution:</b> the file holds raw prompts, tool arguments and session state. Where the file
  * system supports POSIX permissions, the plugin creates it readable and writable by its owner only.
@@ -114,6 +115,8 @@ public final class DebugLoggingPlugin extends BasePlugin {
       "[{}] No debug state for invocation {}, skipping entry";
   private static final String NO_STATE_FOR_WRITE =
       "[{}] No debug state for invocation {}, skipping write";
+  private static final String NO_STATE_FOR_ERROR =
+      "[{}] No debug state for invocation {}, not recording {}";
   private static final String WROTE_DEBUG_DATA = "[{}] Wrote debug data for invocation {} to {}";
   private static final String FAILED_TO_WRITE = "[{}] Failed to write debug data for invocation {}";
   private static final String BYTES_MARKER = "<bytes: %d bytes>";
@@ -226,7 +229,12 @@ public final class DebugLoggingPlugin extends BasePlugin {
 
   @Override
   public Completable afterRunCallback(InvocationContext invocationContext) {
-    return Completable.fromAction(() -> flush(invocationContext));
+    return Completable.fromAction(() -> flush(invocationContext, /* error= */ null));
+  }
+
+  @Override
+  public Completable onRunErrorCallback(InvocationContext invocationContext, Throwable error) {
+    return Completable.fromAction(() -> flush(invocationContext, error));
   }
 
   @Override
@@ -333,22 +341,33 @@ public final class DebugLoggingPlugin extends BasePlugin {
   }
 
   /** Records the closing entries and appends the invocation; its state is dropped either way. */
-  private void flush(InvocationContext context) {
+  private void flush(InvocationContext context, @Nullable Throwable error) {
     String invocationId = context.invocationId();
-    InvocationDebugState state = invocationStates.get(invocationId);
+    InvocationDebugState state = invocationStates.remove(invocationId);
     if (state == null) {
-      logger.warn(NO_STATE_FOR_WRITE, getName(), invocationId);
+      if (error == null) {
+        logger.warn(NO_STATE_FOR_WRITE, getName(), invocationId);
+      } else {
+        logger.debug(NO_STATE_FOR_ERROR, getName(), invocationId, errorType(error));
+      }
       return;
     }
-    try {
-      if (includeSessionState) {
-        addEntry(context, "session_state_snapshot", null, serializeSessionState(context.session()));
-      }
-      addEntry(context, "invocation_end", null, ImmutableMap.of());
-      write(state);
-    } finally {
-      invocationStates.remove(invocationId);
+    if (includeSessionState) {
+      appendEntry(
+          state, context, "session_state_snapshot", null, serializeSessionState(context.session()));
     }
+    if (error == null) {
+      appendEntry(state, context, "invocation_end", null, ImmutableMap.of());
+    } else {
+      appendEntry(
+          state,
+          context,
+          "invocation_error",
+          null,
+          dataOf(
+              field("error_type", errorType(error)), field("error_message", error.getMessage())));
+    }
+    write(state);
   }
 
   private void write(InvocationDebugState state) {
@@ -413,9 +432,18 @@ public final class DebugLoggingPlugin extends BasePlugin {
       logger.warn(NO_STATE_FOR_ENTRY, getName(), invocationId);
       return;
     }
+    appendEntry(state, context, entryType, agentName, data);
+  }
+
+  private static void appendEntry(
+      InvocationDebugState state,
+      InvocationContext context,
+      String entryType,
+      @Nullable String agentName,
+      ImmutableMap<String, Object> data) {
     state
         .entries()
-        .add(new DebugEntry(timestamp(context), entryType, invocationId, agentName, data));
+        .add(new DebugEntry(timestamp(context), entryType, state.invocationId(), agentName, data));
   }
 
   private static String timestamp(InvocationContext context) {

@@ -70,6 +70,7 @@ import com.google.genai.types.GroundingMetadata;
 import com.google.genai.types.Part;
 import com.google.genai.types.Schema;
 import com.google.genai.types.Tool;
+import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import java.io.File;
 import java.nio.file.FileSystem;
@@ -1039,6 +1040,90 @@ public class DebugLoggingPluginTest {
     assertThat(entry("agent_start")).doesNotContainKey("data");
     assertThat(entry("agent_end")).doesNotContainKey("data");
     assertThat(entry("invocation_end")).doesNotContainKey("data");
+  }
+
+  @Test
+  public void onRunError_recordsInvocationErrorAndDropsState() throws Exception {
+    DebugLoggingPlugin plugin = plugin();
+    plugin.beforeRunCallback(invocationContext).blockingGet();
+    plugin.onModelErrorCallback(callbackContext, llmRequest, error).blockingGet();
+
+    plugin.onRunErrorCallback(invocationContext, error).blockingAwait();
+
+    assertThat(entryTypes())
+        .containsExactly(
+            "invocation_start", "llm_error", "session_state_snapshot", "invocation_error")
+        .inOrder();
+    assertThat(entryData("invocation_error"))
+        .containsExactly("error_type", "IllegalStateException", "error_message", "boom")
+        .inOrder();
+
+    // State was removed, so subsequent terminal callbacks neither leak nor double-write.
+    plugin.afterRunCallback(invocationContext).blockingAwait();
+    plugin.onRunErrorCallback(invocationContext, error).blockingAwait();
+    assertThat(readDocuments()).hasSize(1);
+  }
+
+  @Test
+  public void onRunError_withoutAnInvocation_writesNothing() {
+    DebugLoggingPlugin plugin = plugin();
+
+    plugin.onRunErrorCallback(invocationContext, error).blockingAwait();
+
+    assertThat(Files.exists(tracePath)).isFalse();
+  }
+
+  @Test
+  public void runnerTurnThatFails_writesInvocationErrorEndToEnd() throws Exception {
+    LlmAgent rootAgent =
+        createTestAgent(createTestLlm(() -> Flowable.error(new IllegalStateException("boom"))));
+
+    runAsync(rootAgent).test().assertError(IllegalStateException.class);
+
+    assertThat(readDocuments()).hasSize(1);
+    assertThat(entryTypes())
+        .containsExactly(
+            "user_message",
+            "invocation_start",
+            "agent_start",
+            "llm_request",
+            "llm_error",
+            "session_state_snapshot",
+            "invocation_error")
+        .inOrder();
+    assertThat(entryData("invocation_error"))
+        .containsExactly("error_type", "IllegalStateException", "error_message", "boom")
+        .inOrder();
+  }
+
+  @Test
+  public void onRunError_afterAfterRunAlreadyFlushed_doesNotWriteAgain() throws Exception {
+    LlmAgent rootAgent = createTestAgent(createTestLlm(createTextLlmResponse("done")));
+    Plugin failingAfterRun =
+        new BasePlugin("failing_after_run") {
+          @Override
+          public Completable afterRunCallback(InvocationContext context) {
+            return Completable.error(new IllegalStateException("after_run boom"));
+          }
+        };
+    Runner runner =
+        Runner.builder()
+            .app(
+                App.builder()
+                    .name(APP_NAME)
+                    .rootAgent(rootAgent)
+                    .plugins(ImmutableList.of(plugin(), failingAfterRun))
+                    .build())
+            .build();
+    Session runSession = runner.sessionService().createSession(APP_NAME, USER_ID).blockingGet();
+
+    runner
+        .runAsync(USER_ID, runSession.id(), userMessage)
+        .test()
+        .assertError(IllegalStateException.class);
+
+    assertThat(readDocuments()).hasSize(1);
+    assertThat(Iterables.getLast(entryTypes())).isEqualTo("invocation_end");
   }
 
   @Test
