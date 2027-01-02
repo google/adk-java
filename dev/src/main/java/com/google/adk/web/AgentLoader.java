@@ -18,6 +18,7 @@ package com.google.adk.web;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.common.collect.ImmutableList;
+import java.util.function.Consumer;
 import javax.annotation.Nonnull;
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -76,4 +77,15 @@ public interface AgentLoader {
    * @throws IllegalStateException if the agent exists but fails to load
    */
   BaseAgent loadAgent(String name);
+
+  /**
+   * Registers a listener notified with the agent name when an agent is updated or removed.
+   *
+   * <p>Hot-reloading implementations should invoke registered listeners after updating or removing
+   * an agent so downstream caches can invalidate stale entries. The default implementation is a
+   * no-op.
+   *
+   * @param listener callback receiving the updated or removed agent name
+   */
+  default void addAgentUpdateListener(Consumer<String> listener) {}
 }

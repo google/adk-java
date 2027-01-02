@@ -37,8 +37,12 @@ import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.Start;
 import com.google.adk.workflow.Workflow;
 import com.google.common.collect.ImmutableList;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
@@ -332,6 +336,89 @@ class RunnerServiceTest {
       }
       return AGENT;
     }
+  }
+
+  /** Hot-reloadable {@link AgentLoader} test double that notifies update listeners. */
+  private static final class ReloadableAgentLoader implements AgentLoader {
+    private final String name;
+    private final AtomicReference<BaseAgent> currentAgent;
+    private final List<Consumer<String>> listeners = new CopyOnWriteArrayList<>();
+
+    ReloadableAgentLoader(String name, BaseAgent initialAgent) {
+      this.name = name;
+      this.currentAgent = new AtomicReference<>(initialAgent);
+    }
+
+    @Override
+    public ImmutableList<String> listAgents() {
+      return currentAgent.get() == null ? ImmutableList.of() : ImmutableList.of(name);
+    }
+
+    @Override
+    public BaseAgent loadAgent(String name) {
+      BaseAgent agent = currentAgent.get();
+      if (!name.equals(this.name) || agent == null) {
+        throw new NoSuchElementException("Agent not found: " + name);
+      }
+      return agent;
+    }
+
+    @Override
+    public void addAgentUpdateListener(Consumer<String> listener) {
+      listeners.add(listener);
+    }
+
+    void updateAgent(@Nullable BaseAgent updatedAgent) {
+      currentAgent.set(updatedAgent);
+      for (Consumer<String> listener : listeners) {
+        listener.accept(name);
+      }
+    }
+  }
+
+  @Test
+  void getRunner_whenAgentLoaderNotifiesUpdate_evictsCachedRunnerAndLoadsUpdatedAgent() {
+    BaseAgent initialAgent = LlmAgent.builder().name("agent1").model("gemini-2.5-flash").build();
+    BaseAgent updatedAgent = LlmAgent.builder().name("agent1").model("gemini-2.5-pro").build();
+    ReloadableAgentLoader loader = new ReloadableAgentLoader("agent1", initialAgent);
+    RunnerService service =
+        new RunnerService(
+            loader,
+            new InMemoryArtifactService(),
+            new InMemorySessionService(),
+            new InMemoryMemoryService(),
+            ImmutableList.of());
+
+    Runner firstRunner = service.getRunner("agent1");
+    assertThat(firstRunner.agent()).isSameInstanceAs(initialAgent);
+    assertThat(service.getRunner("agent1")).isSameInstanceAs(firstRunner);
+
+    loader.updateAgent(updatedAgent);
+
+    Runner secondRunner = service.getRunner("agent1");
+    assertThat(secondRunner).isNotSameInstanceAs(firstRunner);
+    assertThat(secondRunner.agent()).isSameInstanceAs(updatedAgent);
+  }
+
+  @Test
+  void getRunner_whenAgentLoaderNotifiesRemoval_evictsCachedRunnerAndThrowsNotFound() {
+    BaseAgent initialAgent = LlmAgent.builder().name("agent1").model("gemini-2.5-flash").build();
+    ReloadableAgentLoader loader = new ReloadableAgentLoader("agent1", initialAgent);
+    RunnerService service =
+        new RunnerService(
+            loader,
+            new InMemoryArtifactService(),
+            new InMemorySessionService(),
+            new InMemoryMemoryService(),
+            ImmutableList.of());
+
+    assertThat(service.getRunner("agent1").agent()).isSameInstanceAs(initialAgent);
+
+    loader.updateAgent(null);
+
+    ResponseStatusException thrown =
+        assertThrows(ResponseStatusException.class, () -> service.getRunner("agent1"));
+    assertThat(thrown.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
   }
 
   /** Lists one app that fails to load with {@code failure}. */

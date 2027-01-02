@@ -27,9 +27,13 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import javax.annotation.Nonnull;
@@ -69,6 +73,7 @@ public class ConfigAgentLoader implements AgentLoader {
   private final boolean hotReloadingEnabled;
   private final String sourceDir;
   private final Map<String, Supplier<BaseAgent>> agentSuppliers = new ConcurrentHashMap<>();
+  private final List<Consumer<String>> agentUpdateListeners = new CopyOnWriteArrayList<>();
   private final ConfigAgentWatcher watcher;
   private volatile boolean started = false;
 
@@ -115,6 +120,11 @@ public class ConfigAgentLoader implements AgentLoader {
       throw new NoSuchElementException("Agent not found: " + name);
     }
     return supplier.get();
+  }
+
+  @Override
+  public void addAgentUpdateListener(Consumer<String> listener) {
+    agentUpdateListeners.add(Objects.requireNonNull(listener, "listener must not be null"));
   }
 
   /**
@@ -207,6 +217,17 @@ public class ConfigAgentLoader implements AgentLoader {
       // File deleted - remove supplier
       agentSuppliers.remove(agentName);
       logger.info("Removed YAML agent '{}' due to deleted config file", agentName);
+    }
+    notifyAgentUpdated(agentName);
+  }
+
+  private void notifyAgentUpdated(String agentName) {
+    for (Consumer<String> listener : agentUpdateListeners) {
+      try {
+        listener.accept(agentName);
+      } catch (RuntimeException e) {
+        logger.warn("Agent update listener failed for agent '{}'", agentName, e);
+      }
     }
   }
 

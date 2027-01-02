@@ -119,6 +119,7 @@ public class RunnerService {
     this.memoryService = memoryService;
     this.extraPlugins =
         extraPlugins != null ? ImmutableList.copyOf(extraPlugins) : ImmutableList.of();
+    this.servedApps.addAgentUpdateListener(this::onAgentUpdated);
   }
 
   private static ServedApps selectServedApps(
