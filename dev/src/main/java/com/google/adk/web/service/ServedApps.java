@@ -29,6 +29,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /** What the server serves, read from whichever loader it was configured with. */
@@ -52,6 +53,9 @@ interface ServedApps {
    */
   Optional<Runner> createRunner(
       String appName, Runner.Builder builder, List<? extends Plugin> plugins);
+
+  /** Registers a listener notified when an agent is updated or removed. */
+  default void addAgentUpdateListener(Consumer<String> listener) {}
 
   /**
    * Serves {@code appLoader}'s apps if there is one, else {@code agentLoader}'s agents.
@@ -131,6 +135,11 @@ interface ServedApps {
         String appName, Runner.Builder builder, List<? extends Plugin> plugins) {
       return load(appName)
           .map(agent -> builder.agent(agent).appName(appName).plugins(plugins).build());
+    }
+
+    @Override
+    public void addAgentUpdateListener(Consumer<String> listener) {
+      loader.addAgentUpdateListener(listener);
     }
 
     private Optional<BaseAgent> load(String appName) {
